@@ -203,6 +203,17 @@ make dev
 
 Direct access: Gateway at http://localhost:8001
 
+**Interactive Agent Debugging** (from backend directory):
+
+```bash
+PYTHONPATH=. uv run python debug.py
+```
+
+This starts a terminal-based lead-agent session. Its `InMemorySaver` retains
+the fixed `debug-thread-001` conversation context only until that Python
+process exits. Installed Gateway extensions are initialized with their
+embedded lifecycle, so domain tools work without changing this command.
+
 **Terminal Workbench (TUI)** — a terminal-native UI over the embedded harness,
 no services required:
 

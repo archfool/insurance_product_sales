@@ -1,0 +1,4 @@
+interface:
+  display_name: "Business Workflow Tutorial"
+  short_description: "Build and explain versioned workflow DAGs"
+  default_prompt: "Use $business-workflow-tutorial to explain the TaskDefinition tutorial."

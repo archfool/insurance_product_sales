@@ -69,6 +69,7 @@ async def main():
     from deerflow.config.app_config import apply_logging_level
 
     app_config = get_app_config()
+    app_config.memory.enabled = False
     apply_logging_level(app_config.log_level)
 
     # Delay the rest of the deerflow imports until *after* logging is installed
@@ -76,8 +77,10 @@ async def main():
     # background skill-loader thread on import) emit logs to debug.log instead
     # of leaking onto the interactive terminal via Python's lastResort handler.
     from langchain_core.messages import HumanMessage
+    from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.runtime import Runtime
 
+    from app.gateway.extensions import initialize_embedded_extensions
     from deerflow.agents import make_lead_agent
     from deerflow.config.paths import get_paths
     from deerflow.mcp import initialize_mcp_tools
@@ -89,6 +92,11 @@ async def main():
     except Exception as e:
         print(f"Warning: Failed to initialize MCP tools: {e}")
 
+    # Use the same generic extension discovery as the Gateway.  This keeps
+    # domain tools usable in a direct debug session without making this entry
+    # point import (or know about) a particular business package.
+    extensions_runtime = await initialize_embedded_extensions()
+
     # Create agent with default config
     config = {
         "configurable": {
@@ -96,7 +104,7 @@ async def main():
             "thinking_enabled": True,
             "is_plan_mode": True,
             # Uncomment to use a specific model
-            "model_name": "kimi-k2.5",
+            "model_name": "deepseek-v4-flash",
         }
     }
 
@@ -104,6 +112,10 @@ async def main():
     config["configurable"]["__pregel_runtime"] = runtime
 
     agent = make_lead_agent(config)
+    # Direct debug runs bypass the Gateway worker, which normally installs the
+    # checkpointer. Keep conversation state for this process without writing it
+    # to disk; the fixed thread_id above scopes all turns to this debug session.
+    agent.checkpointer = InMemorySaver()
 
     session = PromptSession(history=InMemoryHistory()) if _HAS_PROMPT_TOOLKIT else None
 
@@ -117,51 +129,54 @@ async def main():
 
     seen_artifacts: set[str] = set()
 
-    while True:
-        try:
-            if session:
-                user_input = (await session.prompt_async("\nYou: ")).strip()
-            else:
-                user_input = input("\nYou: ").strip()
-            if not user_input:
-                continue
-            if user_input.lower() in ("quit", "exit"):
-                print("Goodbye!")
+    try:
+        while True:
+            try:
+                if session:
+                    user_input = (await session.prompt_async("\nYou: ")).strip()
+                else:
+                    user_input = input("\nYou: ").strip()
+                if not user_input:
+                    continue
+                if user_input.lower() in ("quit", "exit"):
+                    print("Goodbye!")
+                    break
+
+                # Invoke the agent
+                state = {"messages": [HumanMessage(content=user_input)]}
+                result = await agent.ainvoke(state, config=config)
+
+                # Print the response
+                if result.get("messages"):
+                    last_message = result["messages"][-1]
+                    print(f"\nAgent: {last_message.content}")
+
+                # Show files presented to the user this turn (new artifacts only)
+                artifacts = result.get("artifacts") or []
+                new_artifacts = [p for p in artifacts if p not in seen_artifacts]
+                if new_artifacts:
+                    thread_id = config["configurable"]["thread_id"]
+                    user_id = get_effective_user_id()
+                    paths = get_paths()
+                    print("\n[Presented files]")
+                    for virtual in new_artifacts:
+                        try:
+                            physical = paths.resolve_virtual_path(thread_id, virtual, user_id=user_id)
+                            print(f"  - {virtual}\n    → {physical}")
+                        except ValueError as exc:
+                            print(f"  - {virtual}    (failed to resolve physical path: {exc})")
+                    seen_artifacts.update(new_artifacts)
+
+            except (KeyboardInterrupt, EOFError):
+                print("\nGoodbye!")
                 break
+            except Exception as e:
+                print(f"\nError: {e}")
+                import traceback
 
-            # Invoke the agent
-            state = {"messages": [HumanMessage(content=user_input)]}
-            result = await agent.ainvoke(state, config=config)
-
-            # Print the response
-            if result.get("messages"):
-                last_message = result["messages"][-1]
-                print(f"\nAgent: {last_message.content}")
-
-            # Show files presented to the user this turn (new artifacts only)
-            artifacts = result.get("artifacts") or []
-            new_artifacts = [p for p in artifacts if p not in seen_artifacts]
-            if new_artifacts:
-                thread_id = config["configurable"]["thread_id"]
-                user_id = get_effective_user_id()
-                paths = get_paths()
-                print("\n[Presented files]")
-                for virtual in new_artifacts:
-                    try:
-                        physical = paths.resolve_virtual_path(thread_id, virtual, user_id=user_id)
-                        print(f"  - {virtual}\n    → {physical}")
-                    except ValueError as exc:
-                        print(f"  - {virtual}    (failed to resolve physical path: {exc})")
-                seen_artifacts.update(new_artifacts)
-
-        except (KeyboardInterrupt, EOFError):
-            print("\nGoodbye!")
-            break
-        except Exception as e:
-            print(f"\nError: {e}")
-            import traceback
-
-            traceback.print_exc()
+                traceback.print_exc()
+    finally:
+        await extensions_runtime.aclose()
 
 
 if __name__ == "__main__":

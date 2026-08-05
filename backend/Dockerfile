@@ -42,6 +42,10 @@ COPY --from=uv-source /uv /uvx /usr/local/bin/
 # Set working directory
 WORKDIR /app
 
+# Copy the independently packaged business domain before resolving backend's
+# editable ``../business`` dependency.
+COPY business ./business
+
 # Copy backend source code
 COPY backend ./backend
 
@@ -103,7 +107,10 @@ COPY --from=uv-source /uv /uvx /usr/local/bin/
 # Set working directory
 WORKDIR /app
 
-# Copy backend with pre-built virtualenv from builder
+# Copy the editable business package and backend with its pre-built virtualenv
+# from the builder. The backend lock resolves ``business-domain`` from
+# ``../business`` at runtime.
+COPY --from=builder /app/business ./business
 COPY --from=builder /app/backend ./backend
 
 # Expose Gateway API port.

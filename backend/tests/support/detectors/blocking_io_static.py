@@ -26,6 +26,7 @@ DEFAULT_SCAN_PATHS = (
     REPO_ROOT / "backend" / "app",
     REPO_ROOT / "backend" / "packages" / "harness" / "deerflow",
     REPO_ROOT / "backend" / "scripts",
+    REPO_ROOT / "business" / "src" / "business_platform",
 )
 IGNORED_DIR_NAMES = {
     ".git",
@@ -791,6 +792,8 @@ def _scan_root(path: str) -> str:
     parts = path.split("/")
     if parts[:4] == ["backend", "packages", "harness", "deerflow"]:
         return "backend/packages/harness/deerflow"
+    if parts[:3] == ["business", "src", "business_platform"]:
+        return "business/src/business_platform"
     if len(parts) >= 2 and parts[0] == "backend":
         return "/".join(parts[:2])
     return parts[0] if parts else path
@@ -859,7 +862,7 @@ def build_parser() -> argparse.ArgumentParser:
         "paths",
         nargs="*",
         type=Path,
-        help="Files or directories to scan. Defaults to backend app and harness sources.",
+        help="Files or directories to scan. Defaults to backend app, harness, scripts, and business sources.",
     )
     parser.add_argument(
         "--format",

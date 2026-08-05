@@ -11,6 +11,7 @@ from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.config import get_gateway_config
 from app.gateway.csrf_middleware import CSRFMiddleware, get_configured_cors_origins
 from app.gateway.deps import langgraph_runtime
+from app.gateway.extensions import mount_gateway_extensions
 from app.gateway.routers import (
     agents,
     artifacts,
@@ -422,6 +423,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Stateless Runs API (stream/wait without a pre-existing thread)
     app.include_router(runs.router)
+
+    # Independently packaged domains mount their own routes through the
+    # generic entry-point hook.  Core DeerFlow intentionally has no knowledge
+    # of which business verticals happen to be installed.
+    mount_gateway_extensions(app)
 
     @app.get("/health", tags=["health"])
     async def health_check() -> dict[str, str]:

@@ -67,6 +67,7 @@ DeerFlow has newly integrated the intelligent search and crawling toolset indepe
     - [Sandbox \& File System](#sandbox--file-system)
     - [Context Engineering](#context-engineering)
     - [Long-Term Memory](#long-term-memory)
+    - [持久化工作流与主体记忆](#持久化工作流与主体记忆)
   - [Recommended Models](#recommended-models)
   - [Embedded Python Client](#embedded-python-client)
   - [Terminal Workbench (TUI)](#terminal-workbench-tui)
@@ -691,6 +692,63 @@ Most agents forget everything the moment a conversation ends. DeerFlow remembers
 Across sessions, DeerFlow builds a persistent memory of your profile, preferences, and accumulated knowledge. The more you use it, the better it knows you — your writing style, your technical stack, your recurring workflows. Memory is stored locally and stays under your control.
 
 Memory updates now skip duplicate fact entries at apply time, so repeated preferences and context do not accumulate endlessly across sessions.
+
+### 持久化工作流与主体记忆
+
+本仓库通过独立的 `business-domain` 包提供可复用的持久化工作流和版本化**主体记忆**，而不把
+它们耦合进 DeerFlow Harness。工作流由可执行 Skill 组成版本化 DAG，其状态独立于当前对话轮次；
+已就绪的同级 Skill 可以并发执行。主体记忆按 `(owner_id, subject_id, memory_type)` 严格隔离，
+以带乐观锁的 JSON Pointer Patch 更新并保留仅追加的修订历史；模型推断出的变更会保持候选状态，
+直至人工确认后才会写入权威档案。
+
+Workflow Skill 的 Handler 上下文会深拷贝任务、输入、依赖输出和 Agent 决策等业务快照，
+但保留 SQL/内存 `effect_ledger` 的运行时引用。这样既能防止 Handler 原地修改 Engine 状态，
+也不会在 SQLite/PostgreSQL 模式下复制 `AsyncEngine` 和 DBAPI module；直接节点与 LLM 节点
+使用相同的上下文隔离规则。
+
+LLM 节点的模型准备/Tool 协议修复与实际 Handler 使用两个独立超时预算，慢模型不会再
+挤占 Handler 时限。模型阶段超时会保留最近一次脱敏协议错误；连续 Tool JSON 无效后
+最后一次修复被总预算取消时会明确展示该首因，只有实际 Handler 超时才报告
+`SkillExecutionTimeoutError`。模型请求也不再重复发送当前 Tool 已携带的 Schema，旧
+Agent 历史只投影步骤、revision 指令和 `action/reason`，避免过期业务快照反复进入上下文。
+
+该独立包的首个纵向切片将这些能力应用于保险销售：为每位代理人的每个客户家庭维护独立档案，
+并提供可恢复的六维保障检视和保险方案推荐。方案推荐使用受控 Review 完成档案、保额和保费
+的多轮修改，读取/更新真实客户档案，并在当前演示口径下由 LLM 使用既有知识生成中国平安
+具体产品、保费和理赔说明。档案八维目标在方案中是调整前基线；当前 V7 延续 V3 的
+单平衡档口径和 V4 的档案 Review 冲突恢复，只生成一套 `balanced` 平衡档，并由后续
+保费、理赔和最终报告继续使用。模型只填写需要判断的方案信息，调整后维度目标、责任
+范围、成员姓名、已有保障、缺口、顺序和保费合计由程序计算。缺失维度、成员未覆盖、
+调整依据或说明缺失、产品或理赔说明覆盖不足以及预算偏差会作为
+`validation_warnings` 进入 Review，不再让任务直接失败。调整后目标不自动回写档案。
+阶段 1 只修改用户明确指定的档案字段，活动档案 Review 会阻断独立档案更新；归档检测
+到版本变化时展示三方合并候选并再次确认，不静默覆盖也不直接终止任务。不存在的成员或
+分配行等无法安全解释的引用仍会失败，产品公司仍严格限定为“中国平安”。阶段 4 Review
+会按成员逐项列出具体产品、关联维度/责任、保额、首年/续期保费和期限，并根据产品实际
+引用的分配行显示真实覆盖状态，不再只显示产品数量。代码不联网，也不查询产品、费率或
+条款数据库。六维检视仍输出
+三个 DRAFT 测算场景，以及相互独立的客户版和内部版 Markdown/JSON 报告。内置参数和 Mock
+客户仅用于软件开发与演示，不代表经过验证的行业口径。该业务功能位于可独立发布的
+[`business-domain`](business/README.md) 包；详见[保险模块说明](business/src/business_platform/verticals/insurance/README.md)、
+[工作流运行时说明](business/src/business_platform/workflows/README.md)和
+[主体记忆说明](business/src/business_platform/subject_memory/README.md)。
+方案推荐未指定专用模型时继承 `config.yaml` 模型列表中的首项，不要求存在名为
+`default` 的模型别名。
+
+对话中的方案推荐入口是 `insurance_plan_recommendation` Tool。该 Tool 必须登记在当前
+进程实际读取的 `config.yaml` 中，仅在 `config.example.yaml` 保留模板条目不会让已经创建的
+Lead Agent 自动获得该能力；修改工具配置后应重启 Agent。用户明确要求制定保险方案时，
+Lead Agent 通过 `start` 创建受控任务，并在后续轮次保留真实 `task_id`、
+`interaction_id` 和 `reviewed_revision`。任务停在档案、保额或保费 Review 时，Agent 必须
+展示当前待答内容并等待用户选择 accept 或 revise，不能用一次性普通文本方案替代 Workflow，
+也不能替用户自动确认。
+
+为避免完整任务快照中的客户档案、步骤输出和历史交互挤出模型上下文，方案推荐 Tool 在
+`waiting_input`、`waiting_confirmation`、`waiting_review` 和 `waiting_selection` 状态只返回
+当前 `pending_interactions` 的最小投影，并把真实 `task_id`、`interaction_id` 以及 Review 的
+`reviewed_revision` 放在长 prompt 之前。`interactions` 与 `focused_interactions` 查询采用
+相同投影。若回答使用的交互 ID 已失效，Tool 会明确要求重新查询当前交互；Workflow Engine
+仍按持久化 ID 精确校验，不会接受根据步骤名或问题文本猜测的标识。
 
 ## Recommended Models
 

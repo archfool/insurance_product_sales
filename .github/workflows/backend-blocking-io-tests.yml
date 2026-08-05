@@ -5,11 +5,13 @@ on:
     branches: ["main", "2.0.x-dev"]
     paths:
       - "backend/**"
+      - "business/**"
       - ".github/workflows/backend-blocking-io-tests.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "backend/**"
+      - "business/**"
       - ".github/workflows/backend-blocking-io-tests.yml"
 
 concurrency:

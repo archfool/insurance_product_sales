@@ -49,6 +49,8 @@ def test_entrypoint_excludes_runtime_state_from_uvicorn_reload():
     assert "--reload-include='*.yaml .env'" not in content
     assert "--reload-include='*.yaml'" in content
     assert "--reload-include='.env'" in content
+    assert "--reload-dir=/app/backend" in content
+    assert "--reload-dir=/app/business" in content
     assert "--reload-exclude=/app/backend/sandbox" in content
     assert '--reload-exclude="$DEER_FLOW_HOME"' in content
     assert "--reload-exclude=/app/backend/.deer-flow" in content

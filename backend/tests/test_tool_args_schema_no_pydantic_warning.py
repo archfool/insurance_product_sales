@@ -16,6 +16,10 @@ from __future__ import annotations
 import warnings
 
 import pytest
+from business_platform.integrations.deerflow.tools import (
+    insurance_create_customer_profile,
+    insurance_plan_recommendation,
+)
 from langchain.tools import ToolRuntime
 
 from deerflow.sandbox.tools import (
@@ -48,6 +52,16 @@ def _make_runtime(context: dict) -> ToolRuntime:
 
 
 _TOOL_CASES = [
+    (
+        insurance_create_customer_profile,
+        {
+            "profile": {
+                "customer_id": "customer-001",
+                "household_name": "张家",
+            }
+        },
+    ),
+    (insurance_plan_recommendation, {"action": "status"}),
     (bash_tool, {"description": "list", "command": "ls"}),
     (ls_tool, {"description": "list", "path": "/tmp"}),
     (glob_tool, {"description": "find", "pattern": "*.py", "path": "/tmp"}),

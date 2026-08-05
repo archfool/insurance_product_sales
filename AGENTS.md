@@ -43,10 +43,12 @@ deer-flow/
 ├── Makefile                        # Root orchestration: drives the full stack (dev/start/stop, docker, setup)
 ├── config.example.yaml             # Template → copy to config.yaml (gitignored) at repo root
 ├── extensions_config.example.json  # Template → copy to extensions_config.json (gitignored): MCP servers + skills
+├── business/                        # Independently publishable business-domain package
+│   └── src/business_platform/         # Namespaced workflows, controlled Review feedback, subject memory, insurance review/recommendation + DeerFlow adapter
 ├── backend/                        # Python backend — see backend/AGENTS.md
 │   ├── Makefile                    # Per-module backend commands (dev, gateway, test, lint, migrate-rev)
 │   ├── packages/harness/           # deerflow-harness package (import: deerflow.*) — agent framework
-│   └── app/                        # FastAPI Gateway + IM channels (import: app.*)
+│   └── app/                         # FastAPI Gateway + IM channels (import: app.*)
 ├── frontend/                       # Next.js frontend (pnpm) — see frontend/AGENTS.md
 ├── docker/                         # docker-compose files, nginx config, provisioner
 ├── skills/                         # Agent skills: public/ (committed), custom/ (gitignored)
@@ -61,6 +63,50 @@ Runtime config lives at the **repo root**: copy `config.example.yaml` → `confi
 servers + skills). Both real files are gitignored and may be edited at runtime via the
 Gateway API. Config schema and resolution order are documented in
 [backend/AGENTS.md](backend/AGENTS.md).
+
+Business workflows use `WorkflowAgentDefinition.model_name=None` when they should inherit
+the host default (the first configured model); they must not assume that a literal
+`default` model alias exists.
+
+Business `SkillDefinition` uses two separate execution budgets:
+`agent_timeout_seconds` covers `WorkflowAgent.prepare_step()` plus all bounded Tool
+protocol repairs, while `handler_timeout_seconds` starts only after a valid `EXECUTE`
+decision (and is the only budget for `StepAgentMode.DISABLED`). Do not reintroduce one
+timeout around both phases. Model request payloads must not duplicate a schema already
+bound in the single Tool; persisted Agent messages retain full audit data, while
+model-side history projects only step/revision metadata and `action` / `reason`, with
+the current input/dependency/revision snapshot remaining authoritative.
+
+Business tools decorated with `@tool(parse_docstring=True)` use Google-style `Args:`
+sections. Keep JSON examples outside `Args:` so LangChain does not parse JSON keys as
+function parameter names during module import.
+
+Insurance plan recommendation V7 retains V3's single `balanced` tier and V4's
+profile-review conflict recovery. It treats
+`CustomerProfile.coverage_needs.*.target_amount` as a comparison baseline, not an
+immutable allocation total. The LLM Draft contains only judgments it must make; Python
+Handlers derive adjusted dimension totals, allocation scope, names, existing coverage,
+gaps, ordering, and premium totals. Missing dimensions, member coverage, adjustment
+factors, explanations, product coverage, claims explanations, and budget deviations are
+persisted as `validation_warnings` for Review instead of terminating the task. Only
+unparseable data, negative amounts, unsafe unknown/ambiguous references, protected
+profile writes, and profile concurrency conflicts remain hard failures. Product insurer
+remains strictly `中国平安`. Do not reintroduce exact line-level existing-coverage
+allocation, mandatory per-member totals, exact product/claim coverage, or maximum-budget
+business failures. V2's single Tool Call for three complete tiers exceeded the provider
+output limit; do not restore multiple complete tiers without chunked generation and
+deterministic assembly. The stage-4 premium Review must deterministically render every
+normalized Ping An product, insured member, linked allocation responsibility, insured
+amount, premium, and term from `PremiumPlanOption.products`; do not replace that list
+with only a product count or infer dimension coverage from stage 3 alone.
+
+During `review-profile-draft`, profile edits must stay inside the Workflow Review and
+may change only fields the user explicitly named; do not call
+`insurance_update_customer_profile` or derive other profile targets. The standalone
+update Tool enforces this boundary by checking the focused insurance task first and
+then same-thread tasks for the same customer. `archive-profile` keeps optimistic
+locking: concurrent versions are top-level three-way merged and shown for explicit
+confirmation, never silently overwritten or failed merely because the version changed.
 
 ## Commands: Root vs. Module
 
@@ -122,3 +168,8 @@ These apply repo-wide; module guides own the module-specific detail.
   frontend tests live in `frontend/tests/`.
 - **Format before pushing** — run `make format` (backend) / `pnpm check` (frontend). Backend
   CI enforces `ruff format --check`, so formatting must be clean before a push.
+- **Canonical JSON for unordered collections** — a business Pydantic Model may keep
+  `set` / `frozenset` semantics in Python, but any such field crossing Workflow Tool,
+  persistence, or canonical JSON boundaries must define a deterministic JSON serializer
+  using a stable business sort key. Do not weaken global JSON list-order comparisons to
+  accommodate unordered domain collections.

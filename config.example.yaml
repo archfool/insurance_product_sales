@@ -840,6 +840,35 @@ tools:
     group: bash
     use: deerflow.sandbox.tools:bash_tool
 
+  # 保险纵向切片工具。它们只能操作当前已认证用户的客户档案与可恢复任务实例。
+  # 使用独立工具分组，便于非保险领域的自定义 Agent 排除这些能力。
+  - name: insurance_get_customer_profile
+    group: insurance
+    use: business_platform.integrations.deerflow.tools:insurance_get_customer_profile
+
+  - name: insurance_create_customer_profile
+    group: insurance
+    use: business_platform.integrations.deerflow.tools:insurance_create_customer_profile
+
+  - name: insurance_update_customer_profile
+    group: insurance
+    use: business_platform.integrations.deerflow.tools:insurance_update_customer_profile
+
+  # 暂停向 Lead Agent 暴露“保障检视”入口；保留配置，后续可直接取消注释恢复。
+  # - name: insurance_coverage_review
+  #   group: insurance
+  #   use: business_platform.integrations.deerflow.tools:insurance_coverage_review
+
+  - name: insurance_plan_recommendation
+    group: insurance
+    use: business_platform.integrations.deerflow.tools:insurance_plan_recommendation
+
+  # 教学指导工作流 Tool。它只应在用户明确说出完整编码 10086 并要求启动教学指导
+  # 任务时触发；普通写作请求不应选择这个独立工具分组。
+  - name: tutorial_guidance_task
+    group: tutorial
+    use: business_platform.integrations.deerflow.tools:tutorial_guidance_task
+
 # ============================================================================
 # Tool Search Configuration (Deferred Tool Loading)
 # ============================================================================

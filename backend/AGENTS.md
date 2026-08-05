@@ -55,9 +55,11 @@ deer-flow/
 │   │   ├── gateway/           # FastAPI Gateway API
 │   │   │   ├── app.py         # FastAPI application
 │   │   │   └── routers/       # FastAPI route modules (models, mcp, memory, skills, uploads, threads, artifacts, agents, suggestions, channels)
-│   │   └── channels/          # IM platform integrations
+│   │   ├── channels/          # IM platform integrations
 │   ├── tests/                 # Test suite
 │   └── docs/                  # Documentation
+├── business/                   # Independent `business-domain` package (sibling of backend/)
+│   └── src/business_platform/    # Workflows, subject memory, insurance, and DeerFlow adapter
 ├── frontend/                   # Next.js frontend application
 └── skills/                     # Agent skills directory
     ├── public/                # Public skills (committed)
@@ -99,7 +101,7 @@ make migrate-rev MSG="..."  # Autogenerate a new alembic revision (see Schema Mi
 ```
 
 The `detect-blocking-io` target parses `app/`, `packages/harness/deerflow/`,
-and `scripts/` with AST. By default it reports only blocking IO candidates that
+`scripts/`, and `../business/src/business_platform/` with AST. By default it reports only blocking IO candidates that
 are inside async code, reachable from async code in the same file, or reachable
 from sync-only `AgentMiddleware` before/after hooks that LangGraph can execute
 on the async graph path. It prints a concise summary and writes complete JSON
@@ -155,14 +157,19 @@ CI runs these regression tests for every pull request via [.github/workflows/bac
 
 ## Architecture
 
-### Harness / App Split
+### Harness / App / Business Boundaries
 
-The backend is split into two layers with a strict dependency direction:
+The backend is split into a publishable framework, a host application, and an
+independently packaged business domain:
 
-- **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. Contains agent orchestration, tools, sandbox, models, MCP, skills, config — everything needed to build and run agents.
-- **App** (`app/`): Unpublished application code. Import prefix: `app.*`. Contains the FastAPI Gateway API and IM channel integrations (Feishu, Slack, Telegram, DingTalk).
+- **Harness** (`packages/harness/deerflow/`): Publishable agent framework package (`deerflow-harness`). Import prefix: `deerflow.*`. It contains agent orchestration, tools, sandbox, models, MCP, skills, and configuration.
+- **App** (`app/`): Unpublished DeerFlow host application. Import prefix: `app.*`. It contains the FastAPI Gateway API and IM channel integrations (Feishu, Slack, Telegram, DingTalk).
+- **Business** (`../business/src/business_platform/`): Independently publishable `business-domain` package. It owns durable workflows, versioned subject memory, insurance, business tables, and its own Alembic history. Only `business_platform.integrations.deerflow` may import DeerFlow/FastAPI.
 
-**Dependency rule**: App imports deerflow, but deerflow never imports app. This boundary is enforced by `tests/test_harness_boundary.py` which runs in CI.
+**Dependency rule**: App may import DeerFlow; the harness never imports App or
+Business. Business core never imports a host framework. The Gateway's generic
+entry-point extension loader is the only host integration point. The existing
+`tests/test_harness_boundary.py` continues to enforce the harness → app ban.
 
 **Import conventions**:
 ```python
@@ -176,6 +183,12 @@ from app.channels.service import start_channel_service
 
 # App → Harness (allowed)
 from deerflow.config import get_app_config
+
+# Business core (portable)
+from business_platform.workflows import WorkflowEngine
+
+# Host adapter (the only Business module that imports DeerFlow/FastAPI)
+from business_platform.integrations.deerflow.extension import get_gateway_extension
 
 # Harness → App (FORBIDDEN — enforced by test_harness_boundary.py)
 # from app.gateway.routers.uploads import ...  # ← will fail CI
@@ -501,6 +514,123 @@ Focused regression coverage for the updater lives in `backend/tests/test_memory_
 - `max_injection_tokens` - Token limit for prompt injection (2000)
 - `token_counting` - Token counting strategy for the injection budget: `tiktoken` (default, accurate but may download BPE data from a public endpoint on first use — can block for a long time in network-restricted environments, see issues #3402/#3429) or `char` (network-free CJK-aware char estimate, never touches tiktoken)
 
+### Independent Business Domain (`../business/`)
+
+The standalone `business-domain` package owns the workflow runtime, subject
+memory, and the insurance vertical. Its core has no DeerFlow or FastAPI import;
+`business_platform.integrations.deerflow` is a thin adapter registered through
+the `deerflow.gateway_extensions` entry-point group. `app.gateway.extensions`
+discovers it, mounts routes, and calls its lifecycle hooks after core persistence
+has initialized.
+
+- `TaskDefinition` is an immutable/versioned DAG of `WorkflowStep` records.
+- Ordinary `SKILL` steps declare `StepAgentMode.REQUIRED` or `DISABLED`.
+  REQUIRED steps force the current single tool (`tool_choice`, no parallel tool
+  calls), require explicit `execute` / `request_input` / allowed `skip`, and
+  perform bounded protocol repair before any Handler runs. DISABLED steps never
+  invoke the model and cannot use `allow_skip`; Router/Subworkflow remain
+  REQUIRED. `AgentStepExecutor` gives `WorkflowAgent.prepare_step()` its independent
+  `agent_timeout_seconds`; valid `EXECUTE` decisions then enter
+  `WorkflowAgent.execute_prepared_step()` under `handler_timeout_seconds`.
+  `WorkflowAgent.execute_step_directly()` uses only the Handler budget. Never wrap
+  model preparation and Handler execution in one timeout: preparation timeout must
+  retain `WorkflowAgentPreparationTimeoutError.last_protocol_error`, while only an
+  actual Handler deadline becomes `SkillExecutionTimeoutError`.
+- Handler context copying is centralized in
+  `WorkflowAgent._build_handler_context()`. It deep-copies the mutable business
+  snapshots (`task`, `step`, `input_data`, `dependency_outputs`,
+  `prepared_input`, and `agent_decision`) but preserves the identity of
+  `SkillExecutionContext.effect_ledger`, which is a runtime capability backed
+  by the active memory or SQL repository. Do not replace this with an
+  indiscriminate `model_copy(deep=True)`: Pydantic's `Field(exclude=True)`
+  controls serialization, not deep-copy traversal, and copying a
+  `SqlExternalEffectLedger` descends into SQLAlchemy/DBAPI module objects that
+  are not pickleable. Both REQUIRED and DISABLED Handler paths must use the
+  shared helper so their isolation semantics remain aligned.
+- `WorkflowPipeline` is a development-time DSL that compiles serial, parallel,
+  and static fan-out stages into that same DAG; it does not add a second runtime
+  graph or permit user/LLM runtime graph creation.
+- `TaskRegistration` and `WorkflowCatalog` provide startup-only assembly of a
+  complete task definition plus its Python Skill handlers before creating a
+  reusable `WorkflowEngine`; preserve historical definition/Skill versions for
+  resumable instances.
+- `WorkflowEngine` runs ready siblings concurrently and stops at missing-input,
+  confirmation, Review, suspended, failed, or completed barriers. Review
+  feedback keeps `depends_on` as a DAG: `ReviewPolicy` fixes an ancestor/self
+  target and revision limit, while the Catalog rejects replay regions containing
+  write/irreversible Skills or Subworkflows.
+- A registered Router Rule may return `RouterRuleResult.selection_prompt` to
+  render validated runtime dependency outputs in `RouterSelectionRequest`.
+  This optional text changes presentation only: candidate authorization remains
+  the immutable `RouterDefinition` whitelist plus the Rule's allowed IDs.
+- `TaskInstance` persists input snapshots, step outputs, pending questions,
+  optional parent-task linkage, and an optimistic revision.
+- Workflow assistant history persists full native `content` plus `tool_calls` with
+  non-empty call IDs for audit. Model-side replay projects old user requests to
+  step/attempt/revision instruction metadata and old Tool args to `action` /
+  `reason`; current input, dependency outputs, and full revision feedback remain
+  the only authoritative business snapshot. Request payloads do not duplicate an
+  input schema already bound in the current Tool. Replay restores compact
+  `AIMessage.tool_calls` and immediately
+  synthesizes a matching `ToolMessage(status=accepted)` for every call before
+  sending history to an OpenAI-compatible provider. Synthetic results are not
+  persisted and do not duplicate Handler outputs; downstream business data
+  remains in `dependency_outputs`. Protocol/Engine logs carry task, workflow,
+  step, declared skill, execution and model fields; they also report the Tool
+  function names from the actual `bound_model.kwargs`, plus bounded
+  `AIMessage.content_blocks` summaries. Text blocks include bounded text;
+  tool-call blocks include name and bounded `args.reason`, without logging
+  complete raw arguments.
+- `InMemoryTaskRepository` supports memory mode; `SqlTaskRepository` persists
+  `business_workflow_tasks` plus append-only `business_workflow_task_events`.
+- Subject memory uses `(owner_id, subject_id, memory_type)` scope. Current
+  snapshots, revisions, and candidates live in `business_subject_memories`,
+  `business_subject_memory_revisions`, and `business_subject_memory_candidates`.
+- `SubjectMemoryModule` adds a typed Schema and LLM-facing description for one
+  memory type; `SubjectMemoryCatalog` freezes zero or more modules at service
+  startup and snapshots every associated module into coverage-review input.
+- The insurance vertical provides an optional customer-household profile
+  module, DRAFT coverage-review scenarios, separate customer/internal reports,
+  a real-profile-backed plan-recommendation workflow, and a
+  `MockCustomerDataAdapter` used only by the separate external-data adapter
+  boundary. Plan recommendation requires the profile module and uses controlled
+  Review loops for profile/allocation/premium changes; without the profile
+  module, coverage review can still produce a limited report from other memory
+  modules but plan recommendation is unavailable.
+- Gateway endpoints remain at `/api/insurance`; model-visible tools remain in
+  the `insurance` tool group. `insurance_plan_recommendation` must be registered
+  in the active `config.yaml` as well as `config.example.yaml`; adding the
+  Python Tool alone does not expose it to an already-created Lead Agent, and
+  tool-configuration changes require rebuilding/restarting that Agent.
+- The `insurance_plan_recommendation` docstring is part of the LangChain routing
+  contract, not merely API prose. It tells the Lead Agent to start the durable
+  Workflow for an explicit plan-recommendation request, preserve returned
+  `task_id` / `interaction_id` / `reviewed_revision`, and stop at INPUT or
+  Review barriers for a real user response. Keep JSON examples outside its
+  Google-style `Args:` section so `@tool(parse_docstring=True)` cannot interpret
+  example keys as function parameters.
+- The same Tool is also the model-context budget boundary for in-progress plan
+  recommendation tasks. Waiting `TaskInstance` results and explicit
+  `interactions` / `focused_interactions` reads must project only the current
+  pending interaction fields, with real `task_id`, `interaction_id`, and
+  `reviewed_revision` keys serialized before potentially large prompts. Do not
+  fix oversized snapshots by increasing `ToolOutputBudgetMiddleware` previews
+  or by relaxing the Engine's exact interaction lookup: historical audit data
+  belongs in persistence, while the Lead Agent needs only the current
+  actionable projection.
+- `WorkflowStateError` remains the Engine's fail-closed response to stale,
+  resolved, or invented interaction IDs. The plan-recommendation Tool may
+  translate that expected conflict into a structured recovery result that
+  tells the Lead Agent to query current interactions, but it must not resolve
+  IDs by step name, prompt similarity, array position, or another compatibility
+  alias. Unknown infrastructure and programming exceptions continue through
+  the normal Tool error middleware.
+
+Detailed package map, safety notes, and replacement points:
+[`../business/README.md`](../business/README.md),
+[`../business/src/business_platform/workflows/README.md`](../business/src/business_platform/workflows/README.md),
+and [`../business/src/business_platform/subject_memory/README.md`](../business/src/business_platform/subject_memory/README.md).
+
 ### Reflection System (`packages/harness/deerflow/reflection/`)
 
 - `resolve_variable(path)` - Import module and return variable (e.g., `module.path:variable_name`)
@@ -508,7 +638,7 @@ Focused regression coverage for the updater lives in `backend/tests/test_memory_
 
 ### Schema Migrations (`packages/harness/deerflow/persistence/migrations/`)
 
-DeerFlow's application tables (`runs`, `threads_meta`, `feedback`, `users`, `run_events`, plus the four `channel_*` tables) are owned by alembic via a **hybrid bootstrap** strategy. LangGraph's checkpointer tables (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations`) live in the same database but are owned by LangGraph and excluded from alembic's view via `migrations/_env_filters.py::include_object`.
+DeerFlow's application tables (`runs`, `threads_meta`, `feedback`, `users`, `run_events`, and the four `channel_*` tables) are owned by alembic via a **hybrid bootstrap** strategy. LangGraph's checkpointer tables (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations`) live in the same database but are owned by LangGraph and excluded from alembic's view via `migrations/_env_filters.py::include_object`.
 
 **Convention**: every ORM model change (new column, new table, new index) MUST ship as an alembic revision under `migrations/versions/`. The Gateway runs `alembic upgrade head` automatically on startup; users do not run `alembic` manually in production.
 
@@ -540,6 +670,11 @@ This invokes `alembic revision --autogenerate` against the live ORM models. Revi
 - `migrations/versions/0002_runs_token_usage.py` — fixes issue #3682
 - `persistence/bootstrap.py` — `bootstrap_schema(engine, backend=...)`, the three-branch decision + locking
 - Tests: `tests/test_persistence_bootstrap.py` (branches), `tests/test_persistence_bootstrap_concurrency.py` (concurrency), `tests/test_persistence_bootstrap_regression.py` (issue #3682), `tests/test_persistence_migrations_env.py` (filter), `tests/blocking_io/test_persistence_bootstrap.py` (asyncio.to_thread anchor)
+
+Business schema is separate: its `0001_business_schema` migration records state
+in `business_alembic_version` and owns only `business_*` tables. The business
+extension runs it after the host engine initializes; `database.backend=memory`
+uses in-memory repositories and skips it.
 
 ### Terminal Workbench / TUI (`packages/harness/deerflow/tui/`)
 
@@ -684,6 +819,15 @@ From the **backend** directory:
 # Gateway API
 make gateway
 ```
+
+### Interactive Agent Debugging
+
+Run `PYTHONPATH=. uv run python debug.py` from `backend/` for a terminal-based
+lead-agent debugging session. The script attaches an `InMemorySaver`, so the
+fixed `debug-thread-001` retains conversation context for the lifetime of that
+Python process only; restarting the script starts with an empty history. It
+also initializes installed Gateway extensions through the same generic entry
+point mechanism as the Gateway, using their embedded/in-memory lifecycle.
 
 Direct access (without nginx):
 - Gateway: `http://localhost:8001`

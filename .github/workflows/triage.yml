@@ -55,7 +55,7 @@ jobs:
             // ---- area: replaces .github/labeler.yml (path -> area) ----
             const AREA_RULES = [
               ['area:frontend', [/^frontend\//]],
-              ['area:backend',  [/^backend\/app\//, /^backend\/packages\/harness\/deerflow\/(runtime|persistence|config|tools|guardrails|tracing|models|utils|uploads)\//]],
+              ['area:backend',  [/^backend\/app\//, /^backend\/packages\/harness\/deerflow\/(runtime|persistence|config|tools|guardrails|tracing|models|utils|uploads)\//, /^business\//]],
               ['area:agents',   [/^backend\/packages\/harness\/deerflow\/(agents|subagents|reflection)\//, /(^|\/)langgraph\.json$/, /^backend\/.*\/prompts\//]],
               ['area:sandbox',  [/^docker\//, /^backend\/packages\/harness\/deerflow\/sandbox\//, /(^|\/)Dockerfile$/]],
               ['area:skills',   [/^skills\//, /^backend\/packages\/harness\/deerflow\/skills\//, /^frontend\/src\/core\/skills\//]],
@@ -86,6 +86,7 @@ jobs:
             const highRisk =
               m(/^backend\/app\/gateway\//) ||
               m(/^backend\/packages\/harness\/deerflow\/(agents|subagents|sandbox)\//) ||
+              m(/^business\//) ||
               m(/(^|\/)langgraph\.json$/) ||
               m(/(^|\/)(auth|authz|security)/i) ||
               m(/(pyproject\.toml|uv\.lock|package\.json|pnpm-lock\.yaml)$/) ||
@@ -97,6 +98,7 @@ jobs:
             const contract =
               m(/^backend\/app\/gateway\//) ||
               m(/^backend\/packages\/harness\/deerflow\/(agents|subagents)\//) ||
+              m(/^business\/src\/business_platform\/integrations\/deerflow\//) ||
               m(/(^|\/)langgraph\.json$/) ||
               m(/^frontend\/src\/core\/(api|threads|messages)\//);
 

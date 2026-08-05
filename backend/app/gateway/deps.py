@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, TypeVar, cast
 from fastapi import FastAPI, HTTPException, Request
 from langgraph.types import Checkpointer
 
+from app.gateway.extensions import shutdown_gateway_extensions, startup_gateway_extensions
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.persistence.feedback import FeedbackRepository
 from deerflow.runtime import RunContext, RunManager, StreamBridge
@@ -173,56 +174,66 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
     async with AsyncExitStack() as stack:
         config = startup_config
-
-        app.state.stream_bridge = await stack.enter_async_context(make_stream_bridge(config))
-
-        # Initialize persistence engine BEFORE checkpointer so that
-        # auto-create-database logic runs first (postgres backend).
-        await init_engine_from_config(config.database)
-
-        app.state.checkpointer = await stack.enter_async_context(make_checkpointer(config))
-        app.state.store = await stack.enter_async_context(make_store(config))
-
-        # Initialize repositories — one get_session_factory() call for all.
-        sf = get_session_factory()
-        if sf is not None:
-            from deerflow.persistence.feedback import FeedbackRepository
-            from deerflow.persistence.run import RunRepository
-
-            app.state.run_store = RunRepository(sf)
-            app.state.feedback_repo = FeedbackRepository(sf)
-        else:
-            from deerflow.runtime.runs.store.memory import MemoryRunStore
-
-            app.state.run_store = MemoryRunStore()
-            app.state.feedback_repo = None
-
-        from deerflow.persistence.thread_meta import make_thread_store
-
-        app.state.thread_store = make_thread_store(sf, app.state.store)
-
-        # Run event store. The store and the matching ``run_events_config`` are
-        # both frozen at startup so ``get_run_context`` does not combine a
-        # freshly-reloaded ``AppConfig.run_events`` with a store still bound to
-        # the previous backend.
-        run_events_config = getattr(config, "run_events", None)
-        app.state.run_events_config = run_events_config
-        app.state.run_event_store = make_run_event_store(run_events_config)
-
-        # RunManager with store backing for persistence
-        app.state.run_manager = RunManager(store=app.state.run_store)
-        if getattr(config.database, "backend", None) == "sqlite":
-            from deerflow.utils.time import now_iso
-
-            # Startup-only recovery: clean shutdowns return no active rows and
-            # the thread-status update below becomes a no-op.
-            recovered_runs = await app.state.run_manager.reconcile_orphaned_inflight_runs(
-                error="Gateway restarted before this run reached a durable final state.",
-                before=now_iso(),
-            )
-            await _mark_latest_recovered_threads_error(app.state.run_manager, app.state.thread_store, recovered_runs)
+        engine_initialized = False
+        extensions_started = False
 
         try:
+            app.state.stream_bridge = await stack.enter_async_context(make_stream_bridge(config))
+
+            # Initialize persistence engine BEFORE checkpointer so that
+            # auto-create-database logic runs first (postgres backend).
+            await init_engine_from_config(config.database)
+            engine_initialized = True
+
+            # Domain extensions receive the shared session factory only after
+            # DeerFlow's schema/bootstrap work has completed.  This keeps the
+            # host business-agnostic while allowing extensions to construct
+            # SQL-backed or in-memory services for the selected backend.
+            sf = get_session_factory()
+            await startup_gateway_extensions(app, sf)
+            extensions_started = True
+
+            app.state.checkpointer = await stack.enter_async_context(make_checkpointer(config))
+            app.state.store = await stack.enter_async_context(make_store(config))
+
+            # Initialize repositories — one get_session_factory() call for all.
+            if sf is not None:
+                from deerflow.persistence.feedback import FeedbackRepository
+                from deerflow.persistence.run import RunRepository
+
+                app.state.run_store = RunRepository(sf)
+                app.state.feedback_repo = FeedbackRepository(sf)
+            else:
+                from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+                app.state.run_store = MemoryRunStore()
+                app.state.feedback_repo = None
+
+            from deerflow.persistence.thread_meta import make_thread_store
+
+            app.state.thread_store = make_thread_store(sf, app.state.store)
+
+            # Run event store. The store and the matching ``run_events_config`` are
+            # both frozen at startup so ``get_run_context`` does not combine a
+            # freshly-reloaded ``AppConfig.run_events`` with a store still bound to
+            # the previous backend.
+            run_events_config = getattr(config, "run_events", None)
+            app.state.run_events_config = run_events_config
+            app.state.run_event_store = make_run_event_store(run_events_config)
+
+            # RunManager with store backing for persistence
+            app.state.run_manager = RunManager(store=app.state.run_store)
+            if getattr(config.database, "backend", None) == "sqlite":
+                from deerflow.utils.time import now_iso
+
+                # Startup-only recovery: clean shutdowns return no active rows and
+                # the thread-status update below becomes a no-op.
+                recovered_runs = await app.state.run_manager.reconcile_orphaned_inflight_runs(
+                    error="Gateway restarted before this run reached a durable final state.",
+                    before=now_iso(),
+                )
+                await _mark_latest_recovered_threads_error(app.state.run_manager, app.state.thread_store, recovered_runs)
+
             yield
         finally:
             # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
@@ -230,10 +241,17 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             # otherwise leak into asyncio.run() shutdown, where langgraph's
             # _checkpointer_put_after_previous aput races the closed pool and
             # raises PoolClosed (issue #3373).
-            run_manager = getattr(app.state, "run_manager", None)
-            if run_manager is not None:
-                await _drain_inflight_runs(run_manager)
-            await close_engine()
+            try:
+                run_manager = getattr(app.state, "run_manager", None)
+                if run_manager is not None:
+                    await _drain_inflight_runs(run_manager)
+            finally:
+                try:
+                    if extensions_started:
+                        await shutdown_gateway_extensions(app)
+                finally:
+                    if engine_initialized:
+                        await close_engine()
 
 
 # ---------------------------------------------------------------------------

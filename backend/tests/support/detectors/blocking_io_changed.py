@@ -30,6 +30,7 @@ SCAN_ROOTS = (
     "backend/app",
     "backend/packages/harness/deerflow",
     "backend/scripts",
+    "business/src/business_platform",
 )
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
