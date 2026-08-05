@@ -1,0 +1,1689 @@
+"""持久化、可恢复工作流的类型契约。
+
+本模块将工作流的两类数据明确分开：``TaskDefinition``、``WorkflowStep`` 与
+``SkillDefinition`` 是加载时确定的版本化配置；``TaskInstance`` 与
+``StepExecution`` 则是可随执行推进并写入 Repository 的运行时快照。运行时状态
+刻意不包含活动协程、锁、数据库 Session 或模型客户端，因此一个对话轮次结束后，
+另一进程或后续轮次仍可从持久化快照恢复任务。
+
+``TaskInstance``、``StepExecution``、交互和决策模型同时也是内存与 SQL Repository
+之间的序列化契约，字段名称、枚举值和默认值会进入持久化 payload。Definition 则是
+启动期、进程内的版本化 Python 契约：其中的 ``input_model`` 保存 Model 类本身，不能
+直接作为 JSON payload 持久化；需要审计或发送给 LLM 时应调用 ``input_json_schema()``
+取得可序列化投影。调整任何一层时都应考虑已有 ``TaskInstance`` 的恢复版本。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def utc_now() -> datetime:
+    """返回供所有工作流后端使用的、带 UTC 时区信息的当前时间。
+
+    使用统一的时区感知时间可避免内存实现与 SQLite/PostgreSQL 在序列化、排序和
+    审计事件时间线上产生本地时区差异。
+    """
+
+    return datetime.now(UTC)
+
+
+def _validate_object_input_model(
+    input_model: type[BaseModel],
+    *,
+    contract_name: str,
+    reserved_properties: frozenset[str] = frozenset(),
+) -> type[BaseModel]:
+    """确认输入 Model 能生成与工作流字典协议一致的 object Schema。
+
+    ``StepAgentDecision.arguments``、``SubworkflowAgentDecision.input_data`` 和
+    ``TaskInstance.input_data`` 都明确使用 JSON object。Pydantic 的 ``RootModel`` 也
+    继承 ``BaseModel``，但可能生成 array、string 等根类型；若允许它进入 Definition，
+    LLM Tool Schema 与运行时字典字段会在第一次调用时才发生冲突。
+
+    在 Definition 构造期调用 ``model_json_schema()`` 还能尽早发现无法投影为 JSON
+    Schema 的自定义类型。没有这项加载期检查，应用可能成功注册整个 Catalog，却在某个
+    低频步骤首次绑定 Tool 时才失败。``reserved_properties`` 还用于禁止业务 Task Model
+    声明 Engine 专属字段；否则业务 Validator 与可信谱系注入会争夺同一个 JSON key。
+    """
+
+    if input_model is BaseModel:
+        raise ValueError(f"{contract_name} input_model must be a BaseModel subclass")
+    schema = input_model.model_json_schema()
+    if schema.get("type") != "object":
+        raise ValueError(f"{contract_name} input_model must define a JSON object")
+    declared_reserved_properties = reserved_properties.intersection(
+        schema.get("properties", {})
+    )
+    if declared_reserved_properties:
+        readable = ", ".join(sorted(declared_reserved_properties))
+        raise ValueError(
+            f"{contract_name} input_model declares reserved properties: {readable}"
+        )
+    return input_model
+
+
+class TaskStatus(StrEnum):
+    """持久化 ``TaskInstance`` 对外可见的汇总生命周期。
+
+    ``WorkflowEngine`` 根据各 ``StepExecution`` 的状态计算大多数值。三个
+    ``WAITING_*`` 交互状态和 ``WAITING_CHILD`` 表示任务需要用户回答或 child
+    ``TaskInstance`` 的结果；``SUSPENDED`` 则是调用方显式设置的可恢复暂停，不是
+    自动汇总结果。
+
+    ``COMPLETED``、``CANCELLED`` 和 ``FAILED`` 是终态；对终态任务调用
+    ``WorkflowEngine.advance`` 不会再次执行 Skill。
+    """
+
+    # ``WorkflowEngine.start()`` 新建 ``TaskInstance``，或 ``WorkflowEngine.resume()``
+    # 恢复暂停任务后进入的初始可推进状态。它表示下一次 ``advance()`` 可以调度就绪
+    # ``WorkflowStep``，但不表示已有 Handler 正在执行。
+    READY = "ready"
+    # ``WorkflowEngine`` 已将至少一个 ``StepExecution`` 持久化为 RUNNING，worker 正在
+    # 调用 Handler。通常是短暂中间状态；调用方应读取快照而不是并发重复 ``advance()``。
+    RUNNING = "running"
+    # 某个 Skill 返回 ``InputRequest``，缺少事实而不能安全继续。调用方应读取
+    # ``pending_interactions``，再用实际等待 ``TaskInstance`` 的 ``task_id`` 和
+    # ``interaction_id`` 提交 ``WorkflowInteractionResponse``。
+    WAITING_INPUT = "waiting_input"
+    # 某个 Skill 返回 ``ConfirmationRequest``，已经产生暂存 ``output`` 但正在等待批准
+    # 或拒绝。批准后结果进入 ``output_data``；拒绝后对应 ``StepExecution`` 和任务失败。
+    WAITING_CONFIRMATION = "waiting_confirmation"
+    # 某个带 ``ReviewPolicy`` 的 Skill 已生成可展示候选结果，正在等待用户接受当前
+    # revision 或提交修改意见。接受后步骤完成；修改时由受控反馈边失效指定上游及其
+    # 下游输出，再从固定目标步骤重新执行。该状态不同于审批拒绝，不表示任务失败。
+    WAITING_REVIEW = "waiting_review"
+    # Router 已展示白名单候选，正在等待用户选择或改选。调用方只能提交持久化候选
+    # 集合中的 ID；选择后才会执行对应 Skill 或创建 child ``TaskInstance``。
+    WAITING_SELECTION = "waiting_selection"
+    # 父 ``WorkflowStep`` 已创建 child ``TaskInstance``，正在等待它完成、失败或等待
+    # 人机交互的结果回写。若 child 需要回答，必须使用 child 自身的 ``task_id`` 提交。
+    WAITING_CHILD = "waiting_child"
+    # 调用方通过 ``WorkflowEngine.suspend()`` 显式暂停的状态。直接 ``advance()`` 会被
+    # 拒绝；需要先 ``WorkflowEngine.resume()``，再按需恢复 child ``TaskInstance``。
+    SUSPENDED = "suspended"
+    # 没有可推进 ``WorkflowStep``，也没有更具体等待原因的诊断状态。正常合法 DAG
+    # 不应常见；调用方应检查 ``TaskDefinition``、外部条件和 ``StepExecution`` 快照。
+    BLOCKED = "blocked"
+    # 所有 ``StepExecution`` 都已 COMPLETED 或 SKIPPED，``output_data`` 已稳定。这是
+    # 终态；后续 ``advance()`` 只返回快照，如需重新办理应 ``start()`` 新任务。
+    COMPLETED = "completed"
+    # 调用方通过 ``WorkflowEngine.cancel()`` 放弃任务后的终态。未终态 child
+    # ``TaskInstance`` 和待答交互会被取消，但不会自动回滚已发生的外部副作用；调用方
+    # 应检查 effect ledger 并按领域规则安排补偿。
+    CANCELLED = "cancelled"
+    # Handler 异常、确认被拒绝、必要 child ``TaskInstance`` 失败或运行恢复失败导致的
+    # 终态。``WorkflowEngine`` 不会自动重放或重试；调用方应查看 ``error`` 和 effect
+    # ledger 和各 ``StepExecution``，修复后通常 ``start()`` 新任务。
+    FAILED = "failed"
+
+    @property
+    def terminal(self) -> bool:
+        """当前状态是否不可再通过正常工作流操作继续推进。"""
+
+        return self in {type(self).COMPLETED, type(self).CANCELLED, type(self).FAILED}
+
+
+class StepStatus(StrEnum):
+    """单个 ``WorkflowStep`` 的生命周期。
+
+    ``PENDING`` 会在直接依赖成功结束后进入就绪队列；``RUNNING`` 会先持久化再调用
+    Handler，以便进程中断后仍能恢复。所有等待状态都保留 ``StepExecution`` 的暂存
+    数据，等待后续 ``WorkflowEngine.advance()`` 或精确交互回答继续流转。
+
+    ``SKIPPED`` 与 ``COMPLETED`` 都被 ``TaskStatus`` 汇总为成功结束，可以解锁依赖
+    当前 ``WorkflowStep`` 的后续节点。
+    """
+
+    # ``WorkflowStep`` 尚未执行：正在等待直接依赖全部 COMPLETED 或 SKIPPED。条件满足
+    # 后，下一次 ``WorkflowEngine.advance()`` 会调度它。
+    PENDING = "pending"
+    # 某个 worker 已认领本次尝试，Handler 正在执行。此时不应重复触发；正常完成后会
+    # 进入 COMPLETED 或某个等待状态。
+    RUNNING = "running"
+    # Handler 缺少信息并提出一个或多个 ``InputRequest``。用户逐项回答后，全部关联
+    # 交互解决时当前 ``WorkflowStep`` 回到 PENDING 并再次执行。
+    WAITING_INPUT = "waiting_input"
+    # Handler 已产生暂存结果，但需要 ``ConfirmationRequest``。批准后 COMPLETED；拒绝
+    # 后 FAILED，且不会重新调用 Handler。
+    WAITING_CONFIRMATION = "waiting_confirmation"
+    # Handler 已产生候选结果和 ``ReviewRequest``，等待用户接受或提出修改。只有
+    # ``WorkflowStep.review_policy`` 明确声明的步骤才能进入该状态；修改不会失败，
+    # 而是按照定义期固定的反馈目标恢复一段 DAG。
+    WAITING_REVIEW = "waiting_review"
+    # Router 已给出允许的候选分支，等待用户选择。选择后会执行对应 Skill，或创建对应
+    # child ``TaskInstance``。
+    WAITING_SELECTION = "waiting_selection"
+    # SUBWORKFLOW 已创建 ``child_task_id``，父 ``WorkflowStep`` 正等待 child
+    # ``TaskInstance`` 结束；child 成功则本步骤 COMPLETED，失败或取消则 FAILED。
+    WAITING_CHILD = "waiting_child"
+    # 当前 ``WorkflowStep`` 已成功结束，结果可供依赖它的后续 ``WorkflowStep`` 使用。
+    COMPLETED = "completed"
+    # 当前 ``WorkflowStep`` 无法继续，例如 Handler 异常、确认被拒绝、Router 决策失败，
+    # 或 child ``TaskInstance`` 失败/取消；通常会使 ``TaskInstance`` 失败。
+    FAILED = "failed"
+    # 上层执行器明确判定当前 ``WorkflowStep`` 无需执行，但仍按成功结束处理，因此后续
+    # 依赖节点可以继续。
+    SKIPPED = "skipped"
+
+
+class SideEffectLevel(StrEnum):
+    """Skill 对外部世界影响程度的机器可读声明。
+
+    该枚举是供 Guardrail、审计和执行策略读取的元数据，不会自行授予工具权限或
+    阻止 Handler 执行。值从无副作用、只读到写入和不可逆操作，调用方可据此采用
+    更严格的确认或授权规则。
+    """
+
+    # 纯计算或仅处理任务快照，不访问外部系统。
+    NONE = "none"
+    # 查询外部系统但不改变其业务状态。
+    READ = "read"
+    # 会创建、更新或删除外部系统中的业务数据；是否可撤销需由领域补偿策略决定。
+    WRITE = "write"
+    # 会触发无法由系统可靠撤销的动作，例如发送通知、扣费或提交不可逆指令。
+    IRREVERSIBLE = "irreversible"
+
+
+class InputRequest(BaseModel):
+    """步骤无法安全继续时，向下一轮对话暴露的结构化补充信息请求。
+
+    该模型冻结后可作为持久化状态的一部分安全复用。实际答案由调用方合并到
+    ``TaskInstance.input_data``，而不是回写到本对象；``WorkflowEngine`` 会把等待中
+    ``StepExecution`` 的请求
+    投影为任务级 ``pending_inputs``，供 UI 或主 Agent 一次性展示。
+
+    `path` 只是定位和去重缺失事实的类 JSON Pointer，例如 `/topic`；它不是
+    `WorkflowInteractionResponse.input_patch` 的字典键。回答时必须按照
+    `TaskDefinition.input_model` 的真实对象结构提交 `{"topic": "AI"}`，不能提交
+    `{"/topic": "AI"}`。如果混用两种格式，根任务的 Pydantic Model 会把带斜杠的键
+    判定为未声明字段。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 缺失事实在 input_data 中的稳定定位路径；同一路径的并行请求会去重，格式通常
+    # 采用 JSON Pointer 风格，但由领域层自行约定。它只用于定位，不可直接复制为
+    # `input_patch` 的键。
+    path: str = Field(
+        description=(
+            "用于标识缺失值的类 JSON Pointer 路径；回答时不得直接作为 "
+            "input_patch 的字段名"
+        )
+    )
+    # 供 UI/Agent 原样或经过本地化后展示给用户的追问文本。
+    prompt: str = Field(description="向用户展示的追问")
+    # ``reason`` 面向审计、Agent 推理或 UI 的辅助说明，不替代用户可见的问题。
+    reason: str = Field(description="工作流无法安全继续执行的原因")
+    # 标记为敏感时，客户端可使用密码框、脱敏日志或更严格的展示策略。
+    sensitive: bool = Field(default=False, description="客户端是否应遮蔽该答案")
+
+
+class ConfirmationRequest(BaseModel):
+    """步骤已产生暂存输出、但提交为完成前需要人工确认的屏障。
+
+    与 ``InputRequest`` 不同，它不要求补充数据；确认通过时 ``WorkflowEngine`` 会将
+    该 ``StepExecution`` 已有的
+    ``output`` 写入 ``TaskInstance.output_data``，拒绝时则把对应
+    ``StepExecution`` 标记为失败。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 说明待批准操作或暂存结果的用户可见文本。
+    prompt: str
+    # 可选的风险、影响范围、外部副作用或撤销成本说明，辅助用户作出判断。
+    risk: str = ""
+
+
+class ReviewDecision(StrEnum):
+    """用户对一个可迭代候选结果作出的受控决定。
+
+    ``ReviewDecision`` 与布尔型审批刻意分离。审批中的 ``False`` 表示拒绝操作并终止
+    当前步骤；Review 中的 ``REVISE`` 则表示结果尚需调整，Engine 应沿定义期固定反馈边
+    回退。若复用同一个布尔字段，调用方无法区分“拒绝执行”和“请修改后再看”。
+    """
+
+    ACCEPT = "accept"
+    REVISE = "revise"
+
+
+class ReviewPolicy(BaseModel):
+    """声明一个步骤允许回退到哪个固定步骤以及最多修订多少次。
+
+    ``ReviewPolicy`` 是静态 ``TaskDefinition`` 的一部分，不能由 LLM 或用户动态指定
+    ``revise_to_step_id``。使用它可以在保留基础依赖图为 DAG 的同时表达受控反馈边；
+    如果没有该定义，运行时只能信任自由文本决定跳转目标，既无法在加载期检查祖先关系，
+    也无法安全失效下游输出。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    revise_to_step_id: str = Field(
+        min_length=1,
+        description="用户要求修改时重新进入的固定 WorkflowStep.id。",
+    )
+    max_revisions: int = Field(
+        default=16,
+        ge=1,
+        description="该 Review 步骤允许接受 revise 决定的最大次数。",
+    )
+
+
+class ReviewRequest(BaseModel):
+    """展示一个候选输出并请求用户接受或提出修改意见。
+
+    Handler 负责生成 ``prompt``，Engine 负责覆盖 ``reviewed_revision``。用户回答必须
+    原样携带该 revision，才能防止对旧候选结果的延迟答复误作用到新版本。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    prompt: str = Field(min_length=1)
+    risk: str = ""
+    reviewed_revision: int = Field(
+        default=0,
+        ge=0,
+        description="Engine 分配的候选结果 revision；Handler 不得自行决定该值。",
+    )
+
+
+class ReviewResponse(BaseModel):
+    """对 ``ReviewRequest`` 的结构化接受或修改答复。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    decision: ReviewDecision
+    reviewed_revision: int = Field(ge=1)
+    revision_instructions: str = ""
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> ReviewResponse:
+        """要求 revise 携带明确修改意见，并禁止 accept 夹带未执行指令。"""
+
+        instructions = self.revision_instructions.strip()
+        if self.decision is ReviewDecision.REVISE and not instructions:
+            raise ValueError("revise review response requires revision_instructions")
+        if self.decision is ReviewDecision.ACCEPT and instructions:
+            raise ValueError("accept review response must not include revision_instructions")
+        return self
+
+
+class RevisionFeedback(BaseModel):
+    """一次受控回退后交给目标步骤的最新修改上下文。
+
+    ``WorkflowEngine`` 把该对象注入 ``SkillExecutionContext.revision_feedback``，并由
+    ``WorkflowAgent`` 放进下一次模型请求。这样修改意见无需污染
+    ``TaskInstance.input_data`` 的业务 Schema，也不会只能依赖可能被裁剪的消息历史。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source_step_id: str = Field(min_length=1)
+    target_step_id: str = Field(min_length=1)
+    reviewed_revision: int = Field(ge=1)
+    revision_number: int = Field(ge=1)
+    instructions: str = Field(min_length=1)
+    # 被回退目标最近一次候选输出的隔离副本。多轮 revise 必须以上一版候选为基础继续
+    # 修改；若这里只保留最新文字意见，第二轮修改会重新从最初输入生成，并丢失第一轮
+    # 已经确认保留的调整。
+    previous_output: dict[str, Any] = Field(default_factory=dict)
+    # 发起 Review 的步骤刚刚展示给用户的结果。跨步骤反馈（例如保费试算要求回到保额
+    # 分配）需要同时看到“要修改的上游候选”和“触发修改的下游试算”；否则用户使用
+    # “把第二套方案调低一些”等相对表达时，目标步骤无法知道它指向哪份结果。
+    source_output: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class WorkflowRevisionRecord(BaseModel):
+    """任务级持久化修订历史，记录反馈原因和被失效的旧输出。
+
+    Repository 已保存整份任务 revision 事件，本模型仍保留紧凑的业务修订索引，使 UI、
+    Agent 和人工审计无需重放所有数据库事件即可回答“为什么回退、回退到哪里、哪些结果
+    被替换”。如果缺少该记录，步骤状态虽然可以重新执行，但旧结果与用户修改意见之间
+    没有直接关联。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    source_step_id: str = Field(min_length=1)
+    target_step_id: str = Field(min_length=1)
+    reviewed_revision: int = Field(ge=1)
+    revision_number: int = Field(ge=1)
+    instructions: str = Field(min_length=1)
+    invalidated_step_ids: tuple[str, ...]
+    previous_outputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class StepAgentAction(StrEnum):
+    """``WorkflowAgent`` 对一个已就绪 ``WorkflowStep`` 作出的受控决定。
+
+    ``WorkflowEngine`` 已经负责判断 DAG 依赖、租约和任务状态，因此 Agent 不能通过
+    此枚举跳转到任意步骤。它只负责判断当前步骤的业务信息是否充分：信息充分时准备
+    参数并执行当前唯一允许的 Skill；信息不足时生成 ``InputRequest`` 并停止本轮；
+    只有定义明确设置 ``WorkflowStep.allow_skip=True`` 时，模型才能通过当前唯一 Tool
+    显式提交 ``SKIP``。若没有该受限枚举，LLM 的自由文本会直接影响状态机分支，
+    既不可审计，也无法在恢复任务时稳定重放。
+    """
+
+    # 当前步骤已有足够业务事实；Engine 可以使用 ``arguments`` 调用其固定 Skill。
+    EXECUTE = "execute"
+    # 当前步骤缺少必要事实；Engine 应转为 WAITING_INPUT，而不是调用 Handler。
+    REQUEST_INPUT = "request_input"
+    # 当前步骤按定义允许跳过，且模型判定输入与本步骤无关；Engine 不调用 Handler，
+    # 而是把步骤记为 SKIPPED。必需步骤绝不能产生这个 Action。
+    SKIP = "skip"
+
+
+class WorkflowAgentMessage(BaseModel):
+    """一个 ``TaskInstance`` 专属逻辑 Agent 的可持久化对话记录。
+
+    每个任务实例只有自己的 ``agent_messages``；父子任务不会共享这份记录。跨工作流
+    信息只能通过输入快照、子任务 handoff 和子任务输出显式传递，从而避免父 Agent 的
+    工具调用、推理上下文或不可信用户文本污染子 Agent。若不保存最小消息记录，下一轮
+    LLM 调用会丢失此前的结构化决策，无法在长任务中保持一致的业务语境。
+
+    assistant 消息必须把 ``content`` 与 ``tool_calls`` 分开保存。若把两者再编码成一
+    段 JSON 字符串，恢复时只能创建普通文本 ``AIMessage``，模型会看到“文本中描述了
+    Tool Call”，而不是 Provider 认可的原生 Tool Call；后续节点便可能模仿这种错误
+    格式。该模型是持久化 payload 的新契约，不读取或转换旧的文本摘要结构。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 仅保存用户侧任务快照和 Agent 响应；系统提示由定义版本在调用时重建。
+    role: Literal["user", "assistant"]
+    # 与 LangChain `AIMessage.content` 对齐。大多数 Provider 返回字符串，也允许返回
+    # 结构化 content blocks；两者都原样持久化，不能把 blocks 再包进 JSON 文本。
+    content: str | list[str | dict[str, Any]]
+    # LangChain 已规范化的原生 Tool Call。user 消息必须显式保存空 tuple；assistant
+    # 消息必须恰好包含一次已通过协议校验、且带非空 `id` 的调用。
+    # `WorkflowAgent._history_messages()` 会使用这个 `id` 合成紧随 `AIMessage` 的
+    # `ToolMessage.tool_call_id`；如果不在持久化边界保证它存在，后续节点就无法构造
+    # Provider 接受的完整 Tool Calling 消息对。字段无默认值是有意为之：旧任务中只有
+    # content 摘要的消息不能被静默当成新协议恢复。
+    tool_calls: tuple[dict[str, Any], ...]
+    # 记录所属步骤，方便审计、裁剪历史和排查某次 LLM 决策的来源。
+    step_id: str
+    # 该消息产生时对应的步骤尝试次数；重试可与历史尝试区分。
+    attempt: int = Field(ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_native_tool_calls(self) -> WorkflowAgentMessage:
+        """保证持久化角色与原生 Tool Call 结构保持一致。"""
+
+        if self.role == "user":
+            if self.tool_calls:
+                raise ValueError(
+                    "user workflow agent message cannot contain tool_calls"
+                )
+            return self
+        if len(self.tool_calls) != 1:
+            raise ValueError(
+                "assistant workflow agent message requires exactly one tool_call"
+            )
+        tool_call = self.tool_calls[0]
+        if not isinstance(tool_call.get("name"), str) or not tool_call["name"]:
+            raise ValueError("workflow agent message tool_call requires a name")
+        if not isinstance(tool_call.get("args"), dict):
+            raise ValueError("workflow agent message tool_call args must be an object")
+        # 每个 Provider Tool Call 的 `id` 是 assistant 调用与后续 `ToolMessage` 结果
+        # 之间唯一可信的关联键。这里选择严格拒绝缺失值，而不是生成替代 ID；否则回放
+        # 虽然表面满足消息格式，却无法证明合成结果响应的是原始 Tool Call。
+        if not isinstance(tool_call.get("id"), str) or not tool_call["id"]:
+            raise ValueError("workflow agent message tool_call requires an id")
+        return self
+
+
+class StepAgentDecision(BaseModel):
+    """``WorkflowAgent`` 对当前步骤生成的、必须由 Engine 再次校验的决定。
+
+    ``tool_name`` 与 ``skill_name`` / ``skill_version`` 共同记录当前步骤唯一允许的受控
+    Tool。``EXECUTE``、``REQUEST_INPUT`` 和被定义允许的 ``SKIP`` 都表示模型实际调用
+    了它；零 Tool Call 永远是协议错误。Engine 会验证这些字段与当前
+    ``WorkflowStep`` 完全一致，再决定注入 ``SkillExecutionContext.prepared_input``、
+    等待输入或跳过步骤。
+    这使 LLM 能从自然语言和任务快照构造业务入参，却不能伪造 task ID、owner、依赖
+    输出、租约或执行其他工作流的 Handler。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    action: StepAgentAction
+    tool_name: str = Field(min_length=1)
+    skill_name: str = Field(min_length=1)
+    skill_version: str = Field(min_length=1)
+    # 仅包含当前 Skill 的业务参数；可信运行时上下文由 Engine 单独注入。
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    # action 为 REQUEST_INPUT 时必须非空；action 为 EXECUTE 或 SKIP 时必须为空。
+    input_requests: tuple[InputRequest, ...] = ()
+    # 可展示、可审计的简短业务理由，不作为可执行指令使用。
+    reason: str = ""
+    # Agent 定义中的模型和 Prompt 版本，用于恢复、审计与灰度排查。
+    model_name: str | None = None
+    prompt_version: str = "1"
+
+    @model_validator(mode="after")
+    def validate_action_payload(self) -> StepAgentDecision:
+        if self.action is StepAgentAction.REQUEST_INPUT and not self.input_requests:
+            raise ValueError("request_input decision requires input_requests")
+        if self.action in {StepAgentAction.EXECUTE, StepAgentAction.SKIP}:
+            if self.input_requests:
+                raise ValueError(
+                    f"{self.action.value} decision must not include input_requests"
+                )
+        if self.action is StepAgentAction.SKIP and self.arguments:
+            raise ValueError("skip decision must not include arguments")
+        return self
+
+
+class RouterAgentDecision(BaseModel):
+    """``WorkflowAgent`` 为一个 ``ROUTER`` 节点提出的受限候选建议。
+
+    Router 不是 Python Skill Handler，仍由 ``RouterCoordinator`` 执行 Rule、用户确认和
+    状态迁移；本模型只保存 LLM 在该节点的候选建议。候选 ID 必须再经过 Router 的静态
+    白名单与 Rule 允许集检查，因而模型无法借建议跳转到未声明的 workflow 或 Skill。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    candidate_id: str = Field(min_length=1)
+    reason: str = ""
+    model_name: str | None = None
+    prompt_version: str = "1"
+
+
+class SubworkflowAgentDecision(BaseModel):
+    """父 ``WorkflowAgent`` 对一个 ``SUBWORKFLOW`` 节点生成的显式交接契约。
+
+    父 Agent 只能生成 child ``TaskDefinition.input_model`` 允许的 ``input_data``，并可
+    在资料不足时请求输入；JSON Schema 只用于约束模型 Tool Call，可信服务端仍会执行
+    原始 Pydantic Model 的完整 Validator。父 Agent 不能传递自己的 ``agent_messages``、
+    Tool schema、owner 或租约。``TaskTreeOrchestrator`` 使用这份已规范化的业务数据创建
+    child，使父子上下文共享变为明确、可审计的数据流，而不是复制可变会话状态。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    action: StepAgentAction
+    # child ``TaskDefinition`` 所在的 Workflow 命名空间。该值来自受信任的
+    # ``SubworkflowRef``，不是由 LLM 自由选择；持久化它可以在审计时准确说明本次
+    # handoff 最终解析了哪一个命名空间中的定义。
+    workflow_namespace: str = Field(min_length=1)
+    task_name: str = Field(min_length=1)
+    definition_version: str = Field(min_length=1)
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    input_requests: tuple[InputRequest, ...] = ()
+    reason: str = ""
+    model_name: str | None = None
+    prompt_version: str = "1"
+
+    @model_validator(mode="after")
+    def validate_action_payload(self) -> SubworkflowAgentDecision:
+        if self.action not in {
+            StepAgentAction.EXECUTE,
+            StepAgentAction.REQUEST_INPUT,
+        }:
+            # `StepAgentAction` 还服务于普通 Skill，因此枚举中包含 SKIP；Subworkflow
+            # 本身不允许消失。即使 Provider 绕过 Tool Schema 返回 skip，持久化模型也
+            # 必须拒绝，不能把它误解释为一个没有 InputRequest 的 WAITING_INPUT。
+            raise ValueError(
+                "subworkflow decision only supports execute or request_input"
+            )
+        if self.action is StepAgentAction.REQUEST_INPUT and not self.input_requests:
+            raise ValueError(
+                "subworkflow request_input decision requires input_requests"
+            )
+        if self.action is StepAgentAction.EXECUTE and self.input_requests:
+            raise ValueError(
+                "subworkflow execute decision must not include input_requests"
+            )
+        return self
+
+
+class SkillDefinition(BaseModel):
+    """可执行 Skill 的机器可读契约。
+
+    ``input_model`` 是当前 Skill 业务参数的唯一真相来源。业务模块使用 Pydantic
+    ``BaseModel`` 声明字段、约束、默认值和自定义 Validator；``WorkflowAgent`` 在绑定
+    LLM Tool 时调用 ``input_json_schema()`` 生成提供商可读的 JSON Schema，并在 Handler
+    执行前调用 ``normalize_input()`` 做真实的 Pydantic 运行时校验。
+
+    如果没有 ``input_model``，框架只能依赖模型提供商“尽力遵守”Tool schema，无法执行
+    ``field_validator``、``model_validator``、默认值填充或类型归一化。因此本版本不再
+    接受手写 ``input_schema``；无参数 Skill 也必须显式声明禁止额外字段的空 Model。
+
+    ``description`` 与使用 LangChain ``@tool`` 时函数 docstring 的用途相近：两者
+    都可向 LLM 说明 Tool 的能力。在本工作流中，Agent 会显式把
+    ``description`` 放入生成的 Tool schema；而 handler 的 Python docstring 只供
+    开发者阅读，不会被自动提取或发送给 LLM。两者不能完全等同：使用
+    ``@tool(parse_docstring=True)`` 时，LangChain 还可从 docstring 推导参数说明；
+    本工作流则以 ``input_model`` 字段上的 ``Field.description`` 承担该职责。
+
+    因此 ``description`` 是函数级 Tool docstring 在本架构中的显式替代品，也是
+    可版本化、可审计的模型可见契约；handler docstring 仍适合记录实现细节、业务
+    原因和维护说明。内部实现的注释改动不会意外改变 LLM 所看到的 Tool 描述。
+
+    ``name`` 与 ``version`` 组成不可重复的注册表键。``frozen=True`` 防止配置对象
+    的字段被重新赋值；Python Model 类只保存在启动期定义和进程内 Registry 中，不会
+    写进 ``TaskInstance`` 的持久化 payload。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 在 SkillRegistry 中注册和查询 Handler 的稳定业务名称；与 version 共同决定
+    # 精确绑定，不能依赖版本字符串的大小比较。
+    name: str = Field(min_length=1)
+    # 与 name 共同构成精确注册键；运行中的任务必须仍能解析该版本。
+    version: str = Field(min_length=1)
+    # 面向定义作者、审计和 Agent 的能力说明，不参与调用分派。
+    description: str = ""
+    # 当前 Skill 业务参数的 Pydantic Model 类；它既生成 LLM Tool arguments Schema，
+    # 也在可信服务端执行完整运行时校验。
+    input_model: type[BaseModel]
+    # Handler 成功输出的 JSON Schema 元数据，供审计、展示或后续步骤消费。
+    output_schema: dict[str, Any] = Field(default_factory=dict)
+    # 该 Handler 允许使用的工具标识白名单；具体授权由执行器或 Guardrail 实施。
+    allowed_tools: tuple[str, ...] = ()
+    # Handler 对外部系统可能造成的影响等级，用于审计、确认和 effect ledger 策略。
+    side_effect: SideEffectLevel = SideEffectLevel.NONE
+    # `WorkflowAgent.prepare_step()` 连同全部 Tool 协议修复调用共享的总预算。该预算只
+    # 适用于 `StepAgentMode.REQUIRED`；直接节点不调用模型，也不会虚耗这段时间。它必须
+    # 与 `handler_timeout_seconds` 分开，否则慢模型会提前吃掉 Handler 的执行时限，
+    # Handler 尚未开始时又会被误报成 Skill 执行超时。
+    agent_timeout_seconds: float = Field(default=60.0, gt=0)
+    # 参数准备完成后，服务端校验和实际 Python Handler 阶段可使用的独立预算。
+    # `StepAgentMode.DISABLED` 只使用这个字段。同步 Handler 即使在线程池中被 asyncio
+    # 超时取消也可能继续运行，因此外部 I/O 仍应声明更短的自身时限并保持幂等。
+    handler_timeout_seconds: float = Field(default=60.0, gt=0)
+    # 允许的最大调度次数；是否自动重试以及何时重试由上层执行策略决定。
+    max_attempts: int = Field(default=1, ge=1)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """返回注册和精确查找使用的 ``(名称, 版本)`` 复合键。"""
+
+        return (self.name, self.version)
+
+    @field_validator("input_model")
+    @classmethod
+    def validate_input_model(cls, input_model: type[BaseModel]) -> type[BaseModel]:
+        """拒绝抽象 ``BaseModel`` 本身以及非 object 的根 Model。
+
+        允许无参数 Skill 并不意味着使用宽松 Schema；业务模块应定义一个
+        ``extra="forbid"`` 的空 Model。这样 LLM 只能提交空对象，不能借无参数步骤注入
+        未声明字段。``_validate_object_input_model()`` 还会拒绝 array/string
+        ``RootModel``，因为 Skill 参数的持久化协议固定为 JSON object。
+        """
+
+        return _validate_object_input_model(input_model, contract_name="skill")
+
+    def input_json_schema(self) -> dict[str, Any]:
+        """为当前 LLM Tool 生成 ``input_model`` 对应的 JSON Schema。
+
+        模型提供商只接收这个可序列化投影；可信服务端仍保留原始 Python Model 类并执行
+        Pydantic 校验。两者来自同一契约，可避免手写 Schema 与 Python 业务类型分叉。
+        """
+
+        return self.input_model.model_json_schema()
+
+    def normalize_input(self, value: dict[str, Any]) -> dict[str, Any]:
+        """校验并规范化 LLM 为当前 Skill 生成的业务参数。
+
+        Skill 参数会把 Pydantic 默认值写入返回结果，因为 Handler 应接收一次完整、确定
+        的调用参数。JSON 兼容结果随后进入 ``StepAgentDecision.arguments`` 和
+        ``SkillExecutionContext.prepared_input``。
+        """
+
+        validated = self.input_model.model_validate(value)
+        return validated.model_dump(mode="json")
+
+
+class WorkflowStepKind(StrEnum):
+    """``WorkflowStep`` 的可执行目标类型。
+
+    ``SKILL`` 保持既有的 Python Handler 调用路径；``SUBWORKFLOW`` 将创建一项
+    独立、可持久化的 child ``TaskInstance``，而不是在 Handler 内隐式递归调用
+    ``WorkflowEngine``。
+    """
+
+    # 直接调用一个版本固定的 Skill Handler。
+    SKILL = "skill"
+    # 原子创建并推进一个独立、可持久化的子工作流任务。
+    SUBWORKFLOW = "subworkflow"
+    # 依据 Rule、LLM 建议和/或用户选择，从声明白名单中决定后续目标。
+    ROUTER = "router"
+
+
+class StepAgentMode(StrEnum):
+    """声明一个 ``WorkflowStep`` 是否需要 LLM Agent 参与参数准备。
+
+    ``WorkflowStepKind`` 决定节点最终执行的是 Skill、Router 还是 Subworkflow；
+    ``StepAgentMode`` 则只控制普通 Skill 在调用固定 Handler 前是否经过
+    ``WorkflowAgent``。把这项选择保存进版本化 DAG，可以让恢复任务、审计记录和执行器
+    使用同一份确定性契约；如果只在 Handler 内临时判断，运行时就无法区分“模型本应
+    返回决定但失败”和“该节点设计上从未调用模型”。
+
+    第一阶段只允许 ``WorkflowStepKind.SKILL`` 使用 ``DISABLED``。Router 建议和
+    Subworkflow handoff 仍依赖各自的 Agent 协议，若直接关闭会失去候选建议或 child
+    输入的明确来源。
+    """
+
+    # 当前 Skill 必须由 WorkflowAgent 调用唯一 Tool，生成结构化执行决定。
+    REQUIRED = "required"
+    # 当前 Skill 完全跳过 LLM，直接使用受控上下文调用固定 Python Handler。
+    DISABLED = "disabled"
+
+
+class SubworkflowRef(BaseModel):
+    """一个命名空间与版本都固定的子工作流定义引用。
+
+    ``workflow_namespace``、``task_name`` 和 ``definition_version`` 共同组成
+    ``DefinitionRegistry`` 的精确键。若引用不携带命名空间，不同垂直领域就必须在整个
+    进程内协调所有 Workflow 名称，公共 Workflow 也可能因为与垂直领域同名而被错误
+    解析。该模型只描述“调用哪个定义”，不会决定 child ``TaskInstance.task_domain``；
+    运行时任务领域始终由根任务确定并沿任务树继承。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 被调用 Workflow 定义所在的注册命名空间，例如 ``common`` 或 ``insurance``。
+    workflow_namespace: str = Field(min_length=1)
+    # 被调用子工作流在 DefinitionRegistry 中的稳定名称。
+    task_name: str = Field(min_length=1)
+    # 子工作流的精确版本，避免父任务恢复时被同名最新定义静默替换。
+    definition_version: str = Field(default="1", min_length=1)
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        """返回与 ``DefinitionRegistry`` 一致的精确引用键。"""
+
+        return (
+            self.workflow_namespace,
+            self.task_name,
+            self.definition_version,
+        )
+
+
+class RouterCandidate(BaseModel):
+    """受控 Router 可以选择的一个版本固定目标。
+
+    候选必须是一个已注册 Python Skill 或一个已发布子工作流；它不能携带 Handler、
+    Python 表达式或运行时生成的 DAG。``id`` 是 Rule、LLM 建议和用户选择共享的
+    稳定标识，精确目标则完整保存在持久化决策中以便审计和恢复。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 在当前 Router 白名单内唯一的候选标识，也是 Rule、LLM 和用户提交的值。
+    id: str = Field(min_length=1)
+    # 供 UI/Agent 解释该分支用途的可展示说明。
+    description: str = ""
+    # Skill 目标的名称；与 subworkflow 二选一。
+    skill: str | None = None
+    # skill 非空时所引用的精确 Skill 版本；对子工作流候选不生效。
+    skill_version: str = Field(default="1", min_length=1)
+    # 子工作流目标；与 skill 二选一。
+    subworkflow: SubworkflowRef | None = None
+
+    @model_validator(mode="after")
+    def validate_target(self) -> RouterCandidate:
+        if self.skill is not None and self.subworkflow is not None:
+            raise ValueError("router candidate must declare exactly one target")
+        if self.skill is not None:
+            if not self.skill.strip():
+                raise ValueError("router skill candidate requires a skill")
+            return self
+        if self.subworkflow is None:
+            raise ValueError("router candidate requires a skill or subworkflow")
+        return self
+
+    @property
+    def is_skill(self) -> bool:
+        """候选是否是一个 Python Skill 目标。"""
+
+        return self.skill is not None
+
+
+class RouterDefinition(BaseModel):
+    """一个声明期白名单、可选 Rule 和用户确认策略组成的 Router。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    # 声明期固定的候选白名单，Rule、LLM 或用户都不能跳出该集合。
+    candidates: tuple[RouterCandidate, ...] = Field(min_length=1)
+    # 启动时注册的 Python Rule 名称；为空时只使用 candidates 白名单。
+    rule: str | None = Field(default=None, min_length=1)
+    # 是否始终创建选择交互；False 时可由合法 Rule/LLM 建议自动确定唯一候选。
+    require_confirmation: bool = True
+    # 需要用户选择时显示的提示文案。
+    prompt: str = "请选择下一步处理方式"
+
+    @model_validator(mode="after")
+    def validate_candidates(self) -> RouterDefinition:
+        ids = [candidate.id for candidate in self.candidates]
+        if len(ids) != len(set(ids)):
+            raise ValueError("router candidate ids must be unique")
+        return self
+
+
+class RouterDecisionSource(StrEnum):
+    """最终选中候选的来源，供审计与 UI 解释。"""
+
+    # 最终选择直接来自已注册 Rule 的确定性结果。
+    RULE = "rule"
+    # 最终选择来自通过 Rule 白名单校验的 LLM/Agent 建议。
+    LLM = "llm"
+    # 最终选择由用户回答 WorkflowInteraction 明确提交。
+    USER = "user"
+    # ``WorkflowEngine`` 在无需确认且唯一合法候选时自动确定。
+    AUTO = "auto"
+
+
+class RouterDecision(BaseModel):
+    """一次 Router 运行的可持久化筛选、建议和最终选择快照。"""
+
+    # 当前任务事实经过 Rule 筛选后仍允许执行的完整候选对象快照。
+    allowed_candidates: tuple[RouterCandidate, ...]
+    # 实际参与筛选的 Rule 名称；未配置 Rule 时为空。
+    rule_name: str | None = None
+    # Rule 给出的筛选或推荐理由，供审计和 UI 解释。
+    rule_reason: str = ""
+    # LLM/Agent 最初建议的候选 ID；即使不被接受也会保留以便审计。
+    llm_candidate_id: str | None = None
+    # LLM/Agent 生成该建议时附带的理由。
+    llm_reason: str = ""
+    # 产生建议的 WorkflowAgent 模型配置，便于 Router 后续执行 Skill 时仍可回放建议来源。
+    llm_model_name: str | None = None
+    # 产生建议的 Prompt 契约版本；Prompt 演进后可据此审计旧任务的决策环境。
+    llm_prompt_version: str | None = None
+    # LLM 建议是否通过声明白名单和 Rule 允许集校验。
+    llm_accepted: bool = False
+    # ``WorkflowEngine`` 最终展示给用户或准备自动采用的推荐候选 ID。
+    suggested_candidate_id: str | None = None
+    # 推荐候选的综合理由，可能来自 Rule、LLM 或自动决策。
+    suggestion_reason: str = ""
+    # 已经确定的候选 ID；等待用户选择阶段仍为空。
+    selected_candidate_id: str | None = None
+    # 与 selected_candidate_id 对应的完整、版本固定候选快照。
+    selected_candidate: RouterCandidate | None = None
+    # 记录最终选择来自 Rule、LLM、用户还是自动决策。
+    selection_source: RouterDecisionSource | None = None
+
+
+class RouterSelectionRequest(BaseModel):
+    """Router 等待当前用户确认或改选时的持久化展示模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    # 引导用户确认或改选的可展示问题文本。
+    prompt: str
+    # 用户本次可提交的完整、版本固定候选白名单。
+    candidates: tuple[RouterCandidate, ...]
+    # 推荐优先展示的候选 ID；为空表示没有推荐，不限制用户选择其他合法候选。
+    recommended_candidate_id: str | None = None
+    # 推荐理由或 Rule 对当前候选集合的说明。
+    reason: str = ""
+
+
+class InteractionKind(StrEnum):
+    """跨轮交互的受控类别。
+
+    这里的类别描述的是调用方应如何回答，而不是具体 UI 控件。审核/批准使用
+    ``CONFIRMATION``，Router 的确认或改选使用 ``SELECTION``；未来的外部事件可在
+    不破坏该通用读取/投递接口的前提下增加新类别。
+    """
+
+    # 请求用户补齐 input_data 中缺少的业务事实。
+    INPUT = "input"
+    # 请求用户批准或拒绝已经生成的暂存结果或外部动作。
+    CONFIRMATION = "confirmation"
+    # 请求用户接受当前候选 revision，或提交修改意见并沿静态 ReviewPolicy 回退。
+    REVIEW = "review"
+    # 请求用户从 Router 持久化候选白名单中选择一个分支。
+    SELECTION = "selection"
+
+
+class InteractionStatus(StrEnum):
+    """一个持久化交互记录的生命周期。"""
+
+    # 交互仍可被提交一次合法回答，所属步骤会据此决定是否继续。
+    PENDING = "pending"
+    # 合法回答已被 `WorkflowEngine` 消费；完全相同的回答可以幂等重放，不同回答不能
+    # 覆盖已生效决定。
+    RESOLVED = "resolved"
+    # 任务/步骤被取消、重试替换或已经结束，交互不再需要也不能再回答。
+    CANCELLED = "cancelled"
+
+
+class WorkflowInteraction(BaseModel):
+    """任务步骤向外暴露的一项带稳定 ID 的跨轮交互记录。
+
+    用户答案本身仍写入任务输入或步骤决策，不在本记录中复制可能敏感的原始值；首次
+    成功回答只额外保存一个不可逆的规范化指纹，用于判断后续调用是否是完全相同的幂等
+    重放。记录因此既能成为 API、Tool 与 UI 共享的展示/审计契约，又不会为了去重再保存
+    一份完整 `input_patch`。`id` 在一次 `StepExecution` 尝试中由 `WorkflowEngine`
+    确定性生成，重读历史快照不会改变。
+
+    如果没有 `resolved_response_fingerprint`，状态机只能知道交互已经解决，却无法区分
+    “同一回答因并行 Tool Call 或网络重试再次到达”和“调用方试图用不同回答覆盖既有
+    决定”；前者会产生无意义错误，后者又绝不能被静默接受。
+    """
+
+    # 一次步骤尝试内确定性生成的稳定交互 ID，也是提交回答时的唯一定位键。
+    id: str = Field(min_length=1)
+    # 实际等待回答的任务 ID；树级展示时不得误用根任务 ID 代替它。
+    task_id: str = Field(min_length=1)
+    # 在 task_id 所属定义中产生本次交互的步骤 ID。
+    step_id: str = Field(min_length=1)
+    # 决定调用方必须提供输入补丁、批准值还是候选 ID 的交互类别。
+    kind: InteractionKind
+    # 当前是否仍可回答；解决或取消后的记录保留用于审计。
+    status: InteractionStatus = InteractionStatus.PENDING
+    # kind 为 INPUT 时唯一非空的用户补充信息请求。
+    input_request: InputRequest | None = None
+    # kind 为 CONFIRMATION 时唯一非空的批准/拒绝说明。
+    confirmation_request: ConfirmationRequest | None = None
+    # kind 为 REVIEW 时唯一非空的候选 revision 审阅请求。
+    review_request: ReviewRequest | None = None
+    # kind 为 SELECTION 时唯一非空的 Router 候选展示请求。
+    selection_request: RouterSelectionRequest | None = None
+    # 交互进入待答状态的 UTC 时间，用于稳定排序和超时/审计展示。
+    created_at: datetime = Field(default_factory=utc_now)
+    # 回答被消费或交互被取消的 UTC 时间；仍待答时为空。
+    resolved_at: datetime | None = None
+    # 首次成功回答的规范化 SHA-256 指纹。它只用于精确重放比较，不保存回答正文；
+    # PENDING/CANCELLED 记录以及尚未由新协议消费的记录保持为 None。
+    resolved_response_fingerprint: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    # 被取消而非正常回答时的机器可读/可展示原因；正常解决时保持空字符串。
+    cancellation_reason: str = ""
+
+    @model_validator(mode="after")
+    def validate_request(self) -> WorkflowInteraction:
+        """确保类别、唯一请求和已解决回答指纹保持对应。"""
+
+        requests = (
+            self.input_request,
+            self.confirmation_request,
+            self.review_request,
+            self.selection_request,
+        )
+        if sum(request is not None for request in requests) != 1:
+            raise ValueError("workflow interaction requires exactly one request")
+        if (
+            self.resolved_response_fingerprint is not None
+            and self.status is not InteractionStatus.RESOLVED
+        ):
+            raise ValueError(
+                "only a resolved workflow interaction may have a response fingerprint"
+            )
+        if self.kind is InteractionKind.INPUT and self.input_request is not None:
+            return self
+        if (
+            self.kind is InteractionKind.CONFIRMATION
+            and self.confirmation_request is not None
+        ):
+            return self
+        if self.kind is InteractionKind.REVIEW and self.review_request is not None:
+            return self
+        if (
+            self.kind is InteractionKind.SELECTION
+            and self.selection_request is not None
+        ):
+            return self
+        raise ValueError("workflow interaction kind does not match its request")
+
+
+class WorkflowInteractionResponse(BaseModel):
+    """对一项 ``WorkflowInteraction`` 的结构化、精确投递答案。
+
+    输入交互接收一个非空 ``input_patch``；确认交互接收 ``approved``；Review 交互
+    接收 ``review``；选择交互接收已声明候选的 ``selected_candidate_id``。一个回答
+    只能对应一种交互，避免调用方把对一个 child 的答案意外广播给同树其他等待步骤。
+
+    `input_patch` 是合并进 `TaskInstance.input_data` 的普通嵌套对象，字段名必须来自
+    当前 `TaskDefinition.input_model`。`InputRequest.path` 中的 `/topic` 只用于定位
+    请求，正确回答是 `{"input_patch": {"topic": "AI"}}`，而不是
+    `{"input_patch": {"/topic": "AI"}}`。
+
+    第一次成功消费后，`TaskStateController` 会为本 Model 的规范化 JSON 保存不可逆
+    指纹。以后相同 `interaction_id` 携带完全相同的 Model 内容属于幂等重放；任何字段
+    不同都属于冲突，不能覆盖第一次回答。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 对 INPUT 交互提交的非空增量对象，会按真实字段名深度合并到目标任务 input_data；
+    # 不能把 `InputRequest.path` 的类 JSON Pointer 原样用作字典键。
+    input_patch: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "按 TaskDefinition.input_model 真实字段名组织的输入增量；"
+            "不得使用 /topic 之类的 InputRequest.path 作为键"
+        ),
+    )
+    # 对 CONFIRMATION 交互提交的批准结果；True 完成步骤，False 使步骤失败。
+    approved: bool | None = None
+    # 对 REVIEW 交互提交的接受或修改决定，内含当前候选 revision。
+    review: ReviewResponse | None = None
+    # 对 SELECTION 交互提交的候选 ID，必须属于该交互保存的候选白名单。
+    selected_candidate_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_response(self) -> WorkflowInteractionResponse:
+        """拒绝含混或空的统一交互回答。"""
+
+        values = (
+            self.input_patch is not None,
+            self.approved is not None,
+            self.review is not None,
+            self.selected_candidate_id is not None,
+        )
+        if sum(values) != 1:
+            raise ValueError("workflow interaction response requires exactly one value")
+        if self.input_patch is not None and not self.input_patch:
+            raise ValueError(
+                "input interaction response requires a non-empty input_patch"
+            )
+        if (
+            self.selected_candidate_id is not None
+            and not self.selected_candidate_id.strip()
+        ):
+            raise ValueError(
+                "selection interaction response requires a selected_candidate_id"
+            )
+        return self
+
+
+class WorkflowTaskFocus(BaseModel):
+    """一个 owner 在某个任务领域与宿主会话范围内主动选中的任务。
+
+    ``scope_id`` 通常是对话 thread ID，也可由宿主映射为其它稳定会话键。焦点不改变
+    任务状态、不会触发 Skill，并且可以指向任务树中的任意实际 child，以保证用户
+    的下一轮答案能精确投递给真正等待的节点。``task_domain`` 是焦点键的一部分；
+    如果缺少它，同一 DeerFlow thread 中后选择的医疗任务会覆盖此前的保险任务焦点，
+    ``focused_interactions`` 随后可能把回答投递到错误的垂直领域。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 焦点所属的认证用户；所有焦点读取和写入均以它作为隔离边界。
+    owner_id: str = Field(min_length=1)
+    # 根任务确定的运行时任务领域；公共 Subworkflow 继承调用方领域而不会改成 common。
+    task_domain: str = Field(min_length=1)
+    # 宿主会话、前端标签页或对话线程的稳定范围标识。
+    scope_id: str = Field(min_length=1)
+    # 当前范围中被选中的根或 child ``TaskInstance`` ID，不会改变 ``TaskStatus``。
+    task_id: str = Field(min_length=1)
+    # 最后一次切换焦点的 UTC 时间，用于并发写入和过期导航诊断。
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+def workflow_interaction_id(
+    *, task_id: str, step_id: str, kind: InteractionKind, attempt: int, ordinal: int = 0
+) -> str:
+    """生成可从旧快照重建的稳定交互 ID。
+
+    UUIDv5 不依赖进程内随机数，因此历史任务在升级后第一次被读取时即使尚未把
+    交互镜像写回 JSON payload，调用方看到的 ID 与下一轮提交时解析到的 ID 也一致。
+    """
+
+    return str(
+        uuid5(
+            NAMESPACE_URL,
+            f"business-workflow:{task_id}:{step_id}:{kind.value}:{attempt}:{ordinal}",
+        )
+    )
+
+
+def workflow_step_idempotency_key(*, task_id: str, step_id: str) -> str:
+    """为一个持久化步骤生成跨执行尝试不变的幂等键。
+
+    ``WorkflowEngine`` 会在首次调度前把这个键写入 ``StepExecution``，并在每次调用
+    Handler 时原样传入。
+    该键是外部写操作的去重边界：Handler 应将其传给支持 idempotency key 的 API，或
+    用它作为自身事务/outbox 去重记录的唯一键。它不替代外部系统的原子去重实现。
+    """
+
+    return str(
+        uuid5(NAMESPACE_URL, f"business-workflow-idempotency:{task_id}:{step_id}")
+    )
+
+
+class RouterSuggestion(BaseModel):
+    """由 Agent/LLM 适配层提供的结构化 Router 建议。
+
+    本模型不包含模型客户端或自由文本工具调用；``WorkflowEngine`` 会将 candidate_id
+    与 Rule 的
+    允许集合再次比对，越界建议不会获得执行权。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # Agent/LLM 建议的 ``RouterCandidate.id``；``WorkflowEngine`` 仍会重新校验其合法性。
+    candidate_id: str = Field(min_length=1)
+    # 建议该候选的可审计理由，不会绕过 Rule 或用户确认策略。
+    reason: str = ""
+    # 当前 Workflow 的逻辑 Agent 所使用的可选模型名称；由 Engine 仅用于审计投影。
+    model_name: str | None = None
+    # 当前 Workflow 的固定 Prompt 版本；不参与 Rule 或候选权限判断。
+    prompt_version: str = "1"
+
+
+class RouterRuleResult(BaseModel):
+    """启动期注册的 Python Rule 返回的受控候选集合与可选展示提示。
+
+    `RouterRuleResult` 是领域 Rule 与通用 `RouterCoordinator` 之间的窄接口：Rule
+    可以筛选或推荐定义期已经声明的候选，也可以基于受检任务输入和依赖输出生成本次
+    `RouterSelectionRequest` 的展示 prompt，但不能创建候选、执行 Handler 或直接改变
+    `StepExecution`。如果没有可选 `selection_prompt`，运行时只能展示
+    `RouterDefinition.prompt` 的静态文本，像教程文章大纲、初稿这类运行期结果就无法在
+    用户选择前确定性呈现；如果把动态 prompt 交给 LLM suggestion 的自由 `reason`，
+    又无法保证字段完整且会混淆 Rule 与模型的职责。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # Rule 依据当前任务事实筛选后允许继续参与决策的候选 ID 集合。
+    allowed_candidate_ids: tuple[str, ...]
+    # Rule 推荐的候选 ID；必须同时属于 allowed_candidate_ids 才会被采用。
+    recommended_candidate_id: str | None = None
+    # Rule 的业务判断说明，写入 RouterDecision 供审计、UI 和 Agent 解释。
+    reason: str = ""
+    # 可选的本次选择提示。`RouterCoordinator` 只把它投影到
+    # `RouterSelectionRequest.prompt`，不会把其中内容解释为候选 ID 或执行指令；为空时
+    # 继续使用版本化 `RouterDefinition.prompt`。该字段让领域 Rule 能确定性展示运行期
+    # 依赖输出，同时保持 Router 候选白名单和状态迁移仍由通用协调器控制。
+    selection_prompt: str | None = Field(default=None, min_length=1)
+
+
+class WorkflowStep(BaseModel):
+    """任务 DAG 中声明一个 Skill 或子工作流调用的不可变节点。
+
+    步骤仅描述拓扑和目标，不保存执行结果。依赖目标是否存在、是否重复及是否形成环，
+    需要在拥有完整步骤集合的 ``TaskDefinition`` 中统一验证；子工作流的跨定义引用
+    和嵌套环由 ``WorkflowEngine`` / ``WorkflowCatalog`` 在装配期验证。
+
+    使用 ``WorkflowPipeline`` 时，本类是 ``PipelineNode`` 的编译产物：Pipeline 先用
+    ``PipelineNode.target`` 表示尚未展开的 Skill、子工作流或 Router，再解析阶段和
+    ``after`` 依赖，将其转换为本类明确的 ``kind``、目标字段与 ``depends_on``。
+    两者共享稳定 ``id`` 和节点 ``description``；但 ``PipelineNode`` 仅用于 DSL
+    构建期，本类会保存到 ``TaskDefinition.steps``，并成为运行、持久化和任务恢复所用
+    的版本化契约。也可以绕过 Pipeline 直接创建本类。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # 同一 TaskDefinition 内唯一的步骤标识，也是运行时 steps 和输出映射的字典键。
+    id: str = Field(min_length=1)
+    # 决定本节点是直接执行 Skill、创建子工作流，还是先运行 Router 决策。
+    kind: WorkflowStepKind = WorkflowStepKind.SKILL
+    # kind 为 SKILL 时必填的 Handler 名称；其他节点类型必须为空。
+    skill: str | None = None
+    # skill 对应的精确版本；SKILL 外的节点类型不使用该字段。
+    skill_version: str = Field(default="1", min_length=1)
+    # kind 为 SUBWORKFLOW 时必填的 ``SubworkflowRef``；其他类型必须为空。
+    subworkflow: SubworkflowRef | None = None
+    # kind 为 ROUTER 时必填的受控候选、Rule 和确认策略定义；其他类型必须为空。
+    router: RouterDefinition | None = None
+    # 当前步骤开始前必须成功结束的直接前置步骤 ID；声明顺序不影响依赖语义。
+    depends_on: tuple[str, ...] = ()
+    # 节点业务用途说明，供配置审阅、UI 和 Agent 理解 DAG，不参与运行分派。
+    description: str = ""
+    # 是否允许 REQUIRED Agent 通过当前唯一 Tool 显式返回 SKIP。默认 False 让每个
+    # 步骤保持必需；零 Tool Call 不再承担业务语义，只会被视为模型协议错误。
+    allow_skip: bool = False
+    # 控制普通 Skill 是否在 Handler 前经过 WorkflowAgent。DISABLED 节点没有
+    # StepAgentDecision，也不会创建 Agent 消息，但仍保留完整工作流执行边界。
+    agent_mode: StepAgentMode = StepAgentMode.REQUIRED
+    # 可选的受控反馈策略。只有普通 Skill 可以生成 ReviewRequest；策略固定回退目标
+    # 和次数上限，运行时不得从 Handler 输出或用户回答中接受任意步骤 ID。
+    review_policy: ReviewPolicy | None = None
+
+    @model_validator(mode="after")
+    def validate_target(self) -> WorkflowStep:
+        """确保每个节点恰好声明一种可执行目标。"""
+
+        if self.kind is WorkflowStepKind.SKILL:
+            if self.skill is None or not self.skill.strip():
+                raise ValueError("skill workflow step requires skill")
+            if self.subworkflow is not None or self.router is not None:
+                raise ValueError(
+                    "skill workflow step must not declare subworkflow or router"
+                )
+        elif self.kind is WorkflowStepKind.SUBWORKFLOW:
+            if self.subworkflow is None:
+                raise ValueError("subworkflow step requires subworkflow reference")
+            if self.skill is not None or self.router is not None:
+                raise ValueError("subworkflow step must not declare skill or router")
+        elif self.router is None:
+            raise ValueError("router workflow step requires router definition")
+        elif self.skill is not None or self.subworkflow is not None:
+            raise ValueError(
+                "router workflow step must not declare skill or subworkflow"
+            )
+        if self.allow_skip and self.kind is not WorkflowStepKind.SKILL:
+            # SKIP 只属于普通 Skill 的显式 Agent 决定。Router 和 Subworkflow 决定
+            # DAG 分支或 child 生命周期，若允许它们消失，会让拓扑语义不可预测。
+            raise ValueError("only skill workflow steps may allow skip")
+        if (
+            self.agent_mode is StepAgentMode.DISABLED
+            and self.kind is not WorkflowStepKind.SKILL
+        ):
+            raise ValueError("only skill workflow steps may disable the workflow agent")
+        if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
+            # DISABLED 节点没有 StepAgentDecision，不能伪造一个 SKIP 决定。确定性的
+            # 条件分支应由 Router 或独立节点表达，而不是复用 LLM 专属的 allow_skip。
+            raise ValueError("direct workflow steps may not allow agent skip")
+        if self.review_policy is not None and self.kind is not WorkflowStepKind.SKILL:
+            # Router 与 Subworkflow 拥有独立选择和 child 生命周期；允许 Review 直接
+            # 重置它们会产生无法安全解绑的候选或子任务。第一版仅允许普通 Skill。
+            raise ValueError("only skill workflow steps may declare review_policy")
+        return self
+
+
+class WorkflowAgentDefinition(BaseModel):
+    """一个 ``TaskDefinition`` 专属逻辑 Agent 的版本化配置。
+
+    该配置只描述模型选择和 Prompt 契约；实际 ``BaseChatModel`` 由宿主通过
+    ``WorkflowModelFactory`` 在启动期创建。这样工作流核心无需依赖 DeerFlow 的模型
+    配置，同时每个工作流仍拥有独立的逻辑 Agent、消息历史和 Tool scope。若把这项配置
+    放在进程全局，父子工作流会隐式复用 Prompt 与能力边界，无法实现隔离。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # None 表示由宿主选择默认模型；明确名称可让某个工作流使用专门模型。
+    model_name: str | None = None
+    # 工作流特有的业务指令。通用安全和受控执行约束由 WorkflowAgent 额外附加。
+    system_prompt: str = Field(min_length=1)
+    # Prompt 发生语义变更时递增，用于审计历史任务使用的 Agent 契约。
+    prompt_version: str = Field(default="1", min_length=1)
+    # 每次模型调用从任务专属历史中读取的最大消息数，限制长期任务的上下文膨胀。
+    max_history_messages: int = Field(default=24, ge=0)
+    # 一次步骤准备允许的模型协议尝试总数；默认 3 表示首次响应不合法时最多再进行两次
+    # 受控修复调用。`max_protocol_attempts` 只覆盖 Handler 尚未开始前的 Tool 协议窗口，
+    # 不负责 Provider 网络重试，也绝不重新执行已经接触业务代码或外部副作用的 Handler。
+    # 如果没有这一上限，持续返回 malformed arguments 的模型可能让同一步骤无限占用
+    # Worker；如果只允许一次修复，偶发的连续 JSON 序列化错误又会过早终止整个 Workflow。
+    max_protocol_attempts: int = Field(default=3, ge=1)
+
+
+class TaskDefinition(BaseModel):
+    """在任务启动前完成校验的不可变、版本化工作流 DAG。
+
+    一个 ``TaskInstance`` 只记录 ``workflow_namespace``、名称和定义版本，而不内嵌
+    整张图；恢复时 ``WorkflowEngine`` 用这三个值组成的精确键重新解析定义。因此已
+    发布版本的拓扑和步骤标识应保持稳定，行为变更通常应创建新版本而不是改写旧版本。
+
+    ``input_model`` 是根任务输入、跨轮 ``input_patch`` 以及 subworkflow handoff 共同
+    使用的 Pydantic 契约。没有这份统一 Model 时，根任务启动、用户补充资料和父 Agent
+    创建 child 可能采用不同校验规则，使同一个 ``TaskInstance.input_data`` 在不同入口
+    具有不同语义。定义只存在于应用启动期和进程内 Registry；Repository 持久化的是
+    定义名称、版本和规范化后的 JSON 输入，不会序列化 Python Model 类。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # Workflow 定义在 ``DefinitionRegistry`` 中的命名空间。它解决定义定位和跨领域
+    # 依赖问题，不是任务实例的查询隔离条件；后者由 ``TaskInstance.task_domain`` 表示。
+    workflow_namespace: str = Field(min_length=1)
+    # 工作流在 DefinitionRegistry 中的稳定业务名称。
+    name: str = Field(min_length=1)
+    # 与 name 共同构成不可变定义键；已运行任务据此恢复原始 DAG。
+    version: str = Field(min_length=1)
+    # 面向配置作者、运维和 Agent 的任务总体说明。
+    description: str = ""
+    # 每个工作流独立的 LLM Agent 配置；TaskDefinition 因此不再支持无 Agent 的直接步骤执行。
+    agent: WorkflowAgentDefinition
+    # 整个任务启动、交互补充和 child handoff 都必须满足的 Pydantic Model。
+    input_model: type[BaseModel]
+    # 按声明顺序保存的完整 DAG 节点集合；依赖和环由 validate_graph 在加载期校验。
+    steps: tuple[WorkflowStep, ...] = ()
+
+    @field_validator("input_model")
+    @classmethod
+    def validate_input_model(cls, input_model: type[BaseModel]) -> type[BaseModel]:
+        """拒绝抽象 ``BaseModel`` 本身以及非 object 的任务根 Model。"""
+
+        return _validate_object_input_model(
+            input_model,
+            contract_name="task",
+            reserved_properties=frozenset({"__workflow_parent__"}),
+        )
+
+    def input_json_schema(self) -> dict[str, Any]:
+        """生成供父 ``WorkflowAgent`` 准备 subworkflow handoff 的 JSON Schema。"""
+
+        return self.input_model.model_json_schema()
+
+    def normalize_input(self, value: dict[str, Any]) -> dict[str, Any]:
+        """校验任务业务输入，并保留“字段缺失”和“字段采用默认值”的区别。
+
+        ``exclude_unset=True`` 刻意不把未提交的可选字段写进 ``TaskInstance.input_data``。
+        工作流可据此判断事实尚未提供并创建 ``InputRequest``；如果自动写入 ``None`` 或
+        空集合，领域代码可能把“未知”误判成“用户明确提供了空值”。
+        """
+
+        validated = self.input_model.model_validate(value)
+        return validated.model_dump(mode="json", exclude_unset=True)
+
+    @model_validator(mode="after")
+    def validate_graph(self) -> TaskDefinition:
+        """在配置加载期拒绝重复节点、悬空依赖和任意长度的依赖环。
+
+        先执行局部检查以给出针对性错误，再用深度优先遍历发现长度大于一的环。
+        这样不合法图不会在运行时因没有就绪步骤而悄然表现为 ``BLOCKED``。
+        """
+
+        ids = [step.id for step in self.steps]
+        if len(ids) != len(set(ids)):
+            raise ValueError("workflow step ids must be unique")
+
+        known = set(ids)
+        for step in self.steps:
+            unknown = set(step.depends_on) - known
+            if unknown:
+                raise ValueError(
+                    f"step {step.id!r} has unknown dependencies: {sorted(unknown)}"
+                )
+            if step.id in step.depends_on:
+                raise ValueError(f"workflow dependency cycle includes {step.id!r}")
+
+        # ``visiting`` 表示当前 DFS 路径，重新进入它即可识别回边；``visited``
+        # 让共享前置节点只检查一次，同时保持按声明顺序的确定性报错位置。
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        dependencies = {step.id: step.depends_on for step in self.steps}
+
+        def visit(step_id: str) -> None:
+            """从一个节点沿其依赖边 DFS，检测回到当前路径的边。"""
+
+            if step_id in visiting:
+                raise ValueError(f"workflow dependency cycle detected at {step_id!r}")
+            if step_id in visited:
+                return
+            visiting.add(step_id)
+            for dependency in dependencies[step_id]:
+                visit(dependency)
+            visiting.remove(step_id)
+            visited.add(step_id)
+
+        for step_id in ids:
+            visit(step_id)
+
+        # Review 的反馈边不加入 depends_on，因此基础图仍保持 DAG。这里额外验证每条
+        # 反馈只指向当前步骤自身或其静态祖先；若允许跳到任意无关节点，回退时就无法
+        # 确定哪些完成输出依赖旧结果，也无法保证重新调度后仍能到达 Review 步骤。
+        ancestors: dict[str, set[str]] = {}
+
+        def collect_ancestors(step_id: str) -> set[str]:
+            cached = ancestors.get(step_id)
+            if cached is not None:
+                return cached
+            result: set[str] = set()
+            for dependency in dependencies[step_id]:
+                result.add(dependency)
+                result.update(collect_ancestors(dependency))
+            ancestors[step_id] = result
+            return result
+
+        for step in self.steps:
+            policy = step.review_policy
+            if policy is None:
+                continue
+            target = policy.revise_to_step_id
+            if target not in known:
+                raise ValueError(
+                    f"step {step.id!r} review target is unknown: {target!r}"
+                )
+            if target != step.id and target not in collect_ancestors(step.id):
+                raise ValueError(
+                    f"step {step.id!r} review target must be itself or an ancestor: "
+                    f"{target!r}"
+                )
+        return self
+
+    def feedback_region_step_ids(self, source_step_id: str) -> tuple[str, ...]:
+        """返回一次 revise 可能重新执行的全部步骤 ID。
+
+        运行时会失效反馈目标及其全部后代，但 ``source_step_id`` 的严格后代在 Review
+        被接受前不可能开始，因此它们不属于“已经执行后会被重放”的危险区间。真正需要
+        在装配期检查副作用的集合是：
+
+        ``反馈目标的 descendants - Review 步骤的 strict descendants``。
+
+        这个定义除了覆盖反馈目标到 Review 的直接路径，也覆盖从目标分叉出去、可能与
+        Review 并行完成的旁路。若只检查两者之间的祖先路径，旁路写操作可能已经提交，
+        revise 后却被清空状态并再次执行；若把 Review 之后的所有正常提交步骤也算进来，
+        又会错误禁止“先 Review、接受后再写库”的安全工作流。
+        """
+
+        by_id = {step.id: step for step in self.steps}
+        source = by_id[source_step_id]
+        if source.review_policy is None:
+            raise ValueError(f"step {source_step_id!r} has no review_policy")
+        target_id = source.review_policy.revise_to_step_id
+
+        reverse_dependencies: dict[str, list[str]] = {
+            step.id: [] for step in self.steps
+        }
+        for step in self.steps:
+            for dependency in step.depends_on:
+                reverse_dependencies[dependency].append(step.id)
+        def descendants_of(step_id: str) -> set[str]:
+            """收集包含起点自身的传递后代集合。"""
+
+            result: set[str] = set()
+            pending_descendants = [step_id]
+            while pending_descendants:
+                current = pending_descendants.pop()
+                if current in result:
+                    continue
+                result.add(current)
+                pending_descendants.extend(reverse_dependencies[current])
+            return result
+
+        descendants_of_target = descendants_of(target_id)
+        strict_descendants_of_source = descendants_of(source_step_id) - {
+            source_step_id
+        }
+        region = descendants_of_target - strict_descendants_of_source
+        return tuple(step.id for step in self.steps if step.id in region)
+
+    def descendant_step_ids(self, step_id: str) -> tuple[str, ...]:
+        """按定义顺序返回指定步骤及其全部传递后代，供运行时失效旧输出。"""
+
+        descendants = {step_id}
+        changed = True
+        while changed:
+            changed = False
+            for step in self.steps:
+                if step.id in descendants:
+                    continue
+                if any(dependency in descendants for dependency in step.depends_on):
+                    descendants.add(step.id)
+                    changed = True
+        return tuple(step.id for step in self.steps if step.id in descendants)
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        """返回定义注册表和任务恢复使用的精确三元组键。"""
+
+        return (self.workflow_namespace, self.name, self.version)
+
+
+class StepExecution(BaseModel):
+    """单个已配置步骤的可序列化执行状态。
+
+    ``TaskInstance.steps`` 以 ``WorkflowStep.id`` 为键保存该模型。它只记录一次
+    工作流运行中该节点的当前/最近状态；完整的版本历史由 SQL Repository 的追加式
+    审计事件提供。
+    """
+
+    # 当前步骤所处的细粒度生命周期；任务 status 由所有步骤状态汇总得出。
+    status: StepStatus = StepStatus.PENDING
+    # 已经被实际认领并准备调用 Handler 的次数；等待交互本身不额外增加该计数。
+    attempts: int = 0
+    # 最近一次成功返回的暂存输出；确认、输入补充或子工作流完成前也可能尚未投影。
+    output: dict[str, Any] = Field(default_factory=dict)
+    # 最近一次 LLM 预处理的受控决定；重试写操作时可复用这份已审计的参数而非重新猜测。
+    agent_decision: (
+        StepAgentDecision | RouterAgentDecision | SubworkflowAgentDecision | None
+    ) = None
+    # WAITING_INPUT 时尚未满足的结构化问题集合；全部解决后 ``WorkflowEngine`` 才重新
+    # 调度该 ``WorkflowStep``。
+    input_requests: tuple[InputRequest, ...] = ()
+    # WAITING_CONFIRMATION 时唯一待批准的请求；得到结果后会被清空。
+    confirmation_request: ConfirmationRequest | None = None
+    # WAITING_REVIEW 时唯一待审阅的候选请求；接受或回退后会被清空。
+    review_request: ReviewRequest | None = None
+    # 当前步骤已经向用户展示过的候选版本号。每次 Handler 返回新的 ReviewRequest 时
+    # 单调递增，用户必须在 ReviewResponse 中回传同一个值。
+    review_revision: int = Field(default=0, ge=0)
+    # 当前 ReviewPolicy 已消费的 revise 次数；accept 不增加。该计数用于执行
+    # max_revisions 上限，并在回退重置步骤状态时保留。
+    revision_count: int = Field(default=0, ge=0)
+    # 最近一次把执行重新导向当前步骤的修改意见。Engine 会把它显式注入 Handler 和
+    # WorkflowAgent；它不是客户事实，因此不进入 TaskInstance.input_data。
+    revision_feedback: RevisionFeedback | None = None
+    # ROUTER 运行后的完整筛选、建议和最终选择快照，恢复时不得重新猜测历史决定。
+    router_decision: RouterDecision | None = None
+    # WAITING_SELECTION 时面向用户的候选展示请求；选择完成后通常不再保留。
+    selection_request: RouterSelectionRequest | None = None
+    # 与本步骤当前等待状态关联的 WorkflowInteraction.id 集合，用于精确校验回答归属。
+    interaction_ids: tuple[str, ...] = ()
+    # SUBWORKFLOW 原子创建的直接 child ``TaskInstance`` ID；即使 child 终态也保留用于
+    # 审计和树展示。
+    child_task_id: str | None = None
+    # 最近一次从 child_task_id 读取并投影到父步骤的任务汇总状态。
+    child_task_status: TaskStatus | None = None
+    # Handler、确认、Router 或 child ``TaskInstance`` 失败时记录的简短诊断信息，不存放
+    # 完整异常堆栈。
+    error: str | None = None
+    # 当前或最近一次执行 lease 的随机围栏标识，用于拒绝失租 worker 的晚到结果。
+    execution_id: str | None = None
+    # 同一 task/step 跨重试保持不变的外部写去重键，应传递给支持幂等的提供方。
+    idempotency_key: str | None = None
+    # 当前执行 lease 的 UTC 截止时间；超过后其他推进可将失联步骤恢复为失败。
+    lease_expires_at: datetime | None = None
+    # worker 最近一次成功续租的 UTC 时间，用于观测长时 Handler 是否仍存活。
+    last_heartbeat_at: datetime | None = None
+    # 当前/最近一次 Handler 尝试开始的 UTC 时间，是按单次尝试计算超时的基准。
+    attempt_started_at: datetime | None = None
+    # 本步骤第一次开始尝试的 UTC 时间，保留其历史起点而不会随重试覆盖。
+    started_at: datetime | None = None
+    # ``StepExecution`` 最后一次被状态机、结果提交或恢复逻辑更新的 UTC 时间。
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class TaskInstance(BaseModel):
+    """一个所有者及可选业务主体对应的可持久化 ``TaskInstance`` 运行快照。
+
+    ``TaskInstance`` 绑定 ``TaskDefinition`` 的命名空间、名称和版本，并记录根任务
+    决定的 ``task_domain``、所有者以及可选的业务/对话关联。``Repository`` 的所有读取
+    必须同时带 ``owner_id`` 与 ``task_domain``；前者隔离租户，后者隔离同一租户下的
+    垂直任务能力。``revision`` 则让并发对话轮次采用乐观锁，避免较早读取到的快照
+    静默覆盖较新的推进结果。
+    """
+
+    # ``TaskInstance`` UUID；仅用于定位，授权始终依赖 owner_id 而非该值本身。
+    id: str = Field(default_factory=lambda: str(uuid4()))
+    # 创建本任务所使用的 Workflow 定义命名空间；恢复定义时与名称、版本共同使用。
+    workflow_namespace: str = Field(min_length=1)
+    # 根任务确定的运行时领域。所有受管 child 均继承该值，使整棵树能作为一个隔离单元查询。
+    task_domain: str = Field(min_length=1)
+    # 启动时选定的工作流定义名称。
+    task_name: str = Field(min_length=1)
+    # 启动时冻结的定义版本；恢复必须使用它而非同名最新版本。
+    definition_version: str = Field(min_length=1)
+    # 任务的租户/资源所有者；Repository 的每次读写都必须用它隔离数据。
+    owner_id: str = Field(min_length=1)
+    # 可选的领域主体标识，例如客户或订单，用于业务筛选而非 DAG 调度。
+    subject_id: str | None = None
+    # 可选的宿主对话/会话线程标识，用于导航、列表筛选和 UI 关联。
+    thread_id: str | None = None
+    # 受管 child ``TaskInstance`` 的直接父 ``TaskInstance`` ID；根任务为空。
+    parent_task_id: str | None = None
+    # 创建该 child ``TaskInstance`` 的父 ``WorkflowStep`` ID；与 parent_task_id 同时存在时
+    # 才构成受管调用边。
+    parent_step_id: str | None = None
+    # 整棵受管 ``TaskInstance`` 树的根 ID；根任务等于自身，便于跨层查询和传播限制。
+    root_task_id: str | None = None
+    # 相对根任务的层级，根为 0；用于子工作流深度限制和树形诊断。
+    depth: int = Field(default=0, ge=0)
+    # 所有步骤汇总得出的对外任务生命周期，或由 suspend/cancel 显式设置。
+    status: TaskStatus = TaskStatus.READY
+    # 跨对话轮次累积的任务输入事实；精确输入交互会将 patch 深度合并到此处。
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    # 已成功完成步骤按步骤 ID 投影出的稳定输出，不包含仅暂存或失败步骤的结果。
+    output_data: dict[str, Any] = Field(default_factory=dict)
+    # 当前 TaskInstance 专属 Agent 的有限消息历史；父子任务不共享此字段。
+    agent_messages: tuple[WorkflowAgentMessage, ...] = ()
+    # 每个声明步骤的运行时快照，键必须等于 WorkflowStep.id。
+    steps: dict[str, StepExecution] = Field(default_factory=dict)
+    # 全部跨轮交互审计记录，键等于交互 ID；已解决/取消记录也必须保留。
+    interactions: dict[str, WorkflowInteraction] = Field(default_factory=dict)
+    # 每次 Review revise 的业务审计索引，记录反馈、回退目标和被替换的旧输出。
+    revision_history: tuple[WorkflowRevisionRecord, ...] = ()
+    # 当前仍待答交互的按时间排序缓存投影，仅供读取展示，不能作为提交来源修改。
+    pending_interactions: tuple[WorkflowInteraction, ...] = ()
+    # 当前所有 WAITING_INPUT 步骤的去重请求视图，仅供展示，不保存用户答案。
+    pending_inputs: tuple[InputRequest, ...] = ()
+    # 当前 Router 选择请求的任务级展示视图；精确回答仍必须使用 pending_interactions。
+    pending_selections: tuple[RouterSelectionRequest, ...] = ()
+    # 调用 suspend 时记录的业务原因；恢复成功后清空，不等同于失败错误。
+    suspension_reason: str | None = None
+    # 任务汇总级最近失败诊断，便于调用方展示；详情仍应查看具体步骤和 effect ledger。
+    error: str | None = None
+    # Repository 成功保存时递增的乐观锁版本，调用方不可自行推断或修改。
+    revision: int = 0
+    # ``TaskInstance`` 首次创建并写入存储的 UTC 时间。
+    created_at: datetime = Field(default_factory=utc_now)
+    # 任务完整快照最近一次成功保存的 UTC 时间。
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def normalize_lineage(self) -> TaskInstance:
+        """补齐旧快照缺失的根任务 ID，并拒绝无父任务的父步骤引用。"""
+
+        if self.parent_step_id is not None and self.parent_task_id is None:
+            raise ValueError("parent_step_id requires parent_task_id")
+        if self.root_task_id is None:
+            # 历史快照没有树字段时，将它们视为独立根任务；旧的 parent_task_id 只是
+            # 业务关联，并不一定是由 Subworkflow 节点创建的调用边。
+            self.root_task_id = self.id
+        return self
+
+    @classmethod
+    def from_definition(
+        cls,
+        definition: TaskDefinition,
+        *,
+        task_domain: str,
+        owner_id: str,
+        subject_id: str | None = None,
+        thread_id: str | None = None,
+        parent_task_id: str | None = None,
+        parent_step_id: str | None = None,
+        root_task_id: str | None = None,
+        depth: int = 0,
+        input_data: dict[str, Any] | None = None,
+        task_id: str | None = None,
+    ) -> TaskInstance:
+        """依据已验证 ``TaskDefinition`` 创建尚未执行的 ``READY`` ``TaskInstance``。
+
+        此工厂先用 ``TaskDefinition.input_model`` 校验并规范化业务输入，再把定义的
+        ``workflow_namespace`` 与调用方给出的 ``task_domain`` 分别写入实例，最后建立
+        每个步骤的 ``PENDING`` 状态。它不会注册、持久化或调用 Handler，这些职责分别
+        属于 ``WorkflowEngine.start``、Repository 和 ``WorkflowEngine.advance``。根任务
+        由应用服务显式给出 ``task_domain``；child 则由 ``TaskTreeOrchestrator`` 传入父
+        任务的同一值，避免公共 Workflow 改变整棵任务树的运行时隔离边界。
+        """
+
+        resolved_task_id = task_id or str(uuid4())
+        normalized_input = definition.normalize_input(input_data or {})
+        return cls(
+            id=resolved_task_id,
+            workflow_namespace=definition.workflow_namespace,
+            task_domain=task_domain,
+            task_name=definition.name,
+            definition_version=definition.version,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            thread_id=thread_id,
+            parent_task_id=parent_task_id,
+            parent_step_id=parent_step_id,
+            root_task_id=root_task_id or resolved_task_id,
+            depth=depth,
+            input_data=normalized_input,
+            steps={step.id: StepExecution() for step in definition.steps},
+        )
+
+
+class SkillExecutionResult(BaseModel):
+    """Skill Handler 单次尝试执行后返回给 ``WorkflowEngine`` 的结构化结果。
+
+    ``output`` 总会先写入 ``StepExecution`` 的暂存输出。存在 ``input_requests`` 时，
+    ``WorkflowEngine`` 让 ``StepExecution``
+    等待补充输入；否则存在 ``confirmation_request`` 时等待人工批准；否则存在
+    ``review_request`` 时等待用户接受或修改；三者都没有时才完成步骤并投影输出到
+    任务级 ``output_data``。Handler 不应同时返回多种屏障，Engine 按上述顺序处理。
+    """
+
+    # Handler 已计算出的结果；即使随后等待输入或确认，也先作为步骤暂存 output 保存。
+    output: dict[str, Any] = Field(default_factory=dict)
+    # 非空时要求 ``WorkflowEngine`` 进入 WAITING_INPUT，并为每项请求创建可持久化交互。
+    input_requests: tuple[InputRequest, ...] = ()
+    # input_requests 为空且本字段非空时，要求 ``WorkflowEngine`` 进入
+    # WAITING_CONFIRMATION。
+    confirmation_request: ConfirmationRequest | None = None
+    # input_requests 与 confirmation_request 均为空且本字段非空时，要求 Engine
+    # 检查当前 WorkflowStep.review_policy 后进入 WAITING_REVIEW。
+    review_request: ReviewRequest | None = None
+
+
+class SkillExecutionContext(BaseModel):
+    """``WorkflowEngine`` 调用一个 Skill Handler 时提供的隔离上下文快照。
+
+    当前模型本身不是冻结对象，但 Handler 应将其视为只读输入：``WorkflowEngine``
+    在调度前为
+    ``task``、``input_data`` 和 ``dependency_outputs`` 创建深拷贝，直接修改这些值
+    不会写回持久化任务。Handler 必须通过 ``SkillExecutionResult`` 表达新的输出、
+    补充输入请求或确认屏障。
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # 本波调度开始时的完整任务深拷贝，只读使用，修改不会写回 Repository。
+    task: TaskInstance
+    # 当前唯一被允许执行的定义节点；Handler 不应自行跳转到其他步骤。
+    step: WorkflowStep
+    # 调度时复制的跨轮任务输入快照，包含此前已精确回答的业务事实。
+    input_data: dict[str, Any]
+    # 仅包含当前步骤直接依赖的完成输出，键为依赖步骤 ID。
+    dependency_outputs: dict[str, dict[str, Any]]
+    # LLM 为当前固定 Skill 构造并经 Engine 校验的业务参数；不包含可信运行时身份或租约。
+    prepared_input: dict[str, Any] = Field(default_factory=dict)
+    # 生成 prepared_input 的完整受控决定，供 Handler 解释业务理由但不得绕过 Engine 状态机。
+    agent_decision: StepAgentDecision | None = None
+    # 当前步骤因受控反馈边重新执行时的最新修改意见；首次执行时为 None。
+    revision_feedback: RevisionFeedback | None = None
+    # 本次 lease 的随机执行标识，供日志、effect ledger 和执行结果围栏关联。
+    execution_id: str = ""
+    # 同一 task/step 稳定的去重键，外部写操作应使用它抵御重试或重复投递。
+    idempotency_key: str = ""
+    # 本次调用可用的 effect 账本门面；它是连接 Repository 的运行时 capability，不是
+    # 可持久化业务数据。``exclude=True`` 只保证 ``model_dump()`` 等序列化投影不展示
+    # 该对象，不代表 Pydantic 深拷贝时会自动跳过它；实际 Handler 上下文必须由
+    # ``WorkflowAgent._build_handler_context()`` 保留同一引用。若把 SQL ledger 当作普通
+    # 字段深拷贝，会沿 ``async_sessionmaker`` 进入 DBAPI module 并触发 pickle 错误。
+    # 缺省为 ``None`` 表示宿主没有为本次执行提供外部 effect 能力。
+    effect_ledger: Any | None = Field(default=None, exclude=True, repr=False)
+
+
+class RouterRuleContext(BaseModel):
+    """Rule 执行时获得的只读任务、依赖输出和白名单候选快照。"""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # Rule 运行时看到的完整任务快照，应只读，不得直接篡改状态。
+    task: TaskInstance
+    # 正在决策的 ROUTER 定义步骤。
+    step: WorkflowStep
+    # 当前任务累积输入的隔离快照，供 Rule 按业务事实筛选候选。
+    input_data: dict[str, Any]
+    # 当前 Router 直接依赖步骤的完成输出快照，键为步骤 ID。
+    dependency_outputs: dict[str, dict[str, Any]]
+    # 声明期候选白名单的完整快照；Rule 返回值只能从该集合中选择 ID。
+    candidates: tuple[RouterCandidate, ...]

@@ -1,0 +1,41 @@
+[project]
+name = "business-domain"
+version = "0.1.0"
+description = "Independent business-platform runtime and DeerFlow integration"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.13",
+    "langchain-core>=1.2.0",
+    "pydantic>=2.12.5",
+    "sqlalchemy[asyncio]>=2.0,<3.0",
+]
+
+[project.optional-dependencies]
+deerflow = [
+    "deerflow-harness>=2.1.0",
+    "fastapi>=0.115.0",
+    "langchain-core>=1.2.0",
+]
+
+[project.entry-points."deerflow.gateway_extensions"]
+business = "business_platform.integrations.deerflow.extension:get_gateway_extension"
+
+[dependency-groups]
+dev = [
+    "aiosqlite>=0.19",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.3.0",
+    "ruff>=0.14.11",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/business_platform"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/business_platform/persistence/migrations/alembic.ini" = "business_platform/persistence/migrations/alembic.ini"
+"src/business_platform/persistence/migrations/script.py.mako" = "business_platform/persistence/migrations/script.py.mako"

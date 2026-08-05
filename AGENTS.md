@@ -44,6 +44,7 @@ deer-flow/
 ├── config.example.yaml             # Template → copy to config.yaml (gitignored) at repo root
 ├── extensions_config.example.json  # Template → copy to extensions_config.json (gitignored): MCP servers + skills
 ├── business/                        # Independently publishable business-domain package
+│   ├── docs/                          # Product, architecture, and work-progress documentation
 │   └── src/business_platform/         # Namespaced workflows, controlled Review feedback, subject memory, insurance review/recommendation + DeerFlow adapter
 ├── backend/                        # Python backend — see backend/AGENTS.md
 │   ├── Makefile                    # Per-module backend commands (dev, gateway, test, lint, migrate-rev)
