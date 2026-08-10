@@ -30,7 +30,8 @@ def upgrade() -> None:
     """
 
     # 主体记忆当前快照以 owner、subject、memory_type 三元组作为业务唯一范围，
-    # ``version`` 用于后续 Patch 和候选确认的乐观锁比较。
+    # ``version`` 用于后续更新、删除和候选确认的乐观锁比较。逻辑删除保留最后完整
+    # data_json，但正式读取只选择 status=active；删除并不等于跨审计表的物理清除。
     op.create_table(
         "business_subject_memories",
         sa.Column("id", sa.String(length=36), nullable=False),
@@ -39,6 +40,9 @@ def upgrade() -> None:
         sa.Column("memory_type", sa.String(length=128), nullable=False),
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("data_json", sa.JSON(), nullable=False),
+        sa.Column("status", sa.String(length=24), nullable=False),
+        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("deletion_reason", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.PrimaryKeyConstraint("id"),
@@ -62,7 +66,8 @@ def upgrade() -> None:
         unique=False,
     )
 
-    # revision 表只追加每次提交的补丁和来源信息，不承担当前文档读取职责。
+    # revision 表只追加每次文档级操作和来源信息，不承担当前文档读取职责。CREATE 与
+    # UPDATE 保存 patch_json；DELETE 只记录操作、版本边和原因，因此 patch_json 可为空。
     op.create_table(
         "business_subject_memory_revisions",
         sa.Column("id", sa.String(length=36), nullable=False),
@@ -71,7 +76,8 @@ def upgrade() -> None:
         sa.Column("memory_type", sa.String(length=128), nullable=False),
         sa.Column("from_version", sa.Integer(), nullable=False),
         sa.Column("to_version", sa.Integer(), nullable=False),
-        sa.Column("patch_json", sa.JSON(), nullable=False),
+        sa.Column("operation", sa.String(length=24), nullable=False),
+        sa.Column("patch_json", sa.JSON(), nullable=True),
         sa.Column("source", sa.String(length=32), nullable=False),
         sa.Column("reason", sa.Text(), nullable=False),
         sa.Column("thread_id", sa.String(length=64), nullable=True),

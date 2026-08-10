@@ -6,19 +6,25 @@
 owner 过滤、版本冲突和候选审核语义。
 
 主体记忆以 ``(owner_id, subject_id, memory_type)`` 为逻辑 scope：同一业务主体可
-保存多类独立文档，所有直接更新均采用乐观锁，并将模型推断先放入待确认候选区。
-领域服务应在调用仓储前完成完整 Schema 校验与来源授权，再使用本模块提供的稳定
-值对象向 HTTP、Agent 或后台任务暴露结果。
+保存多类独立文档，更新与逻辑删除均采用乐观锁，并将模型推断更新先放入待确认候选区。
+领域代码优先继承 ``SubjectMemoryModule`` 或 ``MutableSubjectMemoryModule``，由公共基类
+完成类型恢复和文档级 CRUD，再通过领域钩子补充身份、来源与权限规则。
 """
 
 from business_platform.subject_memory.modules import (
     MemoryModuleNotRegisteredError,
+    MutableSubjectMemoryModule,
     SubjectMemoryCatalog,
     SubjectMemoryModule,
     SubjectMemoryModuleSnapshot,
+    SubjectMemoryUpdateResult,
+    TypedSubjectMemoryDocument,
 )
 from business_platform.subject_memory.models import (
     CandidateStatus,
+    DeletedSubjectMemoryDocument,
+    MemoryDocumentStatus,
+    MemoryRevisionOperation,
     MemoryUpdateSource,
     MemoryWritePolicy,
     SubjectMemoryCandidate,
@@ -50,6 +56,7 @@ from business_platform.subject_memory.repository import (
 __all__ = [
     "CandidateStatus",
     "DEFAULT_MEMORY_PAGE_SIZE",
+    "DeletedSubjectMemoryDocument",
     "InMemorySubjectMemoryRepository",
     "InvalidMemoryPatch",
     "InvalidMemoryPayload",
@@ -61,10 +68,13 @@ __all__ = [
     "MAX_MEMORY_PATCH_PATH_DEPTH",
     "MAX_MEMORY_REASON_LENGTH",
     "MemoryConflictError",
+    "MemoryDocumentStatus",
     "MemoryDocumentValidator",
     "MemoryModuleNotRegisteredError",
     "MemoryUpdateSource",
+    "MemoryRevisionOperation",
     "MemoryWritePolicy",
+    "MutableSubjectMemoryModule",
     "SqlSubjectMemoryRepository",
     "SubjectMemoryCandidate",
     "SubjectMemoryCandidateRow",
@@ -76,5 +86,7 @@ __all__ = [
     "SubjectMemoryRevision",
     "SubjectMemoryRevisionRow",
     "SubjectMemoryRow",
+    "SubjectMemoryUpdateResult",
+    "TypedSubjectMemoryDocument",
     "apply_json_pointer_patch",
 ]

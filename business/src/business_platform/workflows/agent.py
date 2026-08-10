@@ -40,6 +40,7 @@ from business_platform.workflows.evaluation import (
     execution_usage_from_ai_message,
     sum_execution_usages,
 )
+from business_platform.workflows.memory import TaskMemoryContext
 from business_platform.workflows.models import (
     ExecutionUsage,
     InputRequest,
@@ -330,9 +331,7 @@ class WorkflowAgent:
         # 修改 ``context.agent_decision`` 间接改写稍后交给 ``WorkflowEngine`` 复核和
         # 持久化的原始决定。直接节点没有 Agent 决定，继续保留 ``None``。
         handler_decision = (
-            agent_decision.model_copy(deep=True)
-            if agent_decision is not None
-            else None
+            agent_decision.model_copy(deep=True) if agent_decision is not None else None
         )
 
         return SkillExecutionContext(
@@ -340,6 +339,13 @@ class WorkflowAgent:
             # 做过一次隔离；这里再次复制，是为了让实际 Handler 也不能修改 Agent 在
             # Handler 调用前仍持有的上下文快照。
             task=context.task.model_copy(deep=True),
+            # TaskMemoryContext 是根任务冻结的可信事实，但仍为 Handler 创建独立副本，
+            # 防止错误的原地修改影响同一波次中的其它并行节点。
+            memory_context=(
+                context.memory_context.model_copy(deep=True)
+                if context.memory_context is not None
+                else None
+            ),
             # ``WorkflowStep`` 属于版本化 DAG 定义。虽然正常 Handler 只读它，仍复制一份
             # 执行快照，防止错误的原地修改影响同一 ``WorkflowAgent`` 后续步骤。
             step=context.step.model_copy(deep=True),
@@ -766,9 +772,7 @@ class WorkflowAgent:
                     }
                 )
         if last_protocol_error_summary:
-            message = (
-                f"{message}; last_protocol_error={last_protocol_error_summary}"
-            )
+            message = f"{message}; last_protocol_error={last_protocol_error_summary}"
         return WorkflowAgentPreparationTimeoutError(
             message,
             last_protocol_error=state.last_protocol_error,
@@ -804,9 +808,7 @@ class WorkflowAgent:
         因错误字符串前缀截断而丢失，也无需把 malformed arguments 写进日志。
         """
 
-        invalid_tool_calls = tuple(
-            getattr(response, "invalid_tool_calls", ()) or ()
-        )
+        invalid_tool_calls = tuple(getattr(response, "invalid_tool_calls", ()) or ())
         log_method = logger.warning if will_retry else logger.error
         log_method(
             "WorkflowAgent Tool protocol rejected: task_id=%s "
@@ -988,6 +990,7 @@ class WorkflowAgent:
         self,
         *,
         task: TaskInstance,
+        memory_context: TaskMemoryContext | None,
         step: WorkflowStep,
         dependency_outputs: dict[str, dict[str, Any]],
     ) -> tuple[RouterSuggestion, RouterAgentDecision, tuple[WorkflowAgentMessage, ...]]:
@@ -1033,6 +1036,14 @@ class WorkflowAgent:
                 ),
             },
         }
+        if self._definition.agent.include_memory_context:
+            # Router 的模型可见性与普通 Skill 使用同一 WorkflowAgent 开关。未绑定主体时
+            # 显式发送 None，使 Prompt 能区分“当前无任务记忆”和“字段被协议遗漏”。
+            request_payload["task"]["memory_context"] = (
+                memory_context.model_dump(mode="json")
+                if memory_context is not None
+                else None
+            )
         request_message, response = await self._invoke_control_tool(
             task=task,
             step=step,
@@ -1103,6 +1114,7 @@ class WorkflowAgent:
         self,
         *,
         task: TaskInstance,
+        memory_context: TaskMemoryContext | None,
         step: WorkflowStep,
         child_definition: TaskDefinition,
         dependency_outputs: dict[str, dict[str, Any]],
@@ -1157,6 +1169,14 @@ class WorkflowAgent:
                 ),
             },
         }
+        if self._definition.agent.include_memory_context:
+            # 记忆只帮助父 Agent 准备受 child input_model 限制的 handoff，不会被 Engine
+            # 隐式复制进 child input_data；需要传给 child 的业务事实仍必须显式映射。
+            request_payload["parent_task"]["memory_context"] = (
+                memory_context.model_dump(mode="json")
+                if memory_context is not None
+                else None
+            )
         tool_parameters: dict[str, Any] = {
             "type": "object",
             "properties": {
@@ -1440,16 +1460,12 @@ class WorkflowAgent:
             )
 
         active_step = payload.get("active_step")
-        active_step_mapping = (
-            active_step if isinstance(active_step, Mapping) else {}
-        )
+        active_step_mapping = active_step if isinstance(active_step, Mapping) else {}
         task = payload.get("task")
         task_mapping = task if isinstance(task, Mapping) else {}
         iteration_feedback = task_mapping.get("iteration_feedback")
         feedback_mapping = (
-            iteration_feedback
-            if isinstance(iteration_feedback, Mapping)
-            else None
+            iteration_feedback if isinstance(iteration_feedback, Mapping) else None
         )
         compact_feedback = (
             {
@@ -1656,7 +1672,7 @@ class WorkflowAgent:
         Pydantic Model 校验，删除提示副本不会削弱可信边界。
         """
 
-        return {
+        payload = {
             "instruction": (
                 "当前步骤是可选步骤：必须调用唯一 Tool；若当前输入与其确实无关，"
                 "通过 Tool 显式返回 skip 和原因，否则返回 execute 或 request_input。"
@@ -1693,6 +1709,13 @@ class WorkflowAgent:
                 "iteration_number": context.iteration_number,
             },
         }
+        if self._definition.agent.include_memory_context:
+            payload["task"]["memory_context"] = (
+                context.memory_context.model_dump(mode="json")
+                if context.memory_context is not None
+                else None
+            )
+        return payload
 
     @staticmethod
     def tool_name_for(skill_definition: SkillDefinition) -> str:
@@ -2208,13 +2231,9 @@ def _bound_tool_function_names_log_summary(model: Any) -> dict[str, Any]:
     names: list[Any] = []
     for tool_schema in tools[:_LOG_COLLECTION_LIMIT]:
         function = (
-            tool_schema.get("function")
-            if isinstance(tool_schema, Mapping)
-            else None
+            tool_schema.get("function") if isinstance(tool_schema, Mapping) else None
         )
-        names.append(
-            function.get("name") if isinstance(function, Mapping) else None
-        )
+        names.append(function.get("name") if isinstance(function, Mapping) else None)
     return {
         "tool_count": len(tools),
         "names": names,

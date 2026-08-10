@@ -84,6 +84,7 @@ class TutorialService:
         self.tasks = WorkflowTaskService(
             engine,
             task_domain=TUTORIAL_TASK_DOMAIN,
+            memory_catalog=self.memory_catalog,
         )
 
     async def start_tutorial(

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from business_platform.subject_memory import SubjectMemoryCatalog
 from business_platform.workflows.engine import WorkflowEngine
+from business_platform.workflows.memory import TaskMemoryCoordinator
 from business_platform.workflows.models import (
     EvaluationOutcome,
     ExternalEvaluationRequest,
@@ -88,11 +90,38 @@ class WorkflowTaskService:
     方法，也不会允许集成层绕开冻结的任务领域直接访问底层 Repository。
     """
 
-    def __init__(self, engine: WorkflowEngine, *, task_domain: str) -> None:
-        if not task_domain.strip():
+    def __init__(
+        self,
+        engine: WorkflowEngine,
+        *,
+        task_domain: str,
+        memory_catalog: SubjectMemoryCatalog | None = None,
+    ) -> None:
+        """冻结任务领域，并一次性接入当前服务关联的主体记忆目录。
+
+        ``memory_catalog`` 只在应用装配期传入一次。存在目录时，本构造函数创建通用
+        ``TaskMemoryCoordinator`` 并注册到 Engine；之后根任务启动或可信 Handler 后绑定
+        主体都会自动采集全部模块。具体服务不需要再调用 ``snapshot_all()``、拼装
+        ``memory_modules`` 或修改任务数据库结构。
+
+        ``None`` 表示这个任务领域没有声明主体记忆能力；显式
+        ``SubjectMemoryCatalog(())`` 则表示领域已经声明能力边界，但当前模块集合为空，
+        绑定主体后仍会保存一份 ``modules={}`` 的可审计上下文。
+        """
+
+        normalized_task_domain = task_domain.strip()
+        if not normalized_task_domain:
             raise ValueError("task_domain must not be empty")
         self._engine = engine
-        self._task_domain = task_domain
+        # 后续所有 Repository scope 与记忆目录查找都必须使用同一个规范化值。若只在
+        # 注册 ``TaskMemoryCoordinator`` 时去掉空白，而任务调用仍保留原字符串，就会
+        # 出现“目录已经装配但启动任务时找不到目录”的隐蔽分叉。
+        self._task_domain = normalized_task_domain
+        if memory_catalog is not None:
+            self._engine.register_memory_coordinator(
+                task_domain=normalized_task_domain,
+                coordinator=TaskMemoryCoordinator(memory_catalog),
+            )
 
     @property
     def task_domain(self) -> str:
@@ -122,6 +151,42 @@ class WorkflowTaskService:
             thread_id=thread_id,
             input_data=input_data,
             definition_version=definition_version,
+        )
+
+    async def bind_subject(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+    ) -> TaskInstance:
+        """在领域代码确认真实主体后，为根任务一次性绑定并冻结全部记忆。
+
+        本方法不会从任务输入猜测客户、患者或订单字段。若主体由 Workflow Handler
+        验证，优先让直接只读 Handler 返回 ``SkillExecutionResult.bind_subject_id``，这样绑定
+        与步骤完成可原子提交；本入口只适合在 Workflow 外部已经完成验证、但任务尚未
+        开始执行的启动流程。已经运行过的任务不能通过本方法更换事实主体。
+        """
+
+        return await self._engine.bind_subject(
+            task_id,
+            owner_id=owner_id,
+            task_domain=self._task_domain,
+            subject_id=subject_id,
+        )
+
+    async def refresh_memory_context(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+    ) -> TaskInstance:
+        """正式记忆提交后重启纯只读、正在等待输入的根任务；普通推进不会调用。"""
+
+        return await self._engine.refresh_memory_context(
+            task_id,
+            owner_id=owner_id,
+            task_domain=self._task_domain,
         )
 
     async def advance_task(

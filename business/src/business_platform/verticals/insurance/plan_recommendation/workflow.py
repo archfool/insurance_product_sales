@@ -138,6 +138,7 @@ def _human_convergence(evaluator: EvaluatorDefinition) -> ConvergencePolicy:
         max_iterations=17,
     )
 
+
 _DIMENSION_LABELS: dict[CoverageDimension, str] = {
     CoverageDimension.DISEASE: "疾病保障",
     CoverageDimension.MEDICAL: "医疗保障",
@@ -1291,6 +1292,9 @@ def _load_profile_handler(
             supplied_needs = context.input_data.get("coverage_needs")
             if supplied_needs is None:
                 return SkillNeedsInput(
+                    # 客户编码已经通过当前 owner 的真实档案查询；虽然八维需求仍需补充，
+                    # Engine 也可以先把根任务绑定到这个可信主体并自动冻结全部记忆。
+                    bind_subject_id=customer_id,
                     requests=(
                         InputRequest(
                             path="/coverage_needs",
@@ -1313,13 +1317,17 @@ def _load_profile_handler(
             )
 
         return SkillCandidate(
+            # 该字段是通用 Workflow 状态请求，不进入业务 output。初始 customer_id 已在
+            # start 阶段绑定时 Engine 会幂等忽略；用户在 Input 中补正编码时则在本步骤
+            # 结果提交的同一 revision 内完成首次绑定和全部模块采集。
+            bind_subject_id=customer_id,
             output={
                 "lookup_status": "found",
                 "customer_id": customer_id,
                 "profile_version": profile_version,
                 "profile": profile.model_dump(mode="json"),
                 "stored_profile": stored_profile.model_dump(mode="json"),
-            }
+            },
         )
 
     return handler
@@ -2443,7 +2451,9 @@ def _premium_calculation_handler(
     draft = PremiumCalculationDraft.model_validate(context.prepared_input)
     # 预算步骤已经按主任务的测算日固定了现有保费口径。新 Workflow Run 直接复用该
     # 快照，避免跨过午夜或外部档案变化后，同一轮保额与保费使用不同测算基线。
-    existing_annual_premium = pricing_input.budget_snapshot.known_existing_annual_premium
+    existing_annual_premium = (
+        pricing_input.budget_snapshot.known_existing_annual_premium
+    )
     missing_policy_ids = list(
         pricing_input.budget_snapshot.policies_missing_annual_premium
     )

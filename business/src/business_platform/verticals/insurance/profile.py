@@ -20,10 +20,10 @@ from typing import Any
 
 from business_platform.subject_memory import (
     MemoryUpdateSource,
+    MutableSubjectMemoryModule,
     SubjectMemoryCandidate,
-    SubjectMemoryDocument,
-    SubjectMemoryModule,
     SubjectMemoryRepository,
+    TypedSubjectMemoryDocument,
     apply_json_pointer_patch,
 )
 from business_platform.verticals.insurance.models import (
@@ -37,24 +37,23 @@ from business_platform.verticals.insurance.models import (
 CUSTOMER_PROFILE_MEMORY_TYPE = "insurance.customer-profile"
 
 
-class CustomerProfileMemoryModule(SubjectMemoryModule):
+class CustomerProfileMemoryModule(MutableSubjectMemoryModule[CustomerProfile]):
     """负责客户档案校验、事实来源策略和 ``customer_id`` 不变量。
 
     调用方必须提供已鉴权的 ``owner_id``；服务不会从请求内容推断所有者。由此可使
     HTTP Route、Agent Tool、后台任务和 ``SubjectMemoryCatalog`` 共享同一套档案规则，
     而不会绕过租户隔离。
 
-    ``CustomerProfileMemoryModule`` 除了提供 create、get、update 和 candidate 审核等
-    客户档案专用方法，还通过 ``get_document``、``memory_type``、``description`` 和
-    ``data_model`` 与通用目录协作。通用目录只读取这些稳定契约，不知道客户档案的
-    字段细节；本模块也不负责决定哪些工作流会消费快照，该编排职责属于
-    ``InsuranceService``。
+    ``MutableSubjectMemoryModule`` 已统一实现文档级 CRUD、版本控制编排和 Candidate
+    分流；本类只保留客户档案的 ``customer_id``、字段证据和来源规则。现有 create、
+    get、update 与 Candidate 方法仍是给保险服务、HTTP 和 Tool 使用的薄适配层，避免
+    本次重构顺带改变 Lead Agent 的 Tool 数量、名称或参数。
     """
 
     def __init__(self, repository: SubjectMemoryRepository) -> None:
         """绑定已配置的主体记忆仓储；仓储实现可以是内存或 SQL。"""
 
-        self._repository = repository
+        super().__init__(repository)
 
     @property
     def memory_type(self) -> str:
@@ -77,21 +76,38 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
 
         return CustomerProfile
 
-    async def get_document(
-        self, *, owner_id: str, subject_id: str
-    ) -> SubjectMemoryDocument | None:
-        """读取客户档案的原始版本化文档，供 ``SubjectMemoryModule.snapshot`` 使用。
+    def _validate_document_identity(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        document: CustomerProfile,
+    ) -> None:
+        """保证正文的 ``customer_id`` 永远与 Repository scope 一致。
 
-        该方法只连接通用模块协议与 Repository，不把原始 ``SubjectMemoryDocument``
-        暴露给 HTTP Route 或 Agent Tool；领域调用方应继续使用 ``get`` 获得经过
-        ``CustomerProfile`` 校验的对象。
+        ``owner_id`` 已由 Repository 用作租户隔离条件，客户档案正文不重复保存它；
+        ``customer_id`` 则同时存在于正文和 scope，必须在读取、创建、更新及 Candidate
+        接受时逐次核对，避免档案被错误挂到另一个客户名下。
         """
 
-        return await self._repository.get(
-            owner_id=owner_id,
-            subject_id=subject_id,
-            memory_type=self.memory_type,
-        )
+        del owner_id
+        if document.customer_id != subject_id:
+            raise ValueError("customer_id is immutable")
+
+    def _validate_update_document(
+        self,
+        *,
+        current: TypedSubjectMemoryDocument[CustomerProfile],
+        document: CustomerProfile,
+        source: MemoryUpdateSource,
+    ) -> None:
+        """阻止分析派生结果进入客户权威事实，同时保留公共来源分流。"""
+
+        del current, document
+        if source is MemoryUpdateSource.SYSTEM_DERIVED:
+            raise ValueError(
+                "derived analysis belongs in task output, not customer facts"
+            )
 
     @staticmethod
     def _patch_with_evidence(
@@ -134,31 +150,6 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
             ).model_dump(mode="json")
         return effective_patch
 
-    @staticmethod
-    def _profile(document: SubjectMemoryDocument) -> CustomerProfile:
-        """将仓储文档数据重新校验为保险领域档案对象。"""
-
-        return CustomerProfile.model_validate(document.data)
-
-    @staticmethod
-    def _validate_candidate_document(
-        _owner_id: str,
-        subject_id: str,
-        memory_type: str,
-        data: dict[str, Any],
-    ) -> None:
-        """在候选项真正提交前复用领域 Schema 和不可变 ID 规则。
-
-        仓储在接受模型推断候选项时调用该回调。这样即使候选项等待确认期间领域
-        Schema 已收紧，也不会把无效数据写入正式客户档案。
-        """
-
-        if memory_type != CUSTOMER_PROFILE_MEMORY_TYPE:
-            raise ValueError("candidate memory type does not match customer profile")
-        profile = CustomerProfile.model_validate(data)
-        if profile.customer_id != subject_id:
-            raise ValueError("customer_id is immutable")
-
     async def create(
         self,
         *,
@@ -172,27 +163,26 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
         相应来源的 ``update`` 流程，避免伪造事实来源。
         """
 
-        document = await self._repository.create(
+        document = await self.create_document(
             owner_id=owner_id,
             subject_id=profile.customer_id,
-            memory_type=self.memory_type,
-            data=profile.model_dump(mode="json"),
+            document=profile,
             source=MemoryUpdateSource.USER_EXPLICIT,
             reason="create insurance customer profile",
             thread_id=thread_id,
         )
-        return self._profile(document), document.version
+        return document.data, document.version
 
     async def get(
         self, *, owner_id: str, customer_id: str
     ) -> tuple[CustomerProfile, int] | None:
         """读取当前所有者的客户档案及乐观锁版本；不存在或无权访问时返回 ``None``。"""
 
-        document = await self.get_document(
+        document = await self.read_document(
             owner_id=owner_id,
             subject_id=customer_id,
         )
-        return (self._profile(document), document.version) if document else None
+        return (document.data, document.version) if document else None
 
     async def update(
         self,
@@ -213,10 +203,9 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
         返回 ``(None, None, candidate)``，在用户确认前绝不改变正式档案。
         """
 
-        current = await self._repository.get(
+        current = await self.read_document(
             owner_id=owner_id,
             subject_id=customer_id,
-            memory_type=self.memory_type,
         )
         if current is None:
             raise KeyError(f"customer profile not found: {customer_id}")
@@ -224,43 +213,30 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
         effective_patch = self._patch_with_evidence(patch, source=source, reason=reason)
         # 先在当前快照上试应用补丁，可在写入仓储之前同时验证字段类型、跨对象引用
         # 和 customer_id 不可变约束，避免保存无法被计算器读取的中间数据。
-        candidate_data = apply_json_pointer_patch(current.data, effective_patch)
+        candidate_data = apply_json_pointer_patch(
+            current.data.model_dump(mode="json"), effective_patch
+        )
         validated = CustomerProfile.model_validate(candidate_data)
-        if validated.customer_id != customer_id:
-            raise ValueError("customer_id is immutable")
-
-        if source is MemoryUpdateSource.SYSTEM_DERIVED:
-            raise ValueError(
-                "derived analysis belongs in task output, not customer facts"
-            )
-        if source is MemoryUpdateSource.MODEL_INFERENCE:
-            # 推断事实只能进入候选队列。候选带基准版本，仓储会在确认时检测其是否
-            # 已因其他更新过期，防止旧推断覆盖用户后来明确提供的事实。
-            candidate = await self._repository.propose_candidate(
-                owner_id=owner_id,
-                subject_id=customer_id,
-                memory_type=self.memory_type,
-                base_version=expected_version,
-                patch=effective_patch,
-                source=source,
-                reason=reason,
-                thread_id=thread_id,
-                task_id=task_id,
-            )
-            return None, None, candidate
-
-        document = await self._repository.apply_patch(
-            owner_id=owner_id,
-            subject_id=customer_id,
-            memory_type=self.memory_type,
+        # 从这里开始把完整 CustomerProfile 和与它严格等价的旧 Patch 一起交给公共
+        # 基类。_persist_validated_update 会复核两者一致，再统一处理 Candidate 和 CAS；
+        # 这样现有 Tool/HTTP 仍能看到原来的精确 Patch，而不是整份档案根替换。
+        result = await self._persist_validated_update(
+            current=current,
             expected_version=expected_version,
-            patch=effective_patch,
+            document=validated,
             source=source,
             reason=reason,
             thread_id=thread_id,
             task_id=task_id,
+            repository_patch=effective_patch,
         )
-        return self._profile(document), document.version, None
+        if result.candidate is not None:
+            return None, None, result.candidate
+        if result.document is None:
+            # SubjectMemoryUpdateResult 已保证不会到达这里；显式检查可以让静态类型和
+            # 维护者都清楚直接提交路径必须返回新文档。
+            raise RuntimeError("memory update returned neither document nor candidate")
+        return result.document.data, result.document.version, None
 
     async def list_candidates(
         self,
@@ -274,10 +250,9 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
     ) -> list[SubjectMemoryCandidate]:
         """按稳定游标分页列出当前所有者该客户的档案候选项。"""
 
-        return await self._repository.list_candidates(
+        return await self.list_document_candidates(
             owner_id=owner_id,
             subject_id=customer_id,
-            memory_type=self.memory_type,
             pending_only=pending_only,
             after_created_at=after_created_at,
             after_id=after_id,
@@ -289,16 +264,15 @@ class CustomerProfileMemoryModule(SubjectMemoryModule):
     ) -> tuple[CustomerProfile, int]:
         """确认候选事实并写入正式档案，同时再次执行领域校验。"""
 
-        document = await self._repository.accept_candidate(
+        document = await self.accept_document_candidate(
             candidate_id,
             owner_id=owner_id,
-            validator=self._validate_candidate_document,
         )
-        return self._profile(document), document.version
+        return document.data, document.version
 
     async def reject_candidate(
         self, candidate_id: str, *, owner_id: str
     ) -> SubjectMemoryCandidate:
         """拒绝当前所有者的候选事实；正式档案及其版本保持不变。"""
 
-        return await self._repository.reject_candidate(candidate_id, owner_id=owner_id)
+        return await self.reject_document_candidate(candidate_id, owner_id=owner_id)

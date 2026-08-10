@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from business_platform.workflows.control import TaskStateController
 from business_platform.workflows.errors import WorkflowStateError
+from business_platform.workflows.memory import TaskMemoryContext
 from business_platform.workflows.models import (
     RouterCandidate,
     RouterDecision,
@@ -87,8 +88,14 @@ class RouterCoordinator:
         step: WorkflowStep,
         *,
         suggestion: RouterSuggestion | None,
+        memory_context: TaskMemoryContext | None,
     ) -> RouterCandidate | None:
-        """运行 Rule、校验 LLM 建议，并决定自动执行或等待用户选择。"""
+        """运行 Rule、校验 LLM 建议，并决定自动执行或等待用户选择。
+
+        ``memory_context`` 由 ``WorkflowEngine`` 根据根任务解析，而不是由调用方放进
+        ``input_data``。Rule 得到的是深拷贝，只能用于确定性筛选；它不能借此修改正式
+        记忆，也不能让 child 任务持久化第二份相同快照。
+        """
 
         assert step.router is not None
         router = step.router
@@ -108,6 +115,11 @@ class RouterCoordinator:
                 router.rule,
                 RouterRuleContext(
                     task=task.model_copy(deep=True),
+                    memory_context=(
+                        memory_context.model_copy(deep=True)
+                        if memory_context is not None
+                        else None
+                    ),
                     step=step,
                     input_data=deepcopy(task.input_data),
                     dependency_outputs=self._control.dependency_outputs(task, step),

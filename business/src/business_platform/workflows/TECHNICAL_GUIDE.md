@@ -53,6 +53,7 @@ Python 协程来占据对话。
 | `agent.py` | 每个定义独立的 LLM、消息记录、Tool scope 与参数复核 | `WorkflowAgent` |
 | `execution.py` | LLM 预处理加 Handler 限流、超时与可替换执行器 | `AgentStepExecutor` |
 | `effects.py` | iteration 级外部操作身份、请求指纹和状态围栏 | `TaskEffectLedger` |
+| `memory.py` | 将启动期主体记忆目录固化为根任务纯数据快照 | `TaskMemoryContext`、`TaskMemoryCoordinator` |
 | `engine.py` | 工作流公开门面和跨任务波次队列 | `WorkflowEngine.advance()` |
 | `repository.py` | 异步仓储契约与内存实现 | `TaskRepository` |
 | `persistence.py` | ORM 行模型和 SQL 仓储 | `SqlTaskRepository` |
@@ -102,13 +103,13 @@ Pydantic 校验；普通 Skill Handler 的存在性由 `WorkflowCatalog` 校验�
 
 | 类型 | 内容 | 主要写入者 |
 | --- | --- | --- |
-| `TaskInstance` | owner、定义版本、输入/输出、正式 `result_data`、执行身份、步骤快照、任务树谱系、交互、根预算、错误、revision | 引擎经 Repository 保存 |
+| `TaskInstance` | owner、定义版本、输入/输出、根 `memory_context`、正式 `result_data`、执行身份、步骤快照、任务树谱系、交互、根预算、错误、revision | 引擎经 Repository 保存 |
 | `StepExecution` | 单步状态、次数、暂存 Candidate、用量、交互 ID、child ID/状态、Node Loop、错误和时间 | `advance()` |
 | `LoopExecution` | 当前 iteration、Candidate revision、局部累计用量、评价游标、停滞与耗尽原因 | Node Loop 或 WorkflowSupervisor |
 | `IterationRecord` | 每轮 Candidate、hash、结果/child 引用、评价、反馈、用量和终态 | Loop 状态机追加 |
 | `WorkflowInteraction` | 一项追问、确认、选择或人工 Review 的稳定 ID、可展示请求、状态和时间 | 引擎经 `TaskInstance.interactions` 保存 |
 | `WorkflowTaskFocus` | owner 在宿主 `scope_id` 中选中的实际 task ID | `TaskFocusRepository` |
-| `SkillExecutionContext` | Handler 可读的任务、输入、直接依赖输出、execution ID、iteration feedback 与 effect ledger | 引擎 |
+| `SkillExecutionContext` | Handler 可读的任务、根记忆副本、输入、直接依赖输出、execution ID、iteration feedback 与 effect ledger | 引擎 |
 | `SkillNeedsInput` / `SkillCandidate` | Handler 的追问分支或 Candidate 分支 | Handler |
 | `WorkflowStepExecution` | 可选 Agent 决定、原生 Tool Call 消息与 Handler 结果 | `WorkflowStepExecutor` |
 
@@ -119,10 +120,41 @@ Pydantic 校验；普通 Skill Handler 的存在性由 `WorkflowCatalog` 校验�
   `COMPLETED` 后才写入。
 
 `SkillExecutionContext` 在调度前深拷贝。Handler 修改 `context.task`、
-`context.input_data` 或 `context.dependency_outputs` 不会直接改写持久化任务；
+`context.memory_context`、`context.input_data` 或 `context.dependency_outputs` 不会直接改写持久化任务；
 Handler 必须返回 `SkillNeedsInput` 或 `SkillCandidate`。`SkillNeedsInput.continuation_state`
 会保存为当前步骤的暂存状态；用户回答后继续同一个 iteration，不会恢复旧 Python 调用栈，
 也不会撤销已发生行为。`SkillCandidate.output` 只有在评价和可选确认都通过后才会提交。
+
+### 3.3 任务记忆与业务输入分离
+
+`TaskInstance.input_data` 只保存根 `input_model` 允许的业务输入及精确交互补丁；系统从
+正式主体记忆读取的事实保存在独立 `TaskInstance.memory_context`。后者包含
+`subject_id`、统一 `captured_at` 和按 `memory_type` 索引的模块快照。只有根任务持久化
+该字段，Subworkflow child 与 `WORKFLOW_RUN` 保存 `None`，执行前由 Engine 使用
+`root_task_id + owner_id + task_domain` 读取根快照。
+
+应用启动时，`WorkflowTaskService(memory_catalog=...)` 为自己的 `task_domain` 注册唯一
+`TaskMemoryCoordinator`。已有主体的任务在 `start()` 创建前采集；先创建、后确认主体的
+根任务由应用层 `bind_subject()` 或确定性只读 Handler 的
+`SkillExecutionResult.bind_subject_id` 完成。后者只允许
+`StepAgentMode.DISABLED + SideEffectLevel.NONE/READ`，防止 LLM 或已经发生外部写入的
+Handler 决定任务身份。应用层 `bind_subject()` 只允许尚未执行的 `READY` 根任务；已经
+运行过的任务必须由受控 Handler 在首次真实查询结果中原子后绑定，或重新创建任务。
+
+普通 `advance()` 不调用模块 Repository。正式记忆提交成功后，领域服务可以显式调用
+`refresh_memory_context()`。第一版只支持根 `WAITING_INPUT` 任务，且定义中的全部节点
+必须是没有 Node Convergence、外部写入的 `NONE`/`READ` 普通 Skill；Engine 更新根快照、
+取消旧 INPUT 交互，并把整张 DAG 恢复为 `PENDING`，防止已完成上游与等待节点混用两版
+事实。业务输入和累计用量仍保留，旧步骤输出会清空，也不会伪造 `input_patch`。Router、
+Subworkflow、Workflow/Node Loop 或写操作任务必须启动新任务。当前与历史快照都通过已有
+`payload_json` / 追加事件保存，因此本功能不增加记忆专用任务表或数据库列。
+
+`WorkflowAgentDefinition.include_memory_context` 只控制当前 Workflow Agent 的模型请求，
+默认关闭；它不影响自动持久化。Handler、Router Rule 和 Evaluator 总能在受控执行上下文
+取得深拷贝，但正式写入仍必须调用具体 `SubjectMemoryModule` 的领域方法。开启该开关时，
+模型实际收到的请求仍会按既有完整审计规则写入 `agent_messages`，所以消息记录可能包含
+当次记忆副本；根 `memory_context` 仍是唯一规范化事实源，child 不会得到第二份可独立
+刷新和分叉的上下文字段。
 
 普通 child 的 `TaskInstance.parent_task_id + parent_step_id` 是引擎管理的调用边；
 `WORKFLOW_RUN` 不使用这两个字段，而以 `supervisor_task_id + workflow_iteration` 连接
@@ -130,7 +162,7 @@ Handler 必须返回 `SkillNeedsInput` 或 `SkillCandidate`。`SkillNeedsInput.c
 读取整个 JSON payload。Repository 会冻结这些创建期身份字段，普通 `save()` 不能把
 child 或 Run 改挂到另一棵树。
 
-### 3.3 交互屏障
+### 3.4 交互屏障
 
 | 触发来源 | 步骤/任务状态 | 调用方下一步 |
 | --- | --- | --- |

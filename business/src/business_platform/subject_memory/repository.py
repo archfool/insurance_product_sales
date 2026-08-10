@@ -44,6 +44,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from business_platform.persistence.base import Base
 from business_platform.subject_memory.models import (
     CandidateStatus,
+    DeletedSubjectMemoryDocument,
+    MemoryDocumentStatus,
+    MemoryRevisionOperation,
     MemoryUpdateSource,
     MemoryWritePolicy,
     SubjectMemoryCandidate,
@@ -289,12 +292,21 @@ def _validate_patch(patch: Any) -> list[tuple[str, tuple[str, ...]]]:
         max_depth=MAX_MEMORY_JSON_DEPTH,
         error_type=InvalidMemoryPatch,
     )
-    _json_size(
-        patch,
-        label="subject memory patch",
-        limit=MAX_MEMORY_PATCH_BYTES,
-        error_type=InvalidMemoryPatch,
-    )
+    # ``{"": complete_document}`` 是 ``MutableSubjectMemoryModule.update_document``
+    # 内部使用的整文档替换表示。它受文档的 1 MB 上限约束，而普通字段 Patch 继续受
+    # 更严格的 256 KB 上限约束；否则一份允许创建的合法文档可能无法再整份更新。
+    if set(patch) == {""} and isinstance(patch.get(""), dict):
+        try:
+            _validate_document_data(patch[""])
+        except InvalidMemoryPayload as exc:
+            raise InvalidMemoryPatch(str(exc)) from exc
+    else:
+        _json_size(
+            patch,
+            label="subject memory patch",
+            limit=MAX_MEMORY_PATCH_BYTES,
+            error_type=InvalidMemoryPatch,
+        )
 
     paths: list[tuple[str, tuple[str, ...]]] = []
     for pointer in patch:
@@ -471,9 +483,14 @@ class SubjectMemoryRow(Base):
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
     memory_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    # 每次成功 Patch 或接受候选项都恰好加一，用于数据库层 CAS。
+    # 每次成功更新、接受候选项或逻辑删除都恰好加一，用于数据库层 CAS。
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     data_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    # 逻辑删除保留最后完整 data_json，但普通读取只选择 ACTIVE；这让删除审计可以
+    # 保持完整，同时避免任务快照再次加载已删除资料。
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deletion_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
@@ -485,9 +502,10 @@ class SubjectMemoryRow(Base):
 class SubjectMemoryRevisionRow(Base):
     """单次已提交 Patch 的追加式审计记录。
 
-    新建文档会产生从 0 到 1 的首条记录，其 ``patch_json`` 使用 ``{"": data}``
-    保存完整初始快照；后续记录保存可由 ``apply_json_pointer_patch`` 验证的普通
-    更新 Patch。这个表不承载可变的“当前状态”，候选被拒绝时也不会改写它。
+    新建文档会产生从 0 到 1 的 CREATE 记录，其 ``patch_json`` 使用
+    ``{"": data}`` 保存完整初始快照；更新记录保存可由
+    ``apply_json_pointer_patch`` 验证的 Patch；DELETE 记录不保存 Patch，只记录状态
+    变化的版本边和原因。这个表不承载可变的“当前状态”，候选被拒绝时也不会改写它。
     """
 
     __tablename__ = "business_subject_memory_revisions"
@@ -507,7 +525,8 @@ class SubjectMemoryRevisionRow(Base):
     memory_type: Mapped[str] = mapped_column(String(128), nullable=False)
     from_version: Mapped[int] = mapped_column(Integer, nullable=False)
     to_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    patch_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    operation: Mapped[str] = mapped_column(String(24), nullable=False)
+    patch_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     source: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     thread_id: Mapped[str | None] = mapped_column(String(64))
@@ -626,6 +645,27 @@ class SubjectMemoryRepository(ABC):
         该调用必须原子地更新当前快照并追加审计记录。版本落后、文档不存在或并发
         写入获胜时统一抛出 ``MemoryConflictError``，不会留下只有快照或只有审计的
         半完成状态。
+        """
+
+        ...
+
+    @abstractmethod
+    async def delete(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_version: int,
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> DeletedSubjectMemoryDocument:
+        """在版本仍匹配时逻辑删除整份文档，并追加 DELETE revision。
+
+        删除后的当前行和最后完整数据仍用于审计，但普通 ``get`` 必须隐藏它；同一
+        scope 再次 ``create`` 也必须冲突，不能把创建操作偷偷解释成恢复。
         """
 
         ...
@@ -750,6 +790,9 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
             memory_type=row.memory_type,
             version=row.version,
             data=deepcopy(row.data_json),
+            status=MemoryDocumentStatus(row.status),
+            deleted_at=row.deleted_at,
+            deletion_reason=row.deletion_reason,
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -765,6 +808,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
             memory_type=row.memory_type,
             from_version=row.from_version,
             to_version=row.to_version,
+            operation=MemoryRevisionOperation(row.operation),
             patch=deepcopy(row.patch_json),
             source=MemoryUpdateSource(row.source),
             reason=row.reason,
@@ -845,6 +889,9 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
             memory_type=memory_type,
             version=1,
             data_json=validated_data,
+            status=MemoryDocumentStatus.ACTIVE.value,
+            deleted_at=None,
+            deletion_reason="",
             created_at=now,
             updated_at=now,
         )
@@ -857,6 +904,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
             memory_type=memory_type,
             from_version=0,
             to_version=1,
+            operation=MemoryRevisionOperation.CREATE.value,
             patch_json={"": deepcopy(validated_data)},
             source=source.value,
             reason=reason,
@@ -895,7 +943,8 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
         async with self._sf() as session:
             row = await session.scalar(
                 select(SubjectMemoryRow).where(
-                    *self._scope(owner_id, subject_id, memory_type)
+                    *self._scope(owner_id, subject_id, memory_type),
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
                 )
             )
             return self._document(row) if row is not None else None
@@ -934,7 +983,8 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
         async with self._sf() as session:
             row = await session.scalar(
                 select(SubjectMemoryRow).where(
-                    *self._scope(owner_id, subject_id, memory_type)
+                    *self._scope(owner_id, subject_id, memory_type),
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
                 )
             )
             if row is None or row.version != expected_version:
@@ -950,6 +1000,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                 .where(
                     SubjectMemoryRow.id == row.id,
                     SubjectMemoryRow.version == expected_version,
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
                 )
                 .values(
                     data_json=new_data, version=expected_version + 1, updated_at=now
@@ -969,6 +1020,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                     memory_type=memory_type,
                     from_version=expected_version,
                     to_version=expected_version + 1,
+                    operation=MemoryRevisionOperation.UPDATE.value,
                     patch_json=deepcopy(patch),
                     source=source.value,
                     reason=reason,
@@ -984,8 +1036,100 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                 memory_type=memory_type,
                 version=expected_version + 1,
                 data=new_data,
+                status=MemoryDocumentStatus.ACTIVE,
+                deleted_at=None,
+                deletion_reason="",
                 created_at=row.created_at,
                 updated_at=now,
+            )
+
+    async def delete(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_version: int,
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> DeletedSubjectMemoryDocument:
+        """以数据库 CAS 将活动文档标成 DELETED，并保留最后一份 data_json。
+
+        状态更新和 DELETE revision 属于同一事务。并发更新或删除只会有一个成功，
+        失败事务不会留下孤立的删除审计记录。
+        """
+
+        _validate_write_request(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=memory_type,
+            source=source,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
+            write_policy=self._write_policy,
+        )
+        _validate_version(expected_version, name="expected_version")
+        async with self._sf() as session:
+            row = await session.scalar(
+                select(SubjectMemoryRow).where(
+                    *self._scope(owner_id, subject_id, memory_type),
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
+                )
+            )
+            if row is None or row.version != expected_version:
+                raise MemoryConflictError(
+                    "subject memory version changed or document is unavailable"
+                )
+
+            now = _now()
+            result = await session.execute(
+                update(SubjectMemoryRow)
+                .where(
+                    SubjectMemoryRow.id == row.id,
+                    SubjectMemoryRow.version == expected_version,
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
+                )
+                .values(
+                    version=expected_version + 1,
+                    status=MemoryDocumentStatus.DELETED.value,
+                    deleted_at=now,
+                    deletion_reason=reason,
+                    updated_at=now,
+                )
+            )
+            if result.rowcount != 1:
+                await session.rollback()
+                raise MemoryConflictError(
+                    "subject memory version changed during deletion"
+                )
+            session.add(
+                SubjectMemoryRevisionRow(
+                    id=str(uuid4()),
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    from_version=expected_version,
+                    to_version=expected_version + 1,
+                    operation=MemoryRevisionOperation.DELETE.value,
+                    patch_json=None,
+                    source=source.value,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
+                    created_at=now,
+                )
+            )
+            await session.commit()
+            return DeletedSubjectMemoryDocument(
+                owner_id=owner_id,
+                subject_id=subject_id,
+                memory_type=memory_type,
+                version=expected_version + 1,
+                deleted_at=now,
+                reason=reason,
             )
 
     async def list_revisions(
@@ -1168,7 +1312,8 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                 raise KeyError("pending candidate not found")
             document = await session.scalar(
                 select(SubjectMemoryRow).where(
-                    *self._scope(owner_id, candidate.subject_id, candidate.memory_type)
+                    *self._scope(owner_id, candidate.subject_id, candidate.memory_type),
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
                 )
             )
             if document is None or document.version != candidate.base_version:
@@ -1191,6 +1336,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                 .where(
                     SubjectMemoryRow.id == document.id,
                     SubjectMemoryRow.version == candidate.base_version,
+                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
                 )
                 .values(
                     data_json=new_data,
@@ -1230,6 +1376,7 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                     memory_type=candidate.memory_type,
                     from_version=candidate.base_version,
                     to_version=candidate.base_version + 1,
+                    operation=MemoryRevisionOperation.UPDATE.value,
                     patch_json=deepcopy(candidate.patch_json),
                     source=candidate.source,
                     reason=candidate.reason,
@@ -1245,6 +1392,9 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
                 memory_type=candidate.memory_type,
                 version=candidate.base_version + 1,
                 data=new_data,
+                status=MemoryDocumentStatus.ACTIVE,
+                deleted_at=None,
+                deletion_reason="",
                 created_at=document.created_at,
                 updated_at=now,
             )
@@ -1341,7 +1491,11 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
 
         key = self._key(owner_id, subject_id, memory_type)
         current = self._documents.get(key)
-        if current is None or current.version != expected_version:
+        if (
+            current is None
+            or current.status is not MemoryDocumentStatus.ACTIVE
+            or current.version != expected_version
+        ):
             raise MemoryConflictError(
                 "subject memory version changed or document is unavailable"
             )
@@ -1367,6 +1521,7 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                 memory_type=memory_type,
                 from_version=current.version,
                 to_version=updated.version,
+                operation=MemoryRevisionOperation.UPDATE,
                 patch=deepcopy(patch),
                 source=source,
                 reason=reason,
@@ -1413,6 +1568,9 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                 memory_type=key[2],
                 version=1,
                 data=validated_data,
+                status=MemoryDocumentStatus.ACTIVE,
+                deleted_at=None,
+                deletion_reason="",
                 created_at=now,
                 updated_at=now,
             )
@@ -1427,6 +1585,7 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                     memory_type=key[2],
                     from_version=0,
                     to_version=1,
+                    operation=MemoryRevisionOperation.CREATE,
                     patch={"": deepcopy(validated_data)},
                     source=source,
                     reason=reason,
@@ -1447,7 +1606,9 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
         )
         async with self._lock:
             document = self._documents.get(self._key(owner_id, subject_id, memory_type))
-            return document.model_copy(deep=True) if document else None
+            if document is None or document.status is not MemoryDocumentStatus.ACTIVE:
+                return None
+            return document.model_copy(deep=True)
 
     async def apply_patch(
         self,
@@ -1488,6 +1649,80 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                 task_id=task_id,
             )
             return updated.model_copy(deep=True)
+
+    async def delete(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_version: int,
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> DeletedSubjectMemoryDocument:
+        """在同一锁内更新删除状态并追加 DELETE revision。"""
+
+        _validate_write_request(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=memory_type,
+            source=source,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
+            write_policy=self._write_policy,
+        )
+        _validate_version(expected_version, name="expected_version")
+        key = self._key(owner_id, subject_id, memory_type)
+        async with self._lock:
+            current = self._documents.get(key)
+            if (
+                current is None
+                or current.status is not MemoryDocumentStatus.ACTIVE
+                or current.version != expected_version
+            ):
+                raise MemoryConflictError(
+                    "subject memory version changed or document is unavailable"
+                )
+            now = _now()
+            deleted = current.model_copy(
+                deep=True,
+                update={
+                    "version": expected_version + 1,
+                    "status": MemoryDocumentStatus.DELETED,
+                    "deleted_at": now,
+                    "deletion_reason": reason,
+                    "updated_at": now,
+                },
+            )
+            self._documents[key] = deleted
+            self._revisions.append(
+                SubjectMemoryRevision(
+                    id=str(uuid4()),
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    from_version=expected_version,
+                    to_version=expected_version + 1,
+                    operation=MemoryRevisionOperation.DELETE,
+                    patch=None,
+                    source=source,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
+                    created_at=now,
+                )
+            )
+            return DeletedSubjectMemoryDocument(
+                owner_id=owner_id,
+                subject_id=subject_id,
+                memory_type=memory_type,
+                version=expected_version + 1,
+                deleted_at=now,
+                reason=reason,
+            )
 
     async def list_revisions(
         self,
@@ -1551,7 +1786,11 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
             raise ValueError("candidate staging is reserved for model inference")
         async with self._lock:
             document = self._documents.get(self._key(owner_id, subject_id, memory_type))
-            if document is None or document.version != base_version:
+            if (
+                document is None
+                or document.status is not MemoryDocumentStatus.ACTIVE
+                or document.version != base_version
+            ):
                 raise MemoryConflictError("candidate base version is stale")
             apply_json_pointer_patch(document.data, patch)
             candidate = SubjectMemoryCandidate(
@@ -1637,7 +1876,11 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
             current = self._documents.get(
                 self._key(owner_id, candidate.subject_id, candidate.memory_type)
             )
-            if current is None or current.version != candidate.base_version:
+            if (
+                current is None
+                or current.status is not MemoryDocumentStatus.ACTIVE
+                or current.version != candidate.base_version
+            ):
                 raise MemoryConflictError("candidate base version is stale")
             new_data = apply_json_pointer_patch(current.data, candidate.patch)
             if validator is not None:

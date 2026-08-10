@@ -10,6 +10,8 @@ import json
 import logging
 from typing import Any
 
+from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.tools.types import Runtime
 from langchain_core.tools import tool
 
 from business_platform.integrations.deerflow.runtime import (
@@ -37,8 +39,6 @@ from business_platform.workflows import (
     WorkflowInteraction,
     WorkflowStateError,
 )
-from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -701,6 +701,7 @@ async def insurance_update_customer_profile(
     inferred: bool,
     reason: str,
     runtime: Runtime,
+    task_id: str | None = None,
 ) -> str:
     """更新明确事实，或暂存模型推断的客户事实。
 
@@ -718,12 +719,18 @@ async def insurance_update_customer_profile(
     当前 Review 的真实定位字段；多个候选时必须先显式 focus，不得猜测或绕过结果重试
     本 Tool。
 
+    如果这次修改是在回答保障检视的缺失资料问题，应同时传入该保障检视的真实
+    ``task_id``。明确事实写入成功后，服务会显式刷新根任务的 ``memory_context``、取消
+    旧资料请求并继续推进；不传 ``task_id`` 时只更新正式档案，不会猜测或批量刷新任务。
+    模型推断仍只创建候选，确认前不会刷新任务。
+
     Args:
         customer_id: 已绑定的客户或家庭 ID。
         expected_version: Agent 先前读取的客户档案版本。
         patch: JSON Pointer 路径到替换值的映射。
         inferred: 该值是否由模型推断，而不是来自明确事实。
         reason: 描述来源话语或推断依据的简短来源说明。
+        task_id: 可选的保障检视任务 ID；仅在本次更新需要刷新并继续该任务时传入。
     """
 
     owner_id = resolve_runtime_user_id(runtime)
@@ -814,11 +821,33 @@ async def insurance_update_customer_profile(
         else MemoryUpdateSource.USER_EXPLICIT
     )
     try:
+        service = get_insurance_service()
+        if task_id is not None:
+            task, result = await service.update_profile_and_advance(
+                owner_id=owner_id,
+                task_id=task_id,
+                customer_id=customer_id,
+                expected_version=expected_version,
+                patch=patch,
+                inferred=inferred,
+                reason=reason,
+                thread_id=thread_id,
+            )
+            if task is None:
+                return _json({"status": "pending_confirmation", "candidate": result})
+            return _json(
+                {
+                    "status": "updated_and_advanced",
+                    "profile": result["profile"],
+                    "version": result["version"],
+                    "task": task,
+                }
+            )
         (
             profile,
             version,
             candidate,
-        ) = await get_insurance_service().customer_profiles.update(
+        ) = await service.customer_profiles.update(
             owner_id=owner_id,
             customer_id=customer_id,
             expected_version=expected_version,
@@ -871,8 +900,9 @@ async def insurance_coverage_review(
               此操作只更新导航焦点，不推进任务；需要运行时存在当前线程。
             - ``focused_interactions``：读取当前 DeerFlow 对话线程焦点任务的待答
               交互项。不需要 ``task_id``，但需要运行时存在当前线程。
-            - ``advance``：使用客户的最新档案继续推进 ``task_id``。任务可能完成，
-              也可能再次停在等待用户输入或确认的位置。
+            - ``advance``：使用任务已经冻结的记忆上下文继续推进 ``task_id``。普通推进
+              不会悄悄读取外部最新档案；正式档案提交成功时由领域更新入口显式刷新。
+              任务可能完成，也可能再次停在等待用户输入或确认的位置。
             - ``suspend``：暂停 ``task_id`` 并保留当前进度和待答项。可通过
               ``reason`` 记录面向用户展示的暂停原因。
             - ``resume``：恢复已暂停的 ``task_id``，只解除暂停状态，不自动推进；
@@ -904,7 +934,7 @@ async def insurance_coverage_review(
         )
 
     async def advance_handler(selected_task_id: str) -> TaskInstance:
-        """推进前重新读取保险主体记忆；公共 dispatcher 不假设该领域规则。"""
+        """使用任务已冻结的主体记忆推进；普通 advance 不刷新外部资料。"""
 
         return await service.advance_task(selected_task_id, owner_id=owner_id)
 

@@ -9,7 +9,7 @@ respond、focus、advance、suspend、resume 和 cancel。如果每个 Tool 都�
 ``WorkflowTaskOperations``。领域 Tool 仍拥有自己的名称、中文说明、subject 参数以及
 start/advance 回调，因此公共组件不会假设“主体一定是客户”或“推进前一定刷新主体记忆”。
 没有这层分离时，复用 Tool 代码往往会把保险概念放进公共基类，或者让其它领域绕开
-自己的启动和上下文刷新规则。
+自己的启动和显式记忆提交规则。
 """
 
 from __future__ import annotations

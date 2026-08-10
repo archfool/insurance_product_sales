@@ -15,7 +15,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 
 class MemoryUpdateSource(StrEnum):
@@ -61,6 +61,32 @@ class CandidateStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class MemoryDocumentStatus(StrEnum):
+    """表示当前文档是否仍能参与正常业务读取。
+
+    ``DELETED`` 是逻辑删除：Repository 会保留最后一份完整数据和 revision 审计，但
+    普通 ``get``、模块 ``read_document`` 与任务快照都不会再返回它。这里不提供恢复
+    状态，因为恢复会重新引入删除前 Candidate、版本和事实是否仍有效等复杂问题；若
+    将来确实需要恢复，应另行设计明确的领域流程。
+    """
+
+    ACTIVE = "active"
+    DELETED = "deleted"
+
+
+class MemoryRevisionOperation(StrEnum):
+    """说明一条 ``SubjectMemoryRevision`` 对文档做了哪种文档级操作。
+
+    仅看 ``patch`` 无法可靠区分“创建时的根快照”“普通整文档更新”和“删除”。显式
+    保存操作类型后，审计读取方无需根据版本或空值猜测语义，后续增加其它记忆模块时
+    也可以共享同一套重放规则。
+    """
+
+    CREATE = "create"
+    UPDATE = "update"
+    DELETE = "delete"
+
+
 class SubjectMemoryDocument(BaseModel):
     """某一主体记忆 scope 的当前权威快照。
 
@@ -76,24 +102,57 @@ class SubjectMemoryDocument(BaseModel):
     subject_id: str
     # 领域定义的文档类别，例如 ``insurance.customer-profile``。
     memory_type: str
-    # 乐观并发控制版本；Patch 和候选接受时必须与读取时的版本匹配。
+    # 乐观并发控制版本；更新、删除和候选接受时必须与读取时的版本匹配。
     version: int
     # 当前完整 JSON 快照。Repository 会复制它，避免调用者修改内部状态。
     data: dict[str, Any]
-    # 创建与最后一次成功提交 Patch 的 UTC 时间。
+    # 逻辑删除不会清空 data；它只让正常读取隐藏这份文档，审计和真正的数据清除仍是
+    # 两种不同能力。
+    status: MemoryDocumentStatus
+    # 只有 status=DELETED 时才有删除时间；删除原因用于业务审计，不代替 revision。
+    deleted_at: datetime | None = None
+    deletion_reason: str = ""
+    # 创建与最后一次成功提交文档级操作的 UTC 时间。
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def validate_deletion_state(self) -> SubjectMemoryDocument:
+        """保证活动状态与删除元数据不会表达互相矛盾的事实。"""
+
+        if self.status is MemoryDocumentStatus.ACTIVE:
+            if self.deleted_at is not None or self.deletion_reason:
+                raise ValueError(
+                    "active memory document cannot contain deletion metadata"
+                )
+        elif self.deleted_at is None:
+            raise ValueError("deleted memory document requires deleted_at")
+        return self
+
+
+class DeletedSubjectMemoryDocument(BaseModel):
+    """逻辑删除成功后的最小返回值。
+
+    删除调用方通常只需要确认 scope、删除后的版本和时间，不应在响应中再次取得已删除
+    的完整业务数据。因此该模型刻意不包含 ``data``。Repository 内部仍保留最后快照，
+    以便 revision 审计能够说明删除前发生过什么；这不等于隐私清除。
+    """
+
+    owner_id: str
+    subject_id: str
+    memory_type: str
+    version: int
+    deleted_at: datetime
+    reason: str = ""
 
 
 class SubjectMemoryRevision(BaseModel):
     """一次已提交变更的追加式审计记录。
 
-    revision 保存的是导致版本跃迁的 Patch，而不是完整快照。创建首个文档时
-    使用 ``from_version=0``、``to_version=1`` 和根快照形式的审计载荷；后续
-    记录保存正常的 JSON Pointer 路径替换。虽然公共
-    ``apply_json_pointer_patch`` 也支持空字符串根路径，但通用 revision 重放器
-    仍须把首条记录视为单独的快照基线：后续 revision 不允许与根路径混用，且
-    它们表示的是基于前一版本的增量更新。
+    CREATE 使用 ``from_version=0``、``to_version=1`` 和根快照 Patch；UPDATE 保存
+    导致版本跃迁的 JSON Pointer Patch，其中公共整文档更新同样采用根替换；DELETE
+    不改写最后 data，只保存操作、版本边和审计原因。重放器必须按 ``operation``
+    处理这些语义，不能只根据 Patch 是否为空猜测。
     """
 
     id: str
@@ -103,8 +162,11 @@ class SubjectMemoryRevision(BaseModel):
     # 单调递增的版本边，便于发现缺失或乱序的审计记录。
     from_version: int
     to_version: int
-    # 采用 JSON Pointer 路径到替换值的映射，而不是 JSON Patch 操作数组。
-    patch: dict[str, Any]
+    # 显式记录文档级操作，避免调用方依赖版本号或 Patch 形状推断语义。
+    operation: MemoryRevisionOperation
+    # CREATE/UPDATE 采用 JSON Pointer 路径到替换值的映射；DELETE 不修改已保留的
+    # data，只改变当前文档状态，因此 patch 必须为 None。
+    patch: dict[str, Any] | None
     # 记录为什么该变更可以提交或为何需要进一步审核。
     source: MemoryUpdateSource
     reason: str = ""
@@ -112,6 +174,17 @@ class SubjectMemoryRevision(BaseModel):
     thread_id: str | None = None
     task_id: str | None = None
     created_at: datetime
+
+    @model_validator(mode="after")
+    def validate_operation_payload(self) -> SubjectMemoryRevision:
+        """让 revision 的 operation 和 patch 形成可确定重放的契约。"""
+
+        if self.operation is MemoryRevisionOperation.DELETE:
+            if self.patch is not None:
+                raise ValueError("delete memory revision must not contain patch")
+        elif not self.patch:
+            raise ValueError("create/update memory revision requires patch")
+        return self
 
 
 class SubjectMemoryCandidate(BaseModel):

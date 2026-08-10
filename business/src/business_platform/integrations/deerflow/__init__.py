@@ -7,7 +7,7 @@ HTTP Router；同时公开后续垂直领域可复用的 Repository 组合、服
 
 若这些公共组件只留在保险 ``runtime.py`` 或 Tool 函数内部，新垂直领域仍需复制存储
 模式选择、进程生命周期和 Action 参数矩阵。统一从本模块导出后，垂直集成只需保留
-自己的启动输入、主体记忆刷新和 Tool 说明，领域核心也不会反向依赖 DeerFlow。
+自己的启动输入、正式记忆提交和 Tool 说明，领域核心也不会反向依赖 DeerFlow。
 """
 
 from business_platform.integrations.deerflow.extension import (

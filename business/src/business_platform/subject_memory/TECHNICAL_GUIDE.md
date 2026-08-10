@@ -14,8 +14,9 @@
   可先保存为待确认 candidate。
 - 直接更新必须携带读取到的 `expected_version`；提出候选必须携带其 `base_version`。
   Repository 用比较并交换（CAS）避免旧写入静默覆盖新数据。
-- 模块只提供领域无关的 JSON 存储、Patch、审计和并发原语；**不**理解客户、保单、设备
-  等具体 Schema，也不从对话自动提取事实。
+- Repository 提供领域无关的 JSON 存储、Patch、审计和并发原语；
+  `SubjectMemoryModule` 负责类型化读取，`MutableSubjectMemoryModule` 负责完整文档 CRUD，
+  具体 Schema 和业务不变量仍由领域子类声明；各层都不从对话自动提取事实。
 - SQL 后端用于 SQLite/PostgreSQL 持久化；内存后端用于 `database.backend=memory` 和测试。
 
 它和宿主 Agent 的“用户长期记忆”不同：后者通常由 LLM 尽力维护，而主体记忆是业务系统
@@ -32,8 +33,9 @@
 ```mermaid
 flowchart LR
     Caller["调用方：HTTP / Tool / 领域服务"] --> Owner["从可信上下文解析 owner_id"]
-    Owner --> Domain["领域服务：Schema、来源策略、不变量"]
-    Domain --> Repo["SubjectMemoryRepository"]
+    Owner --> Domain["领域模块：Schema、来源策略、不变量"]
+    Domain --> Mutable["MutableSubjectMemoryModule：文档级 CRUD"]
+    Mutable --> Repo["SubjectMemoryRepository"]
     Repo --> Patch["JSON Pointer Patch + 深拷贝"]
     Repo --> SQL["SqlSubjectMemoryRepository"]
     Repo --> Memory["InMemorySubjectMemoryRepository"]
@@ -44,24 +46,27 @@ flowchart LR
 
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
-| `business_platform.subject_memory` | owner 过滤、三元 scope、JSON Patch 结构校验、版本 CAS、revision 写入、候选暂存、深拷贝、默认禁止模型推断直写 | HTTP 鉴权、业务 Schema、字段授权、其他来源的可信度判定、LLM 事实抽取 |
-| 领域服务 | 用 Pydantic/领域模型校验完整文档、限制可写字段、确定哪些来源可直接提交、处理冲突和审核 | 重复实现事务、SQL 行模型、通用 Patch 算法 |
+| `SubjectMemoryRepository` | owner 过滤、三元 scope、底层 JSON Patch、版本 CAS、逻辑删除、revision、候选暂存、深拷贝 | HTTP 鉴权、业务 Schema、字段授权、来源可信度、LLM 事实抽取 |
+| `SubjectMemoryModule` / `MutableSubjectMemoryModule` | Pydantic 完整文档恢复、文档级 CRUD、模型推断分流、领域校验钩子 | 字段级通用 Mutation、HTTP/Tool 暴露方式、具体业务身份规则 |
+| 领域子类/服务 | 声明 Schema 与不变量、限制来源、处理冲突和审核、按需保留旧外部接口 | 重复实现事务、SQL 行模型、通用 CRUD 编排 |
 | Gateway / Tool Runtime | 从已认证请求或运行时上下文生成 `owner_id`，把错误映射为 API/UI 语义 | 信任客户端或模型传来的 owner 标识 |
 
 ### 2.2 文件地图
 
 | 文件 | 作用 | 推荐阅读点 |
 | --- | --- | --- |
-| [`models.py`](models.py) | Pydantic 值对象和来源/候选状态枚举 | `MemoryUpdateSource`、`SubjectMemoryDocument` |
-| [`modules.py`](modules.py) | 可插拔模块契约、只读快照和启动期目录 | `SubjectMemoryModule`、`SubjectMemoryCatalog` |
-| [`repository.py`](repository.py) | Patch 算法、Repository 抽象、ORM 行和两种后端实现 | `apply_json_pointer_patch()`、`apply_patch()`、`accept_candidate()` |
+| [`models.py`](models.py) | Pydantic 值对象和来源/文档/revision/候选状态枚举 | `MemoryDocumentStatus`、`SubjectMemoryDocument` |
+| [`modules.py`](modules.py) | 类型化读取、文档级 CRUD、只读快照和启动期目录 | `SubjectMemoryModule`、`MutableSubjectMemoryModule` |
+| [`../workflows/memory.py`](../workflows/memory.py) | 把完整目录自动固化到根任务 | `TaskMemoryContext`、`TaskMemoryCoordinator` |
+| [`repository.py`](repository.py) | Patch 算法、Repository 抽象、ORM 行和两种后端实现 | `apply_patch()`、`delete()`、`accept_candidate()` |
 | [`__init__.py`](__init__.py) | 稳定公开导入面 | 领域代码应优先从这里导入 |
 | [`README.md`](README.md) | 模块的精简概览 | 初次定位 |
 | `../persistence/migrations/versions/0001_business_schema.py` | 三张 SQL 表及索引的 Alembic 迁移 | 部署与表结构 |
 | `../insurance/profile.py` | 当前领域层如何做整档校验和来源分流 | 接入范例 |
 
 理解实现的推荐顺序是：`models.py` → `repository.py` 中的 Patch 函数 → Repository 抽象
-→ SQL 后端 → 内存后端 → `modules.py` → 保险 `CustomerProfileMemoryModule`。
+→ SQL 后端 → 内存后端 → `modules.py` 的两个基类 → 保险
+`CustomerProfileMemoryModule`。
 
 ## 3. 核心概念与数据契约
 
@@ -84,9 +89,12 @@ candidate 的可选来源信息，不参与主体身份。
 
 | 类型 | 关键字段 | 含义 |
 | --- | --- | --- |
-| `SubjectMemoryDocument` | scope、`version`、`data`、`created_at`、`updated_at` | 某个 scope 的当前完整权威快照。`data` 必须是 JSON 对象。 |
-| `SubjectMemoryRevision` | `from_version`、`to_version`、`patch`、`source`、`reason`、`thread_id`、`task_id` | 已提交变更的追加式审计记录；保存导致版本跃迁的 Patch，而非每版完整快照。 |
+| `SubjectMemoryDocument` | scope、`version`、`data`、`status`、删除元数据、时间 | Repository 内部使用的完整快照；逻辑删除后仍保留最后 `data`。 |
+| `TypedSubjectMemoryDocument[T]` | scope、`version`、`data: T`、时间 | 模块对外返回的活动文档；`data` 已经过具体 Pydantic Schema 和身份钩子。 |
+| `DeletedSubjectMemoryDocument` | scope、删除后版本、`deleted_at`、`reason` | 删除成功的最小结果；刻意不再次返回已删除的完整数据。 |
+| `SubjectMemoryRevision` | 版本边、`operation`、可选 `patch`、来源和审计元数据 | CREATE/UPDATE 保存 Patch；DELETE 的 Patch 为 `None`。 |
 | `SubjectMemoryCandidate` | scope、`base_version`、`patch`、`source`、`status`、`resolved_at` | 尚未写入当前文档的候选变更。 |
+| `SubjectMemoryUpdateResult[T]` | `document` 或 `candidate` | 完整文档更新的统一结果；两个字段必须且只能出现一个。 |
 
 所有 Repository 返回的 JSON/模型均经过深拷贝；修改返回对象不会修改已存数据。
 
@@ -123,23 +131,40 @@ PENDING ──接受──> ACCEPTED
 
 `ACCEPTED` 和 `REJECTED` 都是终态。拒绝不会改变当前快照，也不会新增 revision。
 
+### 3.4 模块级文档操作
+
+业务服务优先使用模块级 API，而不是直接编排 Repository：
+
+| 方法 | 所属基类 | 输入/返回 | 语义 |
+| --- | --- | --- | --- |
+| `read_document()` | `SubjectMemoryModule` | owner、subject → 类型化文档或 `None` | 读取 ACTIVE 文档，统一复核 scope、Schema 和领域身份。 |
+| `create_document()` | `MutableSubjectMemoryModule` | 完整文档、来源和审计信息 → 类型化版本 1 文档 | 创建新 scope；已存在或已删除的同 scope 都冲突。 |
+| `update_document()` | `MutableSubjectMemoryModule` | 完整新文档、`expected_version` 和来源 → `SubjectMemoryUpdateResult` | 明确事实直接 CAS；模型推断生成 Candidate。 |
+| `delete_document()` | `MutableSubjectMemoryModule` | `expected_version`、来源和原因 → 删除结果 | 逻辑删除并写 revision；不返回原数据。 |
+
+`SubjectMemoryCatalog` 只接收 `SubjectMemoryModule` 并调用 `snapshot()`，不会暴露上述写入
+方法。HTTP/Tool 是否提供某个文档操作仍由垂直服务决定；继承可写模块不等于自动把四个
+操作挂到 Lead Agent。
+
 ## 4. Repository 接口
 
-`SubjectMemoryRepository` 是异步抽象。SQL 与内存实现都提供下列操作；领域代码应针对
-该抽象编程。
+`SubjectMemoryRepository` 是模块基类下面的异步存储抽象。SQL 与内存实现都提供下列
+操作；普通领域代码优先使用上一节的模块 API，只有实现新的存储后端或受控旧接口适配时
+才直接处理这些低层方法。
 
 | 方法 | 必要输入 | 返回 | 实际效果 |
 | --- | --- | --- | --- |
 | `create()` | scope、初始 `data`、`source` | `SubjectMemoryDocument` | 创建版本 1 快照，并同时追加 `0 → 1` 的初始 revision。 |
-| `get()` | 完整 scope（含 owner） | 文档或 `None` | 读取当前快照；不存在和其他 owner 都不会暴露文档。 |
+| `get()` | 完整 scope（含 owner） | 文档或 `None` | 只读取 ACTIVE 快照；不存在、已删除和其他 owner 都不会暴露文档。 |
 | `apply_patch()` | scope、`expected_version`、Patch、来源 | 新文档 | 验证 Patch，并在版本仍匹配时提交下一版快照和 revision。 |
+| `delete()` | scope、`expected_version`、来源 | `DeletedSubjectMemoryDocument` | 在版本仍匹配时逻辑删除，版本加一并追加 DELETE revision。 |
 | `list_revisions()` | 完整 scope、可选 `after_version` 与 `limit` | revision 列表 | 按 `to_version` 升序返回一页历史；用最后一项的 `to_version` 续页。 |
 | `propose_candidate()` | scope、`base_version`、Patch、`model_inference` | candidate | 验证 Patch 后保存 `PENDING` 候选，不改变当前文档。 |
 | `list_candidates()` | 完整 scope、可选 `pending_only`、`(after_created_at, after_id)` 与 `limit` | candidate 列表 | 按稳定的 `(created_at, id)` 升序返回一页历史；可仅查询 `PENDING` 候选。 |
 | `accept_candidate()` | `candidate_id`、`owner_id` | 新文档 | 若候选仍 pending 且其基线版本仍匹配，则提交 Patch、追加 revision。 |
 | `reject_candidate()` | `candidate_id`、`owner_id` | 已拒绝 candidate | 只把 pending 候选标记为拒绝。 |
 
-`create()`、`apply_patch()` 和 `propose_candidate()` 支持可选 `reason`、`thread_id`、
+`create()`、`apply_patch()`、`delete()` 和 `propose_candidate()` 支持可选 `reason`、`thread_id`、
 `task_id`，用于解释来源和把审计记录关联到会话或持久化任务。它们不是授权参数；
 `accept_candidate()` / `reject_candidate()` 只接收 candidate ID 和 owner。
 
@@ -171,12 +196,13 @@ PENDING ──接受──> ACCEPTED
 
 | 表 | 角色 | 关键列/约束 |
 | --- | --- | --- |
-| `business_subject_memories` | 当前物化快照 | `id`、scope、`version`、`data_json`、创建/更新时间；scope 三元唯一约束；索引 `owner_id` 与 `(owner_id, subject_id)`。 |
-| `business_subject_memory_revisions` | 追加式已提交审计 | scope、`from_version`、`to_version`、`patch_json`、来源/理由/线程/任务、创建时间；索引 `owner_id` 与 `(owner_id, subject_id, memory_type, to_version)`。 |
+| `business_subject_memories` | 当前物化快照 | scope、`version`、`data_json`、`status`、`deleted_at`、`deletion_reason`、时间；scope 三元唯一约束。 |
+| `business_subject_memory_revisions` | 追加式已提交审计 | scope、版本边、`operation`、可空 `patch_json`、来源/理由/线程/任务、创建时间。 |
 | `business_subject_memory_candidates` | 未决和已决的模型推断 | scope、`base_version`、`patch_json`、来源、`status`、理由/来源关联、创建/解决时间；索引 `owner_id`、`(owner_id, subject_id, memory_type, status)`、完整历史页 `(owner_id, subject_id, memory_type, created_at, id)` 和待审核页 `(owner_id, subject_id, memory_type, status, created_at, id)`。 |
 
-快照表为读路径服务，因此不需要为读取当前资料重放全部 Patch。revision 表只记录已经
-提交的版本跃迁；candidate 表则保存尚未被采纳或被拒绝的推断审计。
+快照表为读路径服务，因此不需要为读取当前资料重放全部 Patch。逻辑删除只把快照状态改为
+`deleted`，不会清空 `data_json`；普通读取使用 `active` 条件隐藏它。revision 表只记录已经
+提交的版本跃迁；candidate 表保存尚未被采纳或被拒绝的推断审计。
 
 ### 5.2 初始 revision 的特殊形式
 
@@ -198,6 +224,11 @@ PENDING ──接受──> ACCEPTED
 `business_platform.persistence.models` 导入，以便本包的 `Base.metadata` 和 Alembic 能发现
 这些表。`bootstrap_business_schema(engine)` 使用独立的 `business_alembic_version` 版本表
 升级业务迁移后，保险运行时依据 session factory 选择后端：
+
+本次文档 CRUD 按断代方案直接修改了 `0001_business_schema`，没有新增给旧库补列的
+migration。已经执行过旧版 `0001` 的数据库即使版本号相同，也没有 `status`、删除元数据和
+revision `operation` 等新列；必须清空旧业务数据库或业务表后按当前迁移链重建，不能原地
+升级。该约束是明确选择，不应补兼容分支或旧行默认值来掩盖结构不一致。
 
 | `database.backend` | 运行时 Repository | 特性 |
 | --- | --- | --- |
@@ -252,7 +283,22 @@ SQL `apply_patch()` 的核心顺序是：
 推进文档版本。`create()` 的并发创建由 scope 唯一约束兜底；重复或并发创建会对调用方
 表现为 `MemoryConflictError`。
 
-### 6.2 模型推断的候选审核
+### 6.2 文档级逻辑删除
+
+`MutableSubjectMemoryModule.delete_document()` 先读取并执行领域删除钩子，再调用 Repository
+的 `delete()`。SQL 后端使用 `id + expected_version + status=active` 进行 CAS；成功后：
+
+1. 当前行版本加一，状态变成 `deleted`，记录删除时间和原因；
+2. 最后一份 `data_json` 保留，不在删除响应中返回；
+3. 同一事务追加一条 `operation=delete`、`patch_json=NULL` 的 revision；
+4. 普通读取、更新、Candidate 创建和 Candidate 接受都不再选择该文档；
+5. scope 唯一键继续保留，普通创建不能把删除偷偷解释成恢复。
+
+逻辑删除只解决“业务流程不再使用这份当前文档”，不负责隐私数据物理清除。旧任务快照、
+步骤结果、revision 和 candidate 可能仍含有删除前资料；如需合规清除，必须另行定义所有
+副本、保留期和审计例外的清理流程。
+
+### 6.3 模型推断的候选审核
 
 ```mermaid
 sequenceDiagram
@@ -302,7 +348,7 @@ SQL 后端以文档版本 CAS 防止旧候选覆盖较新的资料，并以候�
 ### 7.1 版本的含义
 
 - 新文档从版本 `1` 开始。
-- 每次 `apply_patch()` 成功或 candidate 被成功接受时，版本恰好加 `1`。
+- 每次 `apply_patch()`、`delete()` 成功或 candidate 被成功接受时，版本恰好加 `1`。
 - `expected_version` / `base_version` 是“我基于哪一版快照作出决定”的前置条件，不是
   用于排序的时间戳。
 - 候选被拒绝不会增加文档版本。
@@ -398,16 +444,20 @@ context 取得 owner；不能把它暴露为客户端/模型可自由填写的�
 ### 9.2 Schema 校验必须在领域层完成
 
 通用 Repository 只知道“根对象 + Pointer 可遍历”，不知道字段类型、必填关系、枚举、
-引用完整性或不可变 ID。正确写入顺序应当是：
+引用完整性或不可变 ID。`SubjectMemoryModule.read_document()` 负责按 `data_model` 恢复
+类型，`MutableSubjectMemoryModule.create_document()` / `update_document()` 则统一执行完整
+Schema、身份钩子、来源分流和版本提交。新模块的正确顺序是：
 
-1. 读取当前 `SubjectMemoryDocument`；
-2. 用相同 `apply_json_pointer_patch()` 在副本上计算候选完整文档；
-3. 用领域 Pydantic 模型校验完整文档和业务不变量；
-4. 按来源策略选择 `apply_patch()` 或 `propose_candidate()`；
-5. 处理 `MemoryConflictError` 并在必要时重新读取。
+1. 定义完整 Pydantic 文档和稳定 `memory_type`；
+2. 在 `_validate_document_identity()` 等领域钩子中声明正文与 scope 的关系；
+3. 调用 `create_document()` 或向 `update_document()` 提交完整新文档；
+4. 检查 `SubjectMemoryUpdateResult` 是已提交文档还是 Candidate；
+5. 处理 `MemoryConflictError` 并在必要时重新读取、重算完整文档。
 
-这样可以在持久化前拒绝半合法但破坏领域关系的 JSON。当前保险实现还禁止直接维护
-`field_evidence`，会为每次领域字段更新补充字段级来源，并保持 `customer_id` 不可变。
+当前客户档案的外部接口暂时仍接收 JSON Pointer Patch。该 Patch 只在保险领域适配层中
+应用到副本，用来维护 `field_evidence` 并生成完整 `CustomerProfile`；从那里开始仍走公共
+基类的受保护持久化入口。基类会复核 Patch 结果与完整文档完全一致，再执行 Candidate 或
+CAS；这不是新记忆模块需要复制的通用写法。
 
 `data` 和 Patch 的值必须是原生 JSON 值，通用仓储不会替调用方执行 `jsonable_encoder` 或
 领域序列化；领域模型应像保险实现一样使用 `model_dump(mode="json")` 生成载荷。两个后端
@@ -424,9 +474,10 @@ JSON 数据中的 `null` 与空数组/空对象由领域定义，不应被 Repos
 每条已提交 revision 都记录来源、理由以及可选 thread/task 关联。它提供的是“哪次提交
 改变了什么”的审计链，不等同于字段级事实来源、审批人身份或不可篡改事件账本。
 
-当前模块提供 revision/candidate 的游标分页，但没有公开的删除、恢复到旧版、candidate
-自动过期清理或历史自动压缩 API。需要这些能力时，应先定义保留/合规规则，再在领域或通用层
-新增有测试的操作；不能通过直接改写表来绕过版本和审计约束。
+当前模块提供带版本控制的文档逻辑删除，但没有恢复到旧版、已删除文档恢复、物理清除、
+candidate 自动过期清理或历史自动压缩 API。逻辑删除仍保留最后快照和审计历史。需要其它
+能力时，应先定义保留/合规规则，再在领域或通用层增加明确操作；不能通过直接改写表来绕过
+版本和审计约束。
 
 ### 9.5 历史保留与运行监控
 
@@ -460,10 +511,11 @@ REST /api/insurance 或保险 Agent Tool
   └─ InsuranceService
        ├─ SubjectMemoryCatalog
        │    ├─ CustomerProfileMemoryModule
-       │    │    ├─ 读取当前文档、应用 Patch 到副本
+       │    │    ├─ 继承 MutableSubjectMemoryModule
+       │    │    ├─ 旧 Patch 只在领域适配层生成完整新档案
        │    │    ├─ CustomerProfile.model_validate(...)
        │    │    ├─ 维护 field_evidence 与 customer_id 不变量
-       │    │    └─ 显式事实：apply_patch；模型推断：propose_candidate
+       │    │    └─ 公共基类：校验 Patch 与完整文档一致，再提交或生成 Candidate
        │    └─ 其它启动期关联的 SubjectMemoryModule
        └─ WorkflowTaskService → WorkflowEngine
 ```
@@ -484,16 +536,30 @@ REST /api/insurance 或保险 Agent Tool
 当前保障检视启动流程不会自动把外部 Adapter 返回值写入档案：现有 Mock 返回空 Patch，真实
 同步仍是领域集成方需要实现的工作。
 
-### 10.2 为什么任务要携带模块快照和版本
+### 10.2 任务记忆如何自动固化
 
-保障检视工作流在启动/推进时通过 `SubjectMemoryCatalog.snapshot_all()` 读取全部已关联
-模块，并把每个 `SubjectMemoryModuleSnapshot` 写入任务的 `memory_modules`。有数据的
-快照同时携带 `memory_type`、说明、版本和经领域 Pydantic Model 规范化的完整数据；
-模块已关联但当前主体没有文档时，则显式保存 `available=false`。
+`InsuranceService` 构造 `SubjectMemoryCatalog` 后，只在创建
+`WorkflowTaskService` 时传入一次。根任务已经有可信 `subject_id` 时，
+`WorkflowEngine.start()` 会在创建任务前通过 `TaskMemoryCoordinator` 调用
+`snapshot_all()`；客户编码在 Input 后才被真实档案验证时，确定性只读 Handler 通过
+`SkillExecutionResult.bind_subject_id` 请求同一条绑定路径。
 
-用户补充事实后，服务用主体记忆的新版本重新生成完整模块快照并推进任务。这样任务既能
-说明每项分析基于哪一版资料，也能区分“模块未关联”和“模块已关联但暂无资料”；底层
-Repository 仍是跨会话、跨任务的权威事实来源，任务输入只是一次可审计的只读副本。
+最终快照保存在根 `TaskInstance.memory_context`，包含主体、统一采集时间和按
+`memory_type` 索引的 `SubjectMemoryModuleSnapshot`。有数据的快照携带说明、版本和经
+领域 Pydantic Model 规范化的完整数据；模块已关联但当前主体没有文档时显式保存
+`available=false`。Subworkflow 和 Workflow Run 只保存 `root_task_id`，执行时由 Engine
+读取根上下文，不在每个 child payload 中复制大块资料。
+
+普通 `advance` 使用冻结快照，不自动跟随正式文档变化。用户明确补充资料并由领域模块
+成功提交后，纯只读根任务若正处于 `WAITING_INPUT`，应用可以调用
+`refresh_memory_context()`。Engine 生成新的任务 revision，并从 DAG 开头重算所有节点，
+而不是只丢弃等待节点的 `continuation_state`；否则已完成结果可能仍引用旧资料。Router、
+Subworkflow、Loop 或写操作任务应启动新任务。SQL 任务事件保存每个 revision 的完整
+payload，所以刷新前后的依据都可审计。
+
+持久化不等于自动向模型公开。`WorkflowAgentDefinition.include_memory_context` 默认
+`False`；需要全部记忆参与推理的保障检视显式开启。Handler、Rule 和 Evaluator 通过各自
+执行上下文读取深拷贝，不能借该对象绕过具体 `SubjectMemoryModule` 的写入规则。
 
 ## 11. 接入新领域的推荐做法
 
@@ -502,61 +568,64 @@ Repository 仍是跨会话、跨任务的权威事实来源，任务输入只是
 1. 定义稳定的 `memory_type`，如 `asset.device-profile`；不要把不同 JSON Schema 混在同一
    type 下。
 2. 用 Pydantic 定义完整文档模型，明确 `None`、空集合和默认值的业务含义。
-3. 实现一个领域 `SubjectMemoryModule`，声明稳定 `memory_type`、说明、Pydantic
-   `data_model` 和 `get_document()`；领域写入方法继续包装 `SubjectMemoryRepository`，
-   所有读取都传入经过认证的 owner。
-4. 更新时先在内存副本上应用 Patch，再执行整档 Schema 校验、跨字段校验和不可变 ID
-   校验。
-5. 为每种 `MemoryUpdateSource` 制定显式策略：哪些可直接提交，哪些要 candidate，哪些根本
+3. 只读资料继承 `SubjectMemoryModule[DeviceProfile]`；需要文档 CRUD 的资料继承
+   `MutableSubjectMemoryModule[DeviceProfile]`。声明 `memory_type`、说明、`data_model`，
+   并在 `_validate_document_identity()` 中核对正文身份和 `subject_id`。
+4. 在服务启动时把所有模块装进一个 `SubjectMemoryCatalog`，并传给
+   `WorkflowTaskService(memory_catalog=...)`。不要在每个任务启动方法中手工遍历模块。
+5. 调用 `create_document()`、`read_document()`、`update_document()` 或
+   `delete_document()`；更新传入完整新文档和读取到的 `expected_version`，不要为每种
+   记忆重复包装 Repository Patch。
+6. 为每种 `MemoryUpdateSource` 制定显式策略：哪些可直接提交，哪些要 candidate，哪些根本
    不能作为事实写入。
-6. 用 `reason`、`thread_id`、`task_id` 写入足够的可追溯信息；不要把未清洗的外部响应或
+7. 用 `reason`、`thread_id`、`task_id` 写入足够的可追溯信息；不要把未清洗的外部响应或
    大段提示词直接塞进理由字段。
-7. 在应用启动时把模块 Factory 加入对应垂直 runtime，由 `SubjectMemoryCatalog` 拒绝
+8. 在应用启动时把模块 Factory 加入对应垂直 runtime，由 `SubjectMemoryCatalog` 拒绝
    重复类型并冻结本次服务可见模块集合。
-8. 为冲突、非法 Patch、跨 owner、候选过期以及 `None`/空集合语义写测试。
-9. 仅当通用 ORM 表结构发生变化时才增加 Alembic revision。新增一个 `memory_type` 本身不
+9. 为冲突、非法 Patch、跨 owner、候选过期以及 `None`/空集合语义写测试。
+10. 仅当通用 ORM 表结构发生变化时才增加 Alembic revision。新增一个 `memory_type` 本身不
    需要新表或新迁移，因为文档有效载荷存放在 `data_json`。
 
-一个安全的领域更新骨架如下：
+一个最小可写模块骨架如下：
 
 ```python
-current = await repository.get(
+class DeviceProfileMemoryModule(MutableSubjectMemoryModule[DeviceProfile]):
+    @property
+    def memory_type(self) -> str:
+        return "asset.device-profile"
+
+    @property
+    def description(self) -> str:
+        return "设备的权威结构化维护档案。"
+
+    @property
+    def data_model(self) -> type[DeviceProfile]:
+        return DeviceProfile
+
+    def _validate_document_identity(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        document: DeviceProfile,
+    ) -> None:
+        del owner_id
+        if document.device_id != subject_id:
+            raise ValueError("device_id must match subject_id")
+
+result = await module.update_document(
     owner_id=owner_id,
     subject_id=device_id,
-    memory_type="asset.device-profile",
-)
-if current is None:
-    raise KeyError("device profile not found")
-
-candidate_data = apply_json_pointer_patch(current.data, patch)
-validated = DeviceProfile.model_validate(candidate_data)
-if validated.device_id != device_id:
-    raise ValueError("device_id is immutable")
-
-if source is MemoryUpdateSource.MODEL_INFERENCE:
-    return await repository.propose_candidate(
-        owner_id=owner_id,
-        subject_id=device_id,
-        memory_type="asset.device-profile",
-        base_version=expected_version,
-        patch=patch,
-        source=source,
-        reason=reason,
-    )
-
-return await repository.apply_patch(
-    owner_id=owner_id,
-    subject_id=device_id,
-    memory_type="asset.device-profile",
     expected_version=expected_version,
-    patch=patch,
+    document=complete_new_profile,
     source=source,
     reason=reason,
 )
 ```
 
-上例中的“先读取、先校验”不取代最终 CAS：读取到当前数据后仍可能有人并发更新，所以仍须
-把 `expected_version` 传给 Repository。
+`result.document` 表示已直接提交，`result.candidate` 表示模型推断正在等待审核；二者恰好
+出现一个。基类内部仍会把 `expected_version` 传给 Repository 做最终 CAS，因此调用方读取
+后发生的并发更新不会被整份覆盖。
 
 ## 12. 运维、测试与扩展检查清单
 

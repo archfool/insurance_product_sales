@@ -17,10 +17,13 @@
 - `TaskDefinition`：由 `SKILL`、`SUBWORKFLOW` 和受控 `ROUTER` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。配置 Workflow Convergence 时，还必须声明唯一的 `result_step_id` 与 `result_model`。
 - `WorkflowStep.agent_mode`：普通 `SKILL` 的节点级执行契约。`REQUIRED` 必须经当前 Workflow 的 LLM 返回唯一 Tool 决定；`DISABLED` 完全跳过模型并直接调用固定 Handler。Router 与 Subworkflow 当前只允许 `REQUIRED`。
 - `WorkflowAgent` / `WorkflowToolScope`：每个定义版本拥有独立 LangChain LLM、Prompt、任务消息历史和局部 Skill/Router 表；父子任务只传递显式业务输入和输出，绝不共享 Agent 消息或 Tool schema。
+- `TaskMemoryContext` / `TaskMemoryCoordinator`：把服务启动时关联的全部
+  `SubjectMemoryModuleSnapshot` 自动固化到根任务。记忆与 `input_data` 分开；child 和
+  Workflow Run 通过根任务读取，不复制快照。
 - `SkillDefinition`：单个可复用能力的机器可读契约。它的 `input_model` 既生成 LLM Tool JSON Schema，也保留在服务端执行 Pydantic Validator；只有规范化参数才会进入 Handler。
 - `SkillNeedsInput` / `SkillCandidate`：Handler 的两个正常返回分支。前者保存追问和可继续使用的 `continuation_state`；后者保存待评价的 Candidate，以及评价通过后才展示的可选 `ConfirmationRequest`。
 - `ConvergencePolicy` / `Evaluator`：把“结果够不够好”从 Handler 中拆出来。Policy 可以配置在 `WorkflowStep` 或 `TaskDefinition`；Evaluator 支持 Rule、AI、Human、External 和 Composite，统一返回 `ACCEPT`、`ITERATE`、`NEEDS_HUMAN` 或 `FAIL`。
-- `TaskInstance`：可持久化的运行状态，包括输入、各步骤结果、带稳定 ID 的交互记录、任务树谱系、循环预算和乐观锁版本。它可表示直接运行、Workflow 逻辑 Supervisor 或某一轮内部 Workflow Run。
+- `TaskInstance`：可持久化的运行状态，包括输入、根任务记忆上下文、各步骤结果、带稳定 ID 的交互记录、任务树谱系、循环预算和乐观锁版本。它可表示直接运行、Workflow 逻辑 Supervisor 或某一轮内部 Workflow Run。
 - `LoopExecution` / `IterationRecord`：分别保存当前循环游标和每轮不可覆盖的审计记录。Candidate 被接受前不会进入正式 `output_data`，旧 Candidate 或旧 Workflow Run 也不会被清空。
 - `WorkflowEngine`：并行执行已就绪的同级 Skill，并以任务树调度子流程；在追问、评价、外部等待、确认、选择或子任务屏障处停止，并持久化每次状态变化。
 - `ExecutionPolicy` / `WorkflowStepExecutor`：Engine 的可替换执行边界。默认 `AgentStepExecutor` 以每台 Engine 最多 8 个并发槽位执行 LLM 节点或直接节点；`REQUIRED` 使用独立的 `agent_timeout_seconds` 完成 `prepare_step()`，仅在 `EXECUTE` 后使用 `handler_timeout_seconds` 调用 `execute_prepared_step()`，`DISABLED` 则只在 Handler 预算内调用 `execute_step_directly()`。
@@ -33,7 +36,44 @@
 `evaluation.py` 定义评价协议和用量归一化；`registry.py` 保存当前 Workflow 局部可见的
 Evaluator；`control.py` 处理步骤状态、交互和汇总归约；`routing.py` 处理受控 Router；
 `orchestration.py` 处理受管任务树；`execution.py` 执行 Handler；`repository.py` 与
-`persistence.py` 提供存储。领域代码仍只应依赖本包公开入口，不需要感知这些内部文件。
+`persistence.py` 提供存储；`memory.py` 负责把主体记忆目录转换为纯数据任务上下文。
+领域代码仍只应依赖本包公开入口，不需要感知这些内部文件。
+
+## 自动任务记忆
+
+需要把某个服务关联的长期主体记忆自动保存到任务时，只在服务装配处传一次目录：
+
+```python
+memory_catalog = SubjectMemoryCatalog(memory_modules)
+tasks = WorkflowTaskService(
+    engine,
+    task_domain="insurance",
+    memory_catalog=memory_catalog,
+)
+```
+
+之后，`start_task(subject_id=...)` 会在创建根任务前自动采集全部模块。任务一开始尚无
+可信主体且尚未执行时，Workflow 外的领域代码可调用 `tasks.bind_subject(...)`；已经
+运行过的任务不能通过该入口补绑或换绑。确定性只读 Handler 则可返回
+`SkillNeedsInput(bind_subject_id=...)` 或
+`SkillCandidate(bind_subject_id=...)`，让绑定与本次步骤提交使用同一个 revision/lease
+边界。Engine 不从 `input_data` 猜测哪个字段是主体，也不允许 child 或已有任务换绑。
+
+普通 `advance` 始终使用冻结快照。正式记忆经过领域规则提交成功后，调用
+`tasks.refresh_memory_context(...)` 才会显式生成新快照。该入口只接受根
+`WAITING_INPUT` 任务，而且整张 DAG 必须由没有 Node Convergence 的 `NONE`/`READ`
+普通 Skill 构成；Engine 会从 DAG 开头重新计算，避免已完成节点与等待节点混用不同
+记忆版本。业务输入、累计 attempts/usage 和历史交互审计仍保留，基于旧记忆的步骤输出
+会清空。含 Router、Subworkflow、Workflow/Node Loop 或写操作的复杂任务应启动新任务。
+SQL 任务事件保留每个 revision 的完整 payload；本功能使用原有 JSON
+`payload_json`，不需要为每一种记忆增加数据库列。
+
+持久化与 AI 可见性分开。`WorkflowAgentDefinition.include_memory_context` 默认
+`False`；明确开启的 Workflow 才会把根记忆加入自己的 Agent 请求。Python Handler、
+Router Rule 和 Evaluator 通过各自执行上下文读取深拷贝，不能通过任务快照写回正式记忆。
+`memory_context` 仍是唯一规范化事实源；开关开启后，实际发给模型的请求会按既有审计
+规则完整保存在 `agent_messages`，因此消息历史中可能留有当次请求副本，但 child 不会
+拥有第二份可独立刷新的 `memory_context`。
 
 ## 声明式定义新任务
 

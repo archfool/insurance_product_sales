@@ -240,20 +240,25 @@ sequenceDiagram
 
 Tool 不直接读写 TaskRepository，也不自己调度 DAG。HTTP API 和模型 Tool 因此可以共享同一套领域规则。
 
-### Service：把全部主体记忆固化为任务输入
+### Service：让公共组件自动固化全部主体记忆
 
-[InsuranceService.start_coverage_review()](../verticals/insurance/service.py) 会：
+[InsuranceService](../verticals/insurance/service.py) 在启动时把关联模块构造成
+`SubjectMemoryCatalog`，并只在创建 `WorkflowTaskService` 时传入一次。创建保障检视时：
 
-1. 按 owner_id 和 customer_id 通过 `SubjectMemoryCatalog` 读取全部已关联模块；
-2. 生成本次保障检视参数；
-3. 将 `subject_id`、版本化 `memory_modules` 快照和 `parameters` 交给
-   `WorkflowTaskService.start_task()`；
-4. 由绑定 `insurance` 领域的组件调用 `WorkflowEngine.start()` 创建任务；
-5. 立即调用 `WorkflowTaskService.advance_task()`。
+1. `InsuranceService.start_coverage_review()` 生成本次 DRAFT 参数，并传入可信
+   `subject_id`；
+2. `WorkflowEngine.start()` 通过 `TaskMemoryCoordinator` 调用目录的
+   `snapshot_all()`；
+3. Engine 把主体、采集时间和全部 `SubjectMemoryModuleSnapshot` 保存到根
+   `TaskInstance.memory_context`，业务 `input_data` 只保存参数；
+4. Repository 在同一个完整任务 `payload_json` 中持久化上下文，不增加记忆专用任务列；
+5. Service 立即调用 `WorkflowTaskService.advance_task()`。
 
-Handler 读取的是这份任务输入快照，而不是直接读数据库。因此任务中的资料可能与
-任一主体记忆模块稍后的版本不同；`InsuranceService.advance_task()` 会在继续处理前
-重新聚合当前模块快照。
+普通推进不重新读数据库，Handler 读取的是冻结的
+`SkillExecutionContext.memory_context`。正式客户档案提交成功后，领域更新入口才显式
+调用 `refresh_memory_context()`；旧 revision 仍在任务事件中可审计。是否把快照发给 AI
+由 `WorkflowAgentDefinition.include_memory_context` 单独控制，保障检视明确开启，其它
+Workflow 默认关闭。
 
 ### 当前保障检视的固定 DAG
 
@@ -274,10 +279,10 @@ flowchart LR
     A --> I["内部报告"]
 ~~~
 
-当前保险保障检视在进入 WorkflowEngine 后不会再次调用 LLM，也没有使用 Router 或子工作流。
-它运行的是固定 Python Handler、计算器和报告渲染函数。通用引擎支持 Router 与 SUBWORKFLOW，
-但排查当前保险流程时，优先看 workflow.py 和 calculator.py；报告由 workflow.py 中
-各报告 Skill 的已绑定 LLM Tool Schema 直接生成，旧 reports.py 仅以 reports.py.bak 备份。
+当前保障检视没有 Router 或子工作流，但收集与报告步骤仍使用各自唯一绑定的 LLM Tool；
+六维 Handler 则调用确定性 calculator。通用引擎仍负责步骤准备、Tool 参数校验、并行
+波次和持久化。排查时应同时查看 `workflow.py`、`calculator.py`、WorkflowAgent 日志和
+根任务 `memory_context`，不能把整个流程误认为纯 Python 渲染。
 
 ### Engine：推进到下一个稳定状态
 
@@ -345,11 +350,11 @@ Handler。
 ### 自然语言不会自动转换成字段
 
 如果 Handler 提示 `/financial/liabilities` 缺失，这个 path 只是“缺哪项事实”的标识，
-不是自动写入规则。保障检视的 `TaskInstance.input_data` 保存的是版本化
-`memory_modules` 快照，不允许把客户档案字段直接写到根输入。要让该事实成为后续检视
-可信输入，应先调用客户档案 Tool/API 提交 JSON Pointer Patch，再调用
-`insurance_coverage_review(action="advance")`，由 `InsuranceService` 重新读取全部模块并
-为当前输入交互生成完整快照答复。例如档案更新 Tool 的业务 Patch 是：
+不是自动写入规则。保障检视的 `TaskInstance.input_data` 只保存检视参数，系统读取的
+版本化资料在 `TaskInstance.memory_context`；两者都不允许直接写入客户档案字段。要让
+该事实成为后续检视可信输入，应通过客户档案 Tool/API 提交 JSON Pointer Patch，并把
+实际保障检视 `task_id` 一同交给更新入口。明确事实提交成功后，服务显式刷新根任务记忆
+并继续步骤；模型推断候选未确认时不会刷新。例如业务 Patch 是：
 
 ~~~json
 {
@@ -368,14 +373,16 @@ Handler。
 | 目的 | 推荐动作 | 结果 |
 | --- | --- | --- |
 | 只回答当前任务的一项问题 | interactions → respond | patch 写入当前 TaskInstance.input_data，精确恢复步骤 |
-| 写入客户正式事实，并使用最新档案继续检视 | insurance_update_customer_profile → insurance_coverage_review(action="advance") | 档案版本递增；advance_task() 重读档案并刷新任务输入 |
+| 写入客户正式事实，并使用最新档案继续检视 | `insurance_update_customer_profile(..., task_id=实际保障检视任务)`，或 HTTP PATCH 携带 `task_id` | 档案版本递增；显式刷新根 `memory_context`，取消旧资料请求并继续任务 |
 
 [CustomerProfileMemoryModule.update()](../verticals/insurance/profile.py) 使用 JSON Pointer，
 例如 `/financial/liabilities` → `[]`。之后
-[InsuranceService.advance_task()](../verticals/insurance/service.py) 会读取当前 Catalog
-全部模块的最新快照，并以 `memory_modules` input patch 精确恢复等待中的任务。
+[InsuranceService.update_profile_and_advance()](../verticals/insurance/service.py) 调用
+公共 `refresh_memory_context()`；保障检视是纯只读根任务，Engine 会取消旧 INPUT 交互，
+把整张 DAG 恢复为 `PENDING` 并从新上下文重算，避免已完成节点继续引用旧档案。它不会
+伪造一份 `memory_modules` input patch。
 
-当前 Tool 层不会因为更新了客户档案就自动调用 advance。Lead Agent 或直接 API 调用方必须明确发起下一次推进。
+不携带 `task_id` 的独立档案更新只改变正式档案，不会猜测、批量刷新或推进任何任务。
 
 Task focus 只是会话导航状态：它不创建、推进、暂停任务，也不修改客户档案。
 
@@ -390,7 +397,11 @@ Task focus 只是会话导航状态：它不创建、推进、暂停任务，也
 | 查询任务 | GET /api/insurance/tasks/{task_id} | `tasks.get_task()` |
 | 读取待答交互 | GET /api/insurance/tasks/{task_id}/interactions | `tasks.get_pending_interactions()` |
 | 精确回答 | POST /api/insurance/tasks/{task_id}/interactions/{interaction_id} | `tasks.respond_to_interaction()` |
-| 用最新档案继续 | POST /api/insurance/tasks/{task_id}/advance | advance_task() |
+| 使用冻结快照继续 | POST /api/insurance/tasks/{task_id}/advance | advance_task() |
+
+普通 `advance` 不会读取最新正式档案。若本次档案修改是在回答保障检视的缺失资料，
+应通过 `PATCH /api/insurance/customers/{customer_id}` 同时提交实际等待中的 `task_id`；
+领域服务会先更新档案，再显式刷新根 `memory_context` 并继续任务。
 
 HTTP Router 从 request.state.user 取得 owner_id；模型 Tool 从 ToolRuntime 取得 owner_id。两条入口都不相信
 请求体或模型参数里伪造的 owner_id。
@@ -451,11 +462,11 @@ Handler。对于有外部副作用的 Skill，引擎会记录外部效果账本�
 | Tool 报服务未初始化 | 扩展 entry point、startup()、runtime.py | 扩展未安装、启动失败或生命周期顺序错误 |
 | task_id 查不到 | owner_id、task_domain、TaskRepository.get() | 任务不存在、owner 不匹配或任务领域不匹配；三者故意不区分 |
 | 一直 WAITING_INPUT | get_pending_interactions() | 没有用正确 task_id + interaction_id 提交结构化回答 |
-| 更新档案后没继续 | 是否随后调用 advance | 档案更新不会自动推进 Task |
+| 更新档案后没继续 | 档案更新请求是否携带实际保障检视 task_id | 不带 task_id 的独立更新不会猜测要刷新哪个 Task |
 | RUNNING 持续很久 | StepExecution 的 execution_id、lease_expires_at、worker 日志、Skill 两个 timeout 字段 | 模型准备或 Handler 卡住、进程中断或租约问题；REQUIRED 恢复窗口为两个独立预算之和 |
 | TaskConflictError | revision、并发 Run、暂停 / 取消操作 | 先重新读取快照，不要直接重放有副作用 Handler |
 | 重启后数据消失 | runtime.py、数据库配置 | 使用了 memory 后端 |
-| 报告使用旧资料 | task.input_data.memory_modules、各模块 version、advance_task() | Handler 使用的是任务固化快照；确认已用领域服务重新聚合模块 |
+| 报告使用旧资料 | 根 task.memory_context、captured_at、各模块 version、任务事件 revision | Handler 使用冻结快照；正式更新时必须携带 task_id 走显式 refresh_memory_context() |
 
 推荐断点顺序：
 

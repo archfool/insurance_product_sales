@@ -95,7 +95,8 @@ Review 提出修改时由 `WorkflowSupervisor` 创建新的完整 Workflow Run�
 ## 目录说明
 
 - `models.py`：家庭、成员、财务、保单、家庭八维保障需求和字段来源模型。
-- `profile.py`：可选的客户档案 `SubjectMemoryModule` 和 Schema 校验服务。
+- `profile.py`：继承 `MutableSubjectMemoryModule` 的可写客户档案模块，以及客户身份、来源和
+  Schema 规则。
 - `adapters.py`：外部客户数据端口和确定性 Mock。
 - `mock_data.py`：仅用于开发和测试的合成数据。
 - `coverage_review/`：任务定义、LLM Tool Schema、确定性六维公式和报告生成契约。
@@ -126,12 +127,25 @@ Python 集合迭代顺序，也不能通过放宽 `WorkflowAgent` 对普通 JSON
 
 `initialize_insurance_service()` 接收 `memory_module_factories`。每个 Factory 使用同一个
 `SubjectMemoryRepository` 创建独立模块，随后由 `InsuranceService` 构造
-`SubjectMemoryCatalog` 并冻结。传入空元组会启动零模块服务；默认集合目前只包含
-`CustomerProfileMemoryModule`。
+`SubjectMemoryCatalog` 并冻结，再一次性交给 `WorkflowTaskService`。传入空元组会启动
+零模块服务；默认集合目前只包含 `CustomerProfileMemoryModule`。
 
-保障检视任务启动时会读取目录中的全部模块。存在数据的快照携带 `version` 和 `data`；
-模块已关联但客户没有数据时携带 `available=false`；零模块时任务输入中的
-`memory_modules` 为空。三种状态都会作为可信任务输入暴露给 `WorkflowAgent`。
+根任务绑定客户后，公共 `TaskMemoryCoordinator` 自动读取目录中的全部模块，并把
+`subject_id`、采集时间和模块快照保存到 `TaskInstance.memory_context`。存在数据的快照
+携带 `version` 和 `data`；模块已关联但客户没有数据时携带 `available=false`；零模块时
+`memory_context.modules` 为空。业务 `input_data` 不再携带系统读取的记忆。
+
+记忆持久化与发送给 AI 分开控制。保障检视明确设置
+`WorkflowAgentDefinition.include_memory_context=True`，因此它自己的收集、分析和报告
+Agent 能看到冻结快照；其它 Workflow 默认关闭。Python Handler 可以从
+`SkillExecutionContext.memory_context` 读取可信副本。Subworkflow 和 Workflow Run 不
+复制快照到各自 payload，而是在执行时通过 `root_task_id` 读取根任务。
+
+普通 `advance` 不刷新记忆，防止任务执行中途悄悄换事实。用户明确更新并正式提交客户
+档案后，`update_profile_and_advance()` 才调用公共 `refresh_memory_context()`。保障检视
+全部节点都是 `NONE` 的普通 Skill，因此 Engine 会把整张 DAG 恢复为 `PENDING` 并从头
+使用新快照重算，不会混用此前已完成的旧结果；旧快照仍保存在 SQL 任务事件的历史
+revision 中。
 
 客户档案 Route 和 Tool 通过 Catalog 查找 `CustomerProfileMemoryModule`。模块未关联时，
 它们明确返回模块不可用；保障检视本身仍可运行，并基于其它模块生成有限报告。
@@ -182,7 +196,9 @@ Engine 对 `interaction_id` 保持精确、fail-closed 校验。若 `respond` �
 
 `owner_id` 由宿主 Gateway 或 Tool Runtime 解析，不会作为模型可见参数。已验证客户编码
 会写入任务 `subject_id`；客户编码为空或错误时，方案推荐先保留为空并通过任务输入交互
-取得正确编码。对话切换客户不会改变已经持久化的任务输入。
+取得正确编码。`insurance-plan-load-profile` 只有在当前 owner 的真实档案查询成功后，
+才通过 `bind_subject_id` 一次性绑定根任务并自动采集记忆；已有主体不能换绑。对话切换
+客户不会改变已经持久化的任务身份。
 
 客户事实不会填充默认值。`None` 表示未知，空列表表示用户或权威接口已经明确确认
 “没有记录”。这一区别对负债和现有保单尤其重要。
@@ -199,8 +215,13 @@ HTTP API 的 `POST /api/insurance/customers` 可以创建完整 `CustomerProfile
 ## 更新客户档案
 
 服务接收 JSON Pointer Patch。它先把 Patch 应用到副本，校验完整
-`CustomerProfile`，然后才执行持久化。
+`CustomerProfile`，再交给公共文档基类执行版本提交或 Candidate 分流。Patch 只是为了保留
+现有 HTTP/Tool 协议和精确审计，不是其它记忆模块需要复制的公共字段级接口。
 
 - `user_explicit` 和 `authoritative_api` 可以立即提交。
 - `model_inference` 创建待确认候选项。
 - `system_derived` 会被拒绝；计算结果属于任务输出，不属于客户事实。
+
+公共父类已经提供 `delete_document()` 逻辑删除能力，但本次没有增加客户档案删除 Route 或
+Lead Agent Tool。现有 create/get/update 三个 Tool 的名称、参数和挂载方式保持不变；后续
+若把同一档案的操作打包成一个 Tool，或下沉到垂直服务内部，应作为独立改造处理。

@@ -246,9 +246,11 @@ child 一旦 `FAILED`：
 **Insurance：**
 
 - `insurance-analyze-*` 六个维度最终调用的是确定性 calculator；
-- 目前仍要求 LLM 把 `subject_id`、`memory_modules`、`parameters` 原样复制进
-  `CalculationSkillInput`，Handler 再与可信 `context.input_data` 做全量等值比较；
-- 这增加六次模型调用、六次 Tool 协议和六次超时机会，却没有增加业务判断能力。
+- 当前 V5 已把 `subject_id` 和全部模块移入根 `TaskInstance.memory_context`，LLM 不再
+  复制客户档案；`CalculationSkillInput` 只回传 `parameters`，Handler 与可信
+  `context.input_data` 比对后，再从 `context.memory_context` 读取档案；
+- 六个分析节点目前仍保留 LLM Tool 调用，因此模型调用、Tool 协议与超时失败面仍然
+  存在，但客户身份和记忆内容已经不再由模型回传。
 
 建议将六个 analyze 节点改为 `StepAgentMode.DISABLED`，Handler 直接从受检的
 `context.input_data` 恢复 `CoverageReviewTaskInput`，再执行 calculator。为直接节点使用

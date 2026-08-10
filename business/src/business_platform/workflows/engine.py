@@ -11,8 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterable, Mapping
 from collections import deque
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -21,17 +21,22 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from business_platform.workflows.control import TaskStateController
-from business_platform.workflows.errors import (
-    WorkflowAgentPreparationTimeoutError,
-    WorkflowAgentProtocolError,
-    WorkflowStateError,
+from business_platform.workflows.agent import (
+    WorkflowAgent,
+    WorkflowAgentRegistry,
+    WorkflowStepExecution,
 )
+from business_platform.workflows.control import TaskStateController
 from business_platform.workflows.effects import (
     ExternalEffectLedger,
     ExternalEffectRecord,
     InMemoryExternalEffectLedger,
     SkillEffectLedger,
+)
+from business_platform.workflows.errors import (
+    WorkflowAgentPreparationTimeoutError,
+    WorkflowAgentProtocolError,
+    WorkflowStateError,
 )
 from business_platform.workflows.evaluation import (
     AIEvaluatorInvocationError,
@@ -41,18 +46,15 @@ from business_platform.workflows.evaluation import (
     composite_component_evaluation_id,
     sum_execution_usages,
 )
-from business_platform.workflows.agent import (
-    WorkflowAgent,
-    WorkflowAgentRegistry,
-    WorkflowStepExecution,
-)
 from business_platform.workflows.execution import (
     AgentStepExecutor,
     ExecutionPolicy,
     WorkflowStepExecutor,
 )
-from business_platform.workflows.orchestration import TaskTreeOrchestrator
-from business_platform.workflows.routing import RouterCoordinator
+from business_platform.workflows.memory import (
+    TaskMemoryContext,
+    TaskMemoryCoordinator,
+)
 from business_platform.workflows.models import (
     ConvergencePolicy,
     EvaluationContext,
@@ -61,8 +63,8 @@ from business_platform.workflows.models import (
     EvaluatorErrorAction,
     EvaluatorKind,
     ExecutionUsage,
-    ExternalEvaluationRequest,
     ExhaustedAction,
+    ExternalEvaluationRequest,
     InteractionStatus,
     IterationFeedback,
     IterationRecord,
@@ -71,6 +73,7 @@ from business_platform.workflows.models import (
     LoopScope,
     LoopStatus,
     ReviewDecision,
+    SideEffectLevel,
     SkillCandidate,
     SkillExecutionContext,
     SkillNeedsInput,
@@ -83,17 +86,20 @@ from business_platform.workflows.models import (
     TaskExecutionKind,
     TaskInstance,
     TaskStatus,
+    WorkflowAgentMessage,
     WorkflowInteraction,
     WorkflowInteractionResponse,
-    WorkflowAgentMessage,
     WorkflowStep,
     WorkflowStepKind,
     WorkflowTaskFocus,
     utc_now,
     workflow_step_idempotency_key,
 )
-from business_platform.workflows.registry import DefinitionRegistry
-from business_platform.workflows.registry import EvaluatorRegistryCollection
+from business_platform.workflows.orchestration import TaskTreeOrchestrator
+from business_platform.workflows.registry import (
+    DefinitionRegistry,
+    EvaluatorRegistryCollection,
+)
 from business_platform.workflows.repository import (
     EvaluationLease,
     EvaluationLeaseHeartbeat,
@@ -106,6 +112,7 @@ from business_platform.workflows.repository import (
     TaskListPage,
     TaskRepository,
 )
+from business_platform.workflows.routing import RouterCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -138,9 +145,7 @@ def _log_step_failure(
     # 尝试计数展开成结构化字段，方便日志平台区分“第三次修复被取消”和普通 Handler
     # timeout。其它异常没有这些字段时保持 None。
     preparation_timeout = (
-        error
-        if isinstance(error, WorkflowAgentPreparationTimeoutError)
-        else None
+        error if isinstance(error, WorkflowAgentPreparationTimeoutError) else None
     )
     last_protocol_error = (
         preparation_timeout.last_protocol_error
@@ -307,7 +312,124 @@ class WorkflowEngine:
         # 外部副作用账本与 task 状态快照分离：它记录 provider-facing intent 和
         # 补偿状态，而 Engine 永远不自动重放或执行补偿。
         self._effect_ledger = effect_ledger or InMemoryExternalEffectLedger()
+        # 记忆目录按 task_domain 在应用启动期注册。Engine 只保存只读 Coordinator，
+        # 不知道保险、医疗等具体模块，也不提供正式记忆写入入口。使用映射而不是单个
+        # 全局对象，可防止同一 Engine 被多个垂直 WorkflowTaskService 复用时串用目录。
+        self._memory_coordinators: dict[str, TaskMemoryCoordinator] = {}
         self._max_task_transitions = max_task_transitions
+
+    def register_memory_coordinator(
+        self,
+        *,
+        task_domain: str,
+        coordinator: TaskMemoryCoordinator,
+    ) -> None:
+        """在服务启动期为一个 ``task_domain`` 注册唯一的任务记忆协调组件。
+
+        该方法由 ``WorkflowTaskService`` 构造过程调用，不是运行时热更新接口。同一领域
+        重复注册会被拒绝，避免部分任务使用旧目录、部分任务使用新目录。目录本身已经
+        由 ``SubjectMemoryCatalog`` 冻结；注册完成后，根任务启动和 Handler 后绑定主体
+        都会走相同的自动采集路径。
+        """
+
+        normalized_domain = task_domain.strip()
+        if not normalized_domain:
+            raise ValueError("task_domain must not be empty")
+        if not isinstance(coordinator, TaskMemoryCoordinator):
+            raise TypeError("coordinator must be TaskMemoryCoordinator")
+        if normalized_domain in self._memory_coordinators:
+            raise ValueError(
+                f"task memory coordinator already registered: {normalized_domain}"
+            )
+        self._memory_coordinators[normalized_domain] = coordinator
+
+    async def _capture_memory_context(
+        self,
+        *,
+        task_domain: str,
+        owner_id: str,
+        subject_id: str,
+    ) -> TaskMemoryContext | None:
+        """使用当前领域目录采集快照；未装配记忆能力时明确返回 ``None``。"""
+
+        coordinator = self._memory_coordinators.get(task_domain)
+        if coordinator is None:
+            return None
+        return await coordinator.capture(owner_id=owner_id, subject_id=subject_id)
+
+    async def _memory_context_for_task(
+        self,
+        task: TaskInstance,
+    ) -> TaskMemoryContext | None:
+        """读取当前任务树根实例冻结的记忆，不向 child 或 Run 复制持久化数据。
+
+        根任务直接返回自己的 ``memory_context``。Subworkflow child 与 WORKFLOW_RUN 只
+        保存 ``root_task_id``，执行到 Handler、Rule 或 Agent 前再按 owner/task_domain
+        读取根任务。Repository 的隔离条件仍然完整生效，不能用一个已知 root ID 跨
+        owner 或跨领域取得记忆。
+        """
+
+        root_id = task.root_task_id or task.id
+        if root_id == task.id:
+            return (
+                task.memory_context.model_copy(deep=True)
+                if task.memory_context is not None
+                else None
+            )
+        root = await self._load_required(
+            root_id,
+            task.owner_id,
+            task.task_domain,
+        )
+        if root.root_task_id != root.id:
+            raise WorkflowStateError(
+                f"task tree root has invalid root_task_id: {root.id}"
+            )
+        return (
+            root.memory_context.model_copy(deep=True)
+            if root.memory_context is not None
+            else None
+        )
+
+    async def _bind_subject_in_snapshot(
+        self,
+        task: TaskInstance,
+        *,
+        subject_id: str,
+    ) -> TaskInstance:
+        """在当前未提交快照中一次性绑定根主体并采集全部模块。
+
+        该辅助方法不自行保存，调用方可以把主体、记忆上下文和触发绑定的步骤结果放进
+        同一个 CAS/lease 提交。先完成只读采集，再修改 ``task``，保证模块读取失败时不
+        会留下“只有 subject_id、没有 memory_context”的半绑定状态。
+        """
+
+        normalized_subject_id = subject_id.strip()
+        if not normalized_subject_id:
+            raise WorkflowStateError("subject binding requires a non-empty subject_id")
+        if (task.root_task_id or task.id) != task.id:
+            raise WorkflowStateError("only a root task may request subject binding")
+        if task.subject_id is not None and task.subject_id != normalized_subject_id:
+            raise WorkflowStateError("a task cannot be rebound to a different subject")
+        if task.memory_context is not None:
+            if task.memory_context.subject_id != normalized_subject_id:
+                raise WorkflowStateError(
+                    "persisted memory_context does not match subject binding"
+                )
+            return task
+        context = await self._capture_memory_context(
+            task_domain=task.task_domain,
+            owner_id=task.owner_id,
+            subject_id=normalized_subject_id,
+        )
+        if context is None:
+            raise WorkflowStateError(
+                f"task domain has no registered memory catalog: {task.task_domain}"
+            )
+        task.subject_id = normalized_subject_id
+        task.memory_context = context
+        task.updated_at = utc_now()
+        return task
 
     async def start(
         self,
@@ -340,20 +462,214 @@ class WorkflowEngine:
         若只需稍后执行，可以安全保存该 ID 并在后续进程或对话轮次继续推进。
         """
 
+        # 先确认任务定义真实存在，再访问任何主体记忆模块。无效任务名或版本不能借启动
+        # 请求触发与该任务无关的 Repository 读取。
         definition = self._definitions.get(
             workflow_namespace,
             task_name,
             definition_version,
         )
+        normalized_subject_id = None
+        if subject_id is not None:
+            normalized_subject_id = subject_id.strip()
+            if not normalized_subject_id:
+                raise ValueError("subject_id must not be empty")
+        # 先读取全部模块，再创建 TaskInstance。这样 Repository 中不会出现一个已经绑定
+        # subject_id、却因为模块读取失败而缺少可信记忆上下文的半成品根任务。未装配目录
+        # 的领域仍可正常创建无记忆任务，显式空目录则会保存 modules={} 的上下文。
+        memory_context = (
+            await self._capture_memory_context(
+                task_domain=task_domain,
+                owner_id=owner_id,
+                subject_id=normalized_subject_id,
+            )
+            if normalized_subject_id is not None
+            else None
+        )
         task = TaskInstance.from_definition(
             definition,
             task_domain=task_domain,
             owner_id=owner_id,
-            subject_id=subject_id,
+            subject_id=normalized_subject_id,
+            memory_context=memory_context,
             thread_id=thread_id,
             input_data=input_data,
         )
         return await self._repository.create(task)
+
+    async def bind_subject(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        subject_id: str,
+    ) -> TaskInstance:
+        """为尚未绑定主体的根任务一次性绑定主体并冻结全部记忆模块。
+
+        该入口供领域代码在完成真实身份校验后使用；它不会从 ``input_data`` 猜测字段，
+        也不会允许调用方刷新或更换已绑定主体。保存使用读取到的 ``revision`` 进行 CAS，
+        并发推进先成功时本调用会明确冲突，不会覆盖较新的步骤或交互状态。
+
+        普通 Workflow Handler 更适合通过 ``SkillExecutionResult.bind_subject_id`` 请求同一
+        动作，因为 Engine 能把绑定和步骤结果放进一次带 lease 的提交；本公开方法适合
+        Handler 之外已经完成主体确认的应用层入口。
+        """
+
+        task = await self._load_required(task_id, owner_id, task_domain)
+        normalized_subject_id = subject_id.strip()
+        if not normalized_subject_id:
+            raise ValueError("subject_id must not be empty")
+        if task.subject_id == normalized_subject_id and task.memory_context is not None:
+            return task
+        if task.status.terminal:
+            raise WorkflowStateError("a terminal task cannot bind a new subject")
+        if task.status is not TaskStatus.READY or any(
+            state.status is not StepStatus.PENDING or state.attempts > 0
+            for state in task.steps.values()
+        ):
+            # 公共入口只服务“已经创建、尚未开始”的应用层流程。任务一旦执行过，主体
+            # 变化可能让已完成节点与后续节点读取不同客户；此时必须创建新任务。Handler
+            # 在首次可信查询中后绑定则走带 execution lease 的内部原子提交，不受此入口
+            # 限制，也不会在两个 revision 之间暴露半绑定任务。
+            raise WorkflowStateError(
+                "public subject binding requires an unstarted ready task"
+            )
+        task = await self._bind_subject_in_snapshot(
+            task,
+            subject_id=normalized_subject_id,
+        )
+        return await self._save(task)
+
+    async def refresh_memory_context(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+    ) -> TaskInstance:
+        """在领域正式记忆提交成功后，显式重采集根任务记忆上下文。
+
+        普通 ``advance`` 从不调用本方法。它只供已经完成领域校验、用户确认和正式写入
+        的应用代码使用，例如客户明确补充档案后继续同一份保障检视。刷新会产生新的
+        ``TaskInstance.revision``；SQL Repository 的追加事件仍保留旧 revision 的完整
+        ``memory_context``，因此审计时可以还原每个步骤当时使用的资料版本。
+
+        第一版只允许刷新实际处于 ``WAITING_INPUT`` 的纯只读根任务：定义中的每个节点
+        都必须是没有 Node Convergence 的普通 Skill，且 ``side_effect`` 只能是
+        ``NONE`` 或 ``READ``。Engine 会取消旧 INPUT 交互，并把整张 DAG 恢复为
+        ``PENDING``，确保已经完成的上游节点和其它并行节点也基于同一版新记忆重算。
+        如果只重跑等待节点，最终结果可能混用刷新前后的事实。
+
+        Subworkflow child、WORKFLOW_RUN、Router、带 Loop 或外部写入的任务不能在原 ID
+        上安全重跑：它们可能拥有独立血缘、评价历史或已经发生的外部操作。此类流程应
+        启动新任务，而不是让公共层猜测如何回滚。这里也不会伪造 ``input_patch`` 或把
+        系统记忆塞回业务输入；若新资料仍不足，重新执行的 Handler 会生成新的精确请求。
+        """
+
+        selected = await self._load_required(task_id, owner_id, task_domain)
+        root_id = selected.root_task_id or selected.id
+        if root_id != selected.id:
+            raise WorkflowStateError(
+                "memory context refresh only supports the root task"
+            )
+        root = selected
+        if root.subject_id is None:
+            raise WorkflowStateError("memory context refresh requires a bound subject")
+        if root.status.terminal or selected.status.terminal:
+            raise WorkflowStateError(
+                "a terminal task cannot refresh its memory context"
+            )
+        waiting_states = [
+            state
+            for state in selected.steps.values()
+            if state.status is StepStatus.WAITING_INPUT
+        ]
+        if not waiting_states:
+            raise WorkflowStateError(
+                "memory context refresh requires the actual task waiting for input"
+            )
+        if selected.execution_kind is not TaskExecutionKind.DIRECT:
+            raise WorkflowStateError(
+                "memory context refresh only supports a direct workflow task"
+            )
+        definition = self._definitions.get(
+            selected.workflow_namespace,
+            selected.task_name,
+            selected.definition_version,
+        )
+        agent = self._agents.get(
+            selected.workflow_namespace,
+            selected.task_name,
+            selected.definition_version,
+        )
+        for step in definition.steps:
+            if step.kind is not WorkflowStepKind.SKILL or step.convergence is not None:
+                raise WorkflowStateError(
+                    "memory context refresh requires plain skill steps without loops"
+                )
+            skill_definition = agent.skill_definition(
+                step.skill or "",
+                step.skill_version,
+            )
+            if skill_definition.side_effect not in {
+                SideEffectLevel.NONE,
+                SideEffectLevel.READ,
+            }:
+                raise WorkflowStateError(
+                    "memory context refresh cannot rerun a workflow with write effects"
+                )
+        context = await self._capture_memory_context(
+            task_domain=root.task_domain,
+            owner_id=root.owner_id,
+            subject_id=root.subject_id,
+        )
+        if context is None:
+            raise WorkflowStateError(
+                f"task domain has no registered memory catalog: {root.task_domain}"
+            )
+        root.memory_context = context
+
+        # 正式记忆提交并不等于用户回答了某个 input_data 字段，因此旧交互只能取消，
+        # 不能标记为 RESOLVED 或保存虚假的回答指纹。整张纯只读 DAG 都恢复为 PENDING：
+        # 已完成步骤同样可能读取过旧记忆，只重做 WAITING_INPUT 节点会产生混合版本结果。
+        for state in selected.steps.values():
+            self._control.cancel_step_interactions(
+                selected,
+                state,
+                reason="formal subject memory was refreshed",
+            )
+            state.status = StepStatus.PENDING
+            state.input_requests = ()
+            # output 同时可能是已完成 Candidate 或未完成 continuation_state；两者都基于
+            # 旧记忆。业务 input_data 仍完整保留，因此清空步骤结果不会丢掉已经正式回答
+            # 的业务字段，只会要求 Handler/Agent 从新的可信事实重新计算。
+            state.output = {}
+            state.agent_decision = None
+            state.confirmation_request = None
+            state.router_decision = None
+            state.selection_request = None
+            state.child_task_id = None
+            state.child_task_status = None
+            state.error = None
+            state.execution_id = None
+            state.idempotency_key = None
+            state.lease_expires_at = None
+            state.last_heartbeat_at = None
+            state.attempt_started_at = None
+            state.updated_at = utc_now()
+        selected.output_data = {}
+        selected.result_data = {}
+        selected.result_confirmation_request = None
+        selected.error = None
+        self._control.refresh_summary_status(selected)
+        # ``refresh_summary_status`` 把“全部步骤均为 PENDING、但当前方法尚未调度”归约为
+        # BLOCKED；对显式重启入口而言，这一稳定状态应对外表示为 READY，告诉调用方下一
+        # 次 advance 可以从 DAG 开头认领节点。后续真正无法推进时仍由 Engine 重新归约。
+        if selected.status is TaskStatus.BLOCKED:
+            selected.status = TaskStatus.READY
+
+        return await self._save(root)
 
     async def get(
         self, task_id: str, *, owner_id: str, task_domain: str
@@ -459,7 +775,11 @@ class WorkflowEngine:
         pending: list[ExternalEvaluationRequest] = []
         for task in tasks:
             loops = [
-                *(state.loop for state in task.steps.values() if state.loop is not None),
+                *(
+                    state.loop
+                    for state in task.steps.values()
+                    if state.loop is not None
+                ),
                 *([task.workflow_loop] if task.workflow_loop is not None else []),
             ]
             for loop in loops:
@@ -560,7 +880,10 @@ class WorkflowEngine:
         )
         if composite_component:
             index = loop.evaluator_cursor - 1
-            if index >= len(main.evaluators) or main.evaluators[index] != outcome.evaluator:
+            if (
+                index >= len(main.evaluators)
+                or main.evaluators[index] != outcome.evaluator
+            ):
                 raise WorkflowStateError(
                     "external evaluation does not match the active composite component"
                 )
@@ -583,7 +906,9 @@ class WorkflowEngine:
             loop.pending_external_request = None
             loop.status = LoopStatus.CANDIDATE_READY
             loop.updated_at = utc_now()
-            self._current_iteration_record(loop).status = IterationStatus.CANDIDATE_READY
+            self._current_iteration_record(
+                loop
+            ).status = IterationStatus.CANDIDATE_READY
             if step is not None:
                 task.steps[step.id].status = StepStatus.EVALUATING
             self._control.refresh_summary_status(task)
@@ -1299,9 +1624,7 @@ class WorkflowEngine:
 
         seen = visited if visited is not None else set()
         if task.id in seen:
-            raise WorkflowStateError(
-                f"task usage graph contains a cycle at {task.id}"
-            )
+            raise WorkflowStateError(f"task usage graph contains a cycle at {task.id}")
         seen.add(task.id)
         try:
             if task.execution_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR:
@@ -1591,7 +1914,11 @@ class WorkflowEngine:
         if loop.step_id is None:
             raise WorkflowStateError(f"node loop {loop.loop_id} has no step_id")
         step = next(
-            (candidate for candidate in definition.steps if candidate.id == loop.step_id),
+            (
+                candidate
+                for candidate in definition.steps
+                if candidate.id == loop.step_id
+            ),
             None,
         )
         if step is None or step.convergence is None:
@@ -1638,9 +1965,7 @@ class WorkflowEngine:
             )
         if main.kind is EvaluatorKind.HUMAN:
             if loop.evaluation_id is None:
-                raise WorkflowStateError(
-                    f"loop {loop.loop_id} has no evaluation_id"
-                )
+                raise WorkflowStateError(f"loop {loop.loop_id} has no evaluation_id")
             return policy.evaluator, loop.evaluation_id, False
         if policy.escalation_evaluator is None:
             raise WorkflowStateError(
@@ -1773,7 +2098,9 @@ class WorkflowEngine:
             candidate_revision=loop.candidate_revision,
             # 人工升级会覆盖主 Evaluator 的 NEEDS_HUMAN 结论作为最终决定，因此把原
             # 结论放进 component_outcomes，既保留来源，又不把它误当成 Composite 游标。
-            component_outcomes=(prior,) if prior is not None and not composite_component else (),
+            component_outcomes=(prior,)
+            if prior is not None and not composite_component
+            else (),
         )
         if composite_component:
             loop.partial_evaluations = (
@@ -2097,13 +2424,10 @@ class WorkflowEngine:
             started_at = (
                 state.attempt_started_at or state.started_at or state.updated_at
             )
-            recoverable_execution_seconds = (
-                skill_definition.handler_timeout_seconds
-                + (
-                    skill_definition.agent_timeout_seconds
-                    if step.agent_mode is StepAgentMode.REQUIRED
-                    else 0.0
-                )
+            recoverable_execution_seconds = skill_definition.handler_timeout_seconds + (
+                skill_definition.agent_timeout_seconds
+                if step.agent_mode is StepAgentMode.REQUIRED
+                else 0.0
             )
             deadline = started_at + timedelta(seconds=recoverable_execution_seconds)
             lease_expired = (
@@ -2423,9 +2747,7 @@ class WorkflowEngine:
                 f"local max_model_tokens={policy.max_model_tokens} was reached"
             )
         if policy.max_cost is not None and loop.usage.cost >= policy.max_cost:
-            raise _LoopBudgetExhausted(
-                f"local max_cost={policy.max_cost} was reached"
-            )
+            raise _LoopBudgetExhausted(f"local max_cost={policy.max_cost} was reached")
 
         reservation = f"{loop.loop_id}:{next_iteration}"
         root_id = task.root_task_id or task.id
@@ -2540,7 +2862,6 @@ class WorkflowEngine:
 
         loop.exhaustion_reason = reason
         loop.updated_at = utc_now()
-        step_id = step.id if step is not None else None
         has_candidate = loop.candidate_revision >= 1 and bool(loop.iterations)
         if not has_candidate:
             # 第一个 iteration 尚未开始就被另一个嵌套 Loop 用尽根预算时，没有可供人工
@@ -2567,6 +2888,7 @@ class WorkflowEngine:
             loop.evaluation_id = str(uuid4())
         context = EvaluationContext(
             task=task.model_copy(deep=True),
+            memory_context=await self._memory_context_for_task(task),
             step=step.model_copy(deep=True) if step is not None else None,
             loop=loop.model_copy(deep=True),
             candidate=deepcopy(loop.current_candidate),
@@ -2574,9 +2896,7 @@ class WorkflowEngine:
             iteration_feedback=loop.latest_feedback,
             input_data=deepcopy(task.input_data),
             dependency_outputs=(
-                self._control.dependency_outputs(task, step)
-                if step is not None
-                else {}
+                self._control.dependency_outputs(task, step) if step is not None else {}
             ),
             evaluation_id=loop.evaluation_id,
         )
@@ -2846,6 +3166,7 @@ class WorkflowEngine:
         assert stored_loop is not None
         context = EvaluationContext(
             task=task.model_copy(deep=True),
+            memory_context=await self._memory_context_for_task(task),
             step=step.model_copy(deep=True) if step is not None else None,
             loop=stored_loop.model_copy(deep=True),
             candidate=deepcopy(stored_loop.current_candidate),
@@ -2853,9 +3174,7 @@ class WorkflowEngine:
             iteration_feedback=stored_loop.latest_feedback,
             input_data=deepcopy(task.input_data),
             dependency_outputs=(
-                self._control.dependency_outputs(task, step)
-                if step is not None
-                else {}
+                self._control.dependency_outputs(task, step) if step is not None else {}
             ),
             evaluation_id=evaluation_id,
         )
@@ -2931,9 +3250,7 @@ class WorkflowEngine:
         """调用明确声明的 HumanEvaluator，并持久化唯一 Review 交互。"""
 
         if policy.escalation_evaluator is None:
-            raise WorkflowStateError(
-                f"loop {loop.loop_id} has no escalation_evaluator"
-            )
+            raise WorkflowStateError(f"loop {loop.loop_id} has no escalation_evaluator")
         registry = self._evaluators.get(
             task.workflow_namespace,
             task.task_name,
@@ -3010,6 +3327,7 @@ class WorkflowEngine:
             loop.partial_evaluations = ()
             context = EvaluationContext(
                 task=task.model_copy(deep=True),
+                memory_context=await self._memory_context_for_task(task),
                 step=step.model_copy(deep=True) if step is not None else None,
                 loop=loop.model_copy(deep=True),
                 candidate=deepcopy(loop.current_candidate),
@@ -3056,6 +3374,7 @@ class WorkflowEngine:
                 loop.evaluation_id = str(uuid4())
             context = EvaluationContext(
                 task=task.model_copy(deep=True),
+                memory_context=await self._memory_context_for_task(task),
                 step=step.model_copy(deep=True) if step is not None else None,
                 loop=loop.model_copy(deep=True),
                 candidate=deepcopy(loop.current_candidate),
@@ -3277,9 +3596,7 @@ class WorkflowEngine:
         if task.status.terminal:
             stored = await self._save(task)
             if stored.status is TaskStatus.FAILED:
-                return _AdvanceOutcome(
-                    await self._fail_and_cancel_descendants(stored)
-                )
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             return _AdvanceOutcome(stored)
         if loop.status in {
             LoopStatus.WAITING_REVIEW,
@@ -3333,14 +3650,10 @@ class WorkflowEngine:
                 loop.status = LoopStatus.FAILED
                 loop.completed_at = now
                 loop.updated_at = now
-                task.error = (
-                    "workflow run is unavailable: " f"{record.child_task_id}"
-                )
+                task.error = f"workflow run is unavailable: {record.child_task_id}"
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
-                return _AdvanceOutcome(
-                    await self._fail_and_cancel_descendants(stored)
-                )
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             if (
                 run.execution_kind is not TaskExecutionKind.WORKFLOW_RUN
                 or run.supervisor_task_id != task.id
@@ -3374,9 +3687,7 @@ class WorkflowEngine:
                 )
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
-                return _AdvanceOutcome(
-                    await self._fail_and_cancel_descendants(stored)
-                )
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             assert definition.result_step_id is not None
             try:
                 if definition.result_step_id not in run.output_data:
@@ -3397,14 +3708,11 @@ class WorkflowEngine:
                 loop.completed_at = now
                 loop.updated_at = now
                 task.error = (
-                    "workflow result contract failed: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"workflow result contract failed: {type(exc).__name__}: {exc}"
                 )
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
-                return _AdvanceOutcome(
-                    await self._fail_and_cancel_descendants(stored)
-                )
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             # WORKFLOW_RUN 内的普通 Step、Node Loop 和业务 Subworkflow 已分别把真实
             # 模型调用计入根预算。Supervisor 此处只把这一轮 Producer 的确定性总量加入
             # 自己的局部 Loop，供 max_model_tokens/max_cost 决定能否开启下一轮；不能再
@@ -3458,9 +3766,7 @@ class WorkflowEngine:
             )
             stored = await self._save(task)
             if stored.status is TaskStatus.FAILED:
-                return _AdvanceOutcome(
-                    await self._fail_and_cancel_descendants(stored)
-                )
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             return _AdvanceOutcome(stored)
         loop = task.workflow_loop
         assert loop is not None
@@ -3721,6 +4027,10 @@ class WorkflowEngine:
             if not ready:
                 wave_budget_exhausted = False
                 break
+            # 每一波都重新解析根记忆：前一波的只读 Handler 可能通过
+            # SkillExecutionResult.bind_subject_id 刚完成首次主体绑定。普通情况下该方法只返回
+            # 已加载根快照；child/WORKFLOW_RUN 则按 root_task_id 读取一次，不会刷新模块。
+            memory_context = await self._memory_context_for_task(task)
 
             # Node Convergence 的 iteration 必须在 Router Agent、Subworkflow handoff
             # Agent 或 Handler 接触模型/外部系统之前持久化。Input 与 Selection 等待只会
@@ -3795,6 +4105,7 @@ class WorkflowEngine:
                     else:
                         suggestion, decision, messages = await agent.prepare_router(
                             task=task,
+                            memory_context=memory_context,
                             step=step,
                             dependency_outputs=self._control.dependency_outputs(
                                 task, step
@@ -3817,6 +4128,7 @@ class WorkflowEngine:
                             task,
                             step,
                             suggestion=suggestion,
+                            memory_context=memory_context,
                         )
                 except Exception as exc:
                     try:
@@ -3926,6 +4238,11 @@ class WorkflowEngine:
                         # iteration_feedback 使用同一策略。Node 关闭反馈投影时，辅助方法
                         # 只从这份深拷贝删除局部评价文字，不改持久化 task。
                         task=self._producer_task_snapshot(task, state_step),
+                        memory_context=(
+                            memory_context.model_copy(deep=True)
+                            if memory_context is not None
+                            else None
+                        ),
                         step=invoked_step,
                         input_data=deepcopy(task.input_data),
                         dependency_outputs=self._control.dependency_outputs(
@@ -3966,6 +4283,7 @@ class WorkflowEngine:
                     )
                     decision, messages = await agent.prepare_subworkflow(
                         task=task,
+                        memory_context=memory_context,
                         step=step,
                         child_definition=child_definition,
                         dependency_outputs=self._control.dependency_outputs(task, step),
@@ -4149,9 +4467,7 @@ class WorkflowEngine:
                                 execution_id=execution_id or "",
                             ),
                         ),
-                        reason=(
-                            f"{type(failure_error).__name__}: {failure_error}"
-                        ),
+                        reason=(f"{type(failure_error).__name__}: {failure_error}"),
                     )
                     _log_step_failure(
                         task=task,
@@ -4165,9 +4481,7 @@ class WorkflowEngine:
                         task, state, reason="skill execution failed"
                     )
                     state.status = StepStatus.FAILED
-                    state.error = (
-                        f"{type(failure_error).__name__}: {failure_error}"
-                    )
+                    state.error = f"{type(failure_error).__name__}: {failure_error}"
                     self._mark_node_producer_failed(
                         task,
                         step_id=step.id,
@@ -4229,6 +4543,31 @@ class WorkflowEngine:
                         source=f"producer for step {step.id}",
                         managed_model_call=managed_model_call,
                     )
+                    if result.result.bind_subject_id is not None:
+                        # 主体身份会决定整棵任务树能读取哪一组长期记忆，不能接受 LLM
+                        # 参数直接驱动。只有跳过 WorkflowAgent 的确定性 Handler，并且
+                        # Skill 只声明 NONE/READ 外部操作时，才允许在真实查询成功后请求
+                        # 绑定。WRITE/IRREVERSIBLE Handler 应在写入前就已有稳定主体，不能
+                        # 等外部状态已经改变后再试图确定任务身份。
+                        skill_definition = agent.skill_definition(
+                            invoked_step.skill or "",
+                            invoked_step.skill_version,
+                        )
+                        if invoked_step.agent_mode is not StepAgentMode.DISABLED:
+                            raise WorkflowStateError(
+                                "subject binding requires a direct workflow step"
+                            )
+                        if skill_definition.side_effect not in {
+                            SideEffectLevel.NONE,
+                            SideEffectLevel.READ,
+                        }:
+                            raise WorkflowStateError(
+                                "subject binding only supports NONE or READ skills"
+                            )
+                        task = await self._bind_subject_in_snapshot(
+                            task,
+                            subject_id=result.result.bind_subject_id,
+                        )
                 except Exception as exc:
                     _log_step_failure(
                         task=task,
@@ -4618,9 +4957,7 @@ class WorkflowEngine:
             latest_interaction = latest.interactions.get(interaction_id)
             if (
                 latest_interaction is not None
-                and self._control.is_exact_resolved_replay(
-                    latest_interaction, response
-                )
+                and self._control.is_exact_resolved_replay(latest_interaction, response)
             ):
                 self._control.refresh_summary_status(latest)
                 return latest

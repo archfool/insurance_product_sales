@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
+from deerflow.runtime.user_context import get_effective_user_id
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 
@@ -34,7 +35,6 @@ from business_platform.workflows import (
     WorkflowStateError,
     WorkflowTaskFocus,
 )
-from deerflow.runtime.user_context import get_effective_user_id
 
 router = APIRouter(prefix="/api/insurance", tags=["insurance"])
 
@@ -56,6 +56,10 @@ class ProfilePatchRequest(BaseModel):
     ``patch`` 的键是 JSON Pointer 路径、值是对应路径的新值。领域层会在写入前
     将更新结果校验为 ``CustomerProfile``。用户明确提交的修改可直接生效；模型
     推断出的修改则会创建候选项，等待用户确认后才写回正式档案。
+
+    ``task_id`` 只用于“正式更新成功后继续同一保障检视”。领域服务会验证该任务属于
+    当前 owner、确实是保障检视且绑定同一个 customer；不提供时只更新档案，不会猜测
+    需要刷新哪一个任务。
     """
 
     expected_version: int = Field(ge=1)
@@ -69,13 +73,16 @@ class ProfilePatchRequest(BaseModel):
 class ProfilePatchResponse(BaseModel):
     """客户档案局部更新的响应，按更新来源返回不同结果。
 
-    明确用户更新成功时返回 ``profile`` 和新 ``version``；模型推断更新时返回
-    ``candidate``，其余字段为空，表示正式档案尚未变更。
+    明确用户更新成功时返回 ``profile`` 和新 ``version``；请求携带保障检视
+    ``task_id`` 时还返回已显式刷新记忆并继续推进的 ``task``。模型推断更新时返回
+    ``candidate``，其余字段为空，表示正式档案和尚未确认的任务记忆都没有变更。
     """
 
     profile: CustomerProfile | None = None
     version: int | None = None
     candidate: SubjectMemoryCandidate | None = None
+    # 请求携带 coverage review task_id 且明确事实成功提交时，返回已刷新并继续推进的任务。
+    task: TaskInstance | None = None
 
 
 class StartCoverageReviewRequest(BaseModel):
@@ -226,18 +233,38 @@ async def patch_customer_profile(
     再基于最新版本提交修改。
     """
 
+    owner_id = await _owner_id(request)
     source = (
         MemoryUpdateSource.MODEL_INFERENCE
         if body.source == "model_inference"
         else MemoryUpdateSource.USER_EXPLICIT
     )
     try:
+        service = get_insurance_service()
+        if body.task_id is not None:
+            task, result = await service.update_profile_and_advance(
+                owner_id=owner_id,
+                task_id=body.task_id,
+                customer_id=customer_id,
+                expected_version=body.expected_version,
+                patch=body.patch,
+                inferred=body.source == "model_inference",
+                reason=body.reason,
+                thread_id=body.thread_id,
+            )
+            if task is None:
+                return ProfilePatchResponse(candidate=result)
+            return ProfilePatchResponse(
+                profile=result["profile"],
+                version=result["version"],
+                task=task,
+            )
         (
             profile,
             version,
             candidate,
-        ) = await get_insurance_service().customer_profiles.update(
-            owner_id=await _owner_id(request),
+        ) = await service.customer_profiles.update(
+            owner_id=owner_id,
             customer_id=customer_id,
             expected_version=body.expected_version,
             patch=body.patch,

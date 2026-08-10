@@ -1,9 +1,14 @@
-"""保障检视任务的静态 DAG、可插拔记忆输入与 LLM Skill 契约。
+"""保障检视任务的静态 DAG、自动任务记忆与 LLM Skill 契约。
 
-工作流接收 ``InsuranceService`` 固化的全部 ``SubjectMemoryModuleSnapshot`` 和参数
-快照，先并行整理已知事实，再扇出计算六个保障维度，最后并行生成客户版和内部版
-报告。每个步骤都由 ``WorkflowAgent`` 为当前 ``SkillDefinition.input_model`` 生成唯一
-Tool Schema，并将通过原始 Pydantic Model 运行时校验和规范化的参数写入
+工作流的业务输入只保存本次检视参数。服务关联的全部
+``SubjectMemoryModuleSnapshot`` 由公共 ``TaskMemoryCoordinator`` 自动放进根
+``TaskInstance.memory_context``，不再由 ``InsuranceService`` 手工拼成
+``input_data.memory_modules``。WorkflowAgent 通过定义中的显式开关读取冻结上下文，
+Python Handler 则通过 ``SkillExecutionContext.memory_context`` 读取同一份可信副本。
+
+任务先并行整理已知事实，再扇出计算六个保障维度，最后并行生成客户版和内部版报告。
+每个步骤都由 ``WorkflowAgent`` 为当前 ``SkillDefinition.input_model`` 生成唯一 Tool
+Schema，并将通过原始 Pydantic Model 运行时校验和规范化的参数写入
 ``SkillExecutionContext.prepared_input``。
 
 收集与报告步骤直接把 LLM 生成的结构化内容持久化；六维分析则继续调用
@@ -27,10 +32,12 @@ from pydantic import (
     ConfigDict,
     Field,
     WithJsonSchema,
-    model_validator,
 )
 
 from business_platform.subject_memory import SubjectMemoryModuleSnapshot
+from business_platform.verticals.insurance.constants import (
+    INSURANCE_WORKFLOW_NAMESPACE,
+)
 from business_platform.verticals.insurance.coverage_review.calculator import (
     calculate_coverage_review,
 )
@@ -56,6 +63,7 @@ from business_platform.workflows import (
     SkillExecutionResult,
     SkillNeedsInput,
     TaskDefinition,
+    TaskMemoryContext,
     TaskRegistration,
     WorkflowAgentDefinition,
     bind_skill,
@@ -63,17 +71,14 @@ from business_platform.workflows import (
     task_registration,
     workflow,
 )
-from business_platform.verticals.insurance.constants import (
-    INSURANCE_WORKFLOW_NAMESPACE,
-)
 
 COVERAGE_REVIEW_TASK_NAME = "insurance-coverage-review"
 # 名称和版本会随任务持久化，用于恢复历史 DAG。调整步骤拓扑、Skill 语义或输入
 # input_model 时应发布新版本，而不是改写本版本的稳定节点标识。
-# 本版本把根任务输入从固定 profile/profile_version 改为可为空的 memory_modules，
-# Skill 的可信入参和缺失模块语义都已改变。按本次需求不注册旧版本，也不解析旧输入。
-COVERAGE_REVIEW_TASK_VERSION = "4"
-COVERAGE_REVIEW_SKILL_VERSION = "4"
+# 第 5 版把主体记忆从业务 input_data 移入 TaskInstance.memory_context，并由公共层自动
+# 持久化。Task/Skill 输入契约已经断代；按本次需求不注册旧版本，也不解析旧输入。
+COVERAGE_REVIEW_TASK_VERSION = "5"
+COVERAGE_REVIEW_SKILL_VERSION = "5"
 
 _DIMENSION_LABELS = {
     CoverageDimension.LIFE: "寿险",
@@ -113,50 +118,27 @@ _UniqueNonEmptyStrings = Annotated[
 
 
 class CoverageReviewTaskInput(_ClosedInputModel):
-    """保障检视根任务冻结的完整主体记忆与参数快照。
+    """保障检视根任务的业务参数输入。
 
-    ``subject_id`` 让没有客户档案模块时的报告仍能稳定标识客户；``memory_modules``
-    包含服务启动时关联的全部模块，允许为空，并以 ``memory_type`` 为键保存
-    ``SubjectMemoryModuleSnapshot``。``InsuranceService`` 在 ``WorkflowEngine.start``
-    前生成这些快照，本 Model 会在 ``TaskInstance`` 创建前再次验证完整嵌套结构。
-
-    若继续使用固定 ``profile`` 字段，每增加一种记忆都必须修改根任务 Schema，模块
-    目录便失去意义；若完全取消本 Model，格式损坏或 scope 不完整的模块快照又可能先
-    被持久化，直到后续并行节点才分别失败。
+    客户身份保存在 ``TaskInstance.subject_id``，结构化长期记忆保存在
+    ``TaskInstance.memory_context``；两者都由公共 Workflow 层校验和持久化。本 Model
+    只负责本次检视的领域参数，使增加新的 ``SubjectMemoryModule`` 时无需修改任务输入
+    Schema，也不会让 Input 回答有机会覆盖系统读取的可信记忆。
     """
 
-    subject_id: str = Field(min_length=1)
-    memory_modules: dict[str, SubjectMemoryModuleSnapshot] = Field(
-        description=(
-            "服务启动时关联的全部主体记忆模块快照；键必须与快照中的 memory_type 相同。"
-        ),
-    )
     parameters: CoverageReviewParameters
-
-    @model_validator(mode="after")
-    def validate_memory_module_keys(self) -> CoverageReviewTaskInput:
-        """拒绝字典键与 ``SubjectMemoryModuleSnapshot.memory_type`` 不一致的输入。"""
-
-        mismatched = [
-            memory_type
-            for memory_type, snapshot in self.memory_modules.items()
-            if memory_type != snapshot.memory_type
-        ]
-        if mismatched:
-            raise ValueError(
-                "memory module keys must match snapshot memory_type: "
-                + ", ".join(mismatched)
-            )
-        return self
 
 
 class CalculationSkillInput(_ClosedInputModel):
-    """六维确定性计算 Skill 接收的完整不可变任务快照。
+    """六维确定性计算 Skill 接收的本次检视参数。
 
-    LLM 必须把 ``subject_id``、``memory_modules`` 和 ``parameters`` 原样放入 Tool
-    arguments；Handler 会把它们与 ``SkillExecutionContext.input_data`` 再次比较，
-    防止模型改写可信快照。``WithJsonSchema`` 只把 LLM 可见的嵌套投影压缩为普通
-    object，服务端仍使用原始 Pydantic Model 完整校验。
+    LLM 只需把 ``parameters`` 原样放入 Tool arguments；Handler 会与可信
+    ``SkillExecutionContext.input_data`` 比较。主体和模块快照不再经过模型参数回传，
+    Handler 直接读取 ``SkillExecutionContext.memory_context``，从结构上消除模型改写
+    客户资料后再交给计算器的可能。
+
+    ``WithJsonSchema`` 只把 LLM 可见的参数投影压缩为普通 object，服务端仍使用原始
+    Pydantic Model 完整校验。
 
     ``task_id``、``owner_id``、lease 和 effect ledger 不在本 Model 中，只能由
     ``WorkflowEngine`` 可信地注入 ``SkillExecutionContext``。若计算 Skill 只接收
@@ -164,11 +146,6 @@ class CalculationSkillInput(_ClosedInputModel):
     计算输入边界。
     """
 
-    subject_id: str = Field(min_length=1)
-    memory_modules: Annotated[
-        dict[str, SubjectMemoryModuleSnapshot],
-        WithJsonSchema({"type": "object"}),
-    ]
     parameters: Annotated[CoverageReviewParameters, WithJsonSchema({"type": "object"})]
 
 
@@ -224,7 +201,7 @@ class CustomerReportSkillInput(_ClosedInputModel):
 
     customer_id: str = Field(
         min_length=1,
-        description="当前任务 input_data.subject_id 中的客户 ID，必须原样引用。",
+        description="当前任务 memory_context.subject_id 中的客户 ID，必须原样引用。",
     )
     report_type: Literal["customer"]
     markdown: str = Field(
@@ -245,7 +222,7 @@ class InternalReportSkillInput(_ClosedInputModel):
 
     customer_id: str = Field(
         min_length=1,
-        description="当前任务 input_data.subject_id 中的客户 ID，必须原样引用。",
+        description="当前任务 memory_context.subject_id 中的客户 ID，必须原样引用。",
     )
     report_type: Literal["internal"]
     markdown: str = Field(
@@ -253,7 +230,7 @@ class InternalReportSkillInput(_ClosedInputModel):
         description="仅供代理人或运营人员复核的完整 Markdown 诊断报告，必须标明不可外发。",
     )
     confidence_notes: list[_NonEmptyString] = Field(
-        description="基于全部 memory_modules 的 available 状态、字段来源和分析输出形成的可信度说明。"
+        description="基于 memory_context.modules 的 available 状态、字段来源和分析输出形成的可信度说明。"
     )
     missing_facts: _UniqueNonEmptyStrings = Field(
         description="全部未完成维度所需的客户事实路径。"
@@ -266,38 +243,53 @@ class InternalReportSkillInput(_ClosedInputModel):
 def _validated_calculation_input(
     context: SkillExecutionContext,
 ) -> CalculationSkillInput:
-    """校验 LLM 传递的是 ``TaskInstance`` 中未经改写的完整模块快照。
+    """校验 LLM 传递的是 ``TaskInstance.input_data`` 中未经改写的检视参数。
 
     ``WorkflowAgent`` 已经使用 ``CalculationSkillInput`` 校验 Tool arguments，但
-    Pydantic 只能证明形状正确，不能证明 LLM 没有把某个金额改成另一个同样合法的金额。
-    因此本函数把规范化后的 ``prepared_input`` 与可信的 ``context.input_data`` 比较。
-    只有 ``subject_id``、``memory_modules`` 和 ``parameters`` 完全一致时，确定性
-    calculator 才会接触这些值。
-
-    若没有这次等值复核，“全部模块暴露给 LLM”会意外变成“允许 LLM 改写模块后再
-    计算”，从而破坏版本化快照的审计意义。
+    Pydantic 只能证明形状正确，不能证明 LLM 没有把参数金额改成另一个同样合法的
+    金额。因此本函数把规范化后的 ``prepared_input`` 与可信任务输入比较。主体记忆
+    根本不出现在 Tool arguments 中，后续计算只从 ``context.memory_context`` 读取。
     """
 
     prepared = CalculationSkillInput.model_validate(context.prepared_input)
     trusted = CoverageReviewTaskInput.model_validate(context.input_data)
-    if prepared.model_dump(mode="json") != trusted.model_dump(mode="json"):
+    if prepared.parameters.model_dump(mode="json") != trusted.parameters.model_dump(
+        mode="json"
+    ):
         raise ValueError(
-            "calculation skill input must exactly match the trusted task snapshot"
+            "calculation parameters must exactly match the trusted task input"
         )
     return prepared
 
 
+def _memory_context(context: SkillExecutionContext) -> TaskMemoryContext:
+    """读取公共层投影的根任务记忆，并复核其主体没有与任务身份分叉。
+
+    保障检视由 ``InsuranceService`` 使用显式 ``SubjectMemoryCatalog`` 启动，即使目录
+    为空也应得到 ``modules={}`` 的 ``TaskMemoryContext``。如果这里收到 ``None``，说明
+    服务装配绕过了公共记忆入口；继续生成报告会把系统错误误写成“客户没有资料”，
+    因此必须明确失败。
+    """
+
+    memory_context = context.memory_context
+    if memory_context is None:
+        raise ValueError("coverage review requires a task memory context")
+    if context.task.subject_id != memory_context.subject_id:
+        raise ValueError("task subject_id does not match its memory context")
+    return memory_context
+
+
 def _profile_snapshot(
-    calculation_input: CalculationSkillInput,
+    context: SkillExecutionContext,
 ) -> SubjectMemoryModuleSnapshot | None:
     """返回可用的客户档案模块快照；模块缺失或暂无数据时返回 ``None``。"""
 
-    snapshot = calculation_input.memory_modules.get(CUSTOMER_PROFILE_MEMORY_TYPE)
+    snapshot = _memory_context(context).modules.get(CUSTOMER_PROFILE_MEMORY_TYPE)
     return snapshot if snapshot is not None and snapshot.available else None
 
 
 def _profile(
-    calculation_input: CalculationSkillInput,
+    context: SkillExecutionContext,
 ) -> tuple[CustomerProfile, int] | None:
     """从可选模块快照恢复确定性 calculator 所需的强类型客户档案。
 
@@ -306,7 +298,7 @@ def _profile(
     数据影响。模块未关联或 ``available=False`` 是合法状态，不在这里抛出异常。
     """
 
-    snapshot = _profile_snapshot(calculation_input)
+    snapshot = _profile_snapshot(context)
     if snapshot is None:
         return None
     # ``SubjectMemoryModuleSnapshot`` 的一致性校验保证可用快照同时具有 version 和 data。
@@ -364,9 +356,9 @@ def _dimension_handler(
 
     def handler(context: SkillExecutionContext) -> SkillExecutionResult:
         calculation_input = _validated_calculation_input(context)
-        profile_and_version = _profile(calculation_input)
+        profile_and_version = _profile(context)
         if profile_and_version is None:
-            snapshot = calculation_input.memory_modules.get(
+            snapshot = _memory_context(context).modules.get(
                 CUSTOMER_PROFILE_MEMORY_TYPE
             )
             reason = (
@@ -376,11 +368,13 @@ def _dimension_handler(
             )
             # 客户档案模块是可选能力。缺少模块或数据时不能生成 InputRequest：模块是否
             # 关联只能在下一次服务启动时决定，普通交互回答无法凭空创建模块。将维度标记
-            # 为 UNAVAILABLE 后，报告步骤仍可使用其它 memory_modules 生成有限报告。
+            # 为 UNAVAILABLE 后，报告步骤仍可使用其它 memory_context.modules 生成有限报告。
             assessment = DimensionAssessment(
                 dimension=dimension,
                 status=DimensionStatus.UNAVAILABLE,
-                missing_facts=(f"/memory_modules/{CUSTOMER_PROFILE_MEMORY_TYPE}",),
+                missing_facts=(
+                    f"/memory_context/modules/{CUSTOMER_PROFILE_MEMORY_TYPE}",
+                ),
                 notes=(
                     reason,
                     "未执行确定性保障金额计算，现有其它记忆只用于资料边界说明。",
@@ -413,13 +407,9 @@ def _dimension_handler(
                 # Engine 会把 continuation_state 暂存在 StepExecution.output，绝不会
                 # 投影到 TaskInstance.output_data；用户补齐事实后仍在同一 iteration
                 # 重新计算，避免下游把 UNAVAILABLE 当成已接受结果。
-                continuation_state={
-                    "assessment": assessment.model_dump(mode="json")
-                },
+                continuation_state={"assessment": assessment.model_dump(mode="json")},
             )
-        return SkillCandidate(
-            output={"assessment": assessment.model_dump(mode="json")}
-        )
+        return SkillCandidate(output={"assessment": assessment.model_dump(mode="json")})
 
     return handler
 
@@ -440,7 +430,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                 name="insurance-collect-general",
                 version=COVERAGE_REVIEW_SKILL_VERSION,
                 description=(
-                    "直接根据当前任务全部 memory_modules 整理客户名称、成员责任和缺失事实。模块集合为空或没有相关资料时也必须执行，并明确填写“未提供”；不得补造或回写事实。"
+                    "直接根据当前任务 memory_context.modules 整理客户名称、成员责任和缺失事实。模块集合为空或没有相关资料时也必须执行，并明确填写“未提供”；不得补造或回写事实。"
                 ),
                 input_model=GeneralFactsSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -452,7 +442,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                 name="insurance-collect-financial",
                 version=COVERAGE_REVIEW_SKILL_VERSION,
                 description=(
-                    "直接根据当前任务全部 memory_modules 整理收入、支出、资产、负债和预算。模块集合为空或没有相关资料时也必须执行；未知数值必须说明未知。"
+                    "直接根据当前任务 memory_context.modules 整理收入、支出、资产、负债和预算。模块集合为空或没有相关资料时也必须执行；未知数值必须说明未知。"
                 ),
                 input_model=FinancialFactsSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -464,7 +454,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                 name="insurance-collect-policies",
                 version=COVERAGE_REVIEW_SKILL_VERSION,
                 description=(
-                    "直接根据当前任务全部 memory_modules 整理现有保单、责任与状态。模块集合为空或没有保单资料时也必须执行；尚未收集保单不等于没有保单。"
+                    "直接根据当前任务 memory_context.modules 整理现有保单、责任与状态。模块集合为空或没有保单资料时也必须执行；尚未收集保单不等于没有保单。"
                 ),
                 input_model=PolicyFactsSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -477,7 +467,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                     name=f"insurance-analyze-{dimension.value}",
                     version=COVERAGE_REVIEW_SKILL_VERSION,
                     description=(
-                        f"将当前任务中不可变的 subject_id、memory_modules 和 parameters 原样放入 arguments。Handler 只在可用 CustomerProfileMemoryModule 快照存在时调用 calculator.py 计算{_DIMENSION_LABELS[dimension]}；否则返回 UNAVAILABLE。不得自行计算、改写模块或猜测缺失事实。"
+                        f"将当前任务中不可变的 parameters 原样放入 arguments。Handler 直接从可信 memory_context 读取主体和模块，只在可用 CustomerProfileMemoryModule 快照存在时调用 calculator.py 计算{_DIMENSION_LABELS[dimension]}；否则返回 UNAVAILABLE。不得自行计算、改写模块或猜测缺失事实。"
                     ),
                     input_model=CalculationSkillInput,
                     side_effect=SideEffectLevel.NONE,
@@ -491,7 +481,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                 name="insurance-generate-customer-report",
                 version=COVERAGE_REVIEW_SKILL_VERSION,
                 description=(
-                    "根据当前任务全部 memory_modules、DRAFT 参数和已完成维度的 dependency_outputs 生成客户可见报告。即使模块为空或维度均为 UNAVAILABLE 也必须生成资料不足的有限报告；必须保留 DRAFT 免责声明，绝不输出内部诊断、字段置信度或心理画像。"
+                    "根据当前任务 memory_context.modules、DRAFT 参数和已完成维度的 dependency_outputs 生成客户可见报告。即使模块为空或维度均为 UNAVAILABLE 也必须生成资料不足的有限报告；必须保留 DRAFT 免责声明，绝不输出内部诊断、字段置信度或心理画像。"
                 ),
                 input_model=CustomerReportSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -503,7 +493,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
                 name="insurance-generate-internal-report",
                 version=COVERAGE_REVIEW_SKILL_VERSION,
                 description=(
-                    "根据当前任务全部 memory_modules、DRAFT 参数和已完成维度的 dependency_outputs 生成内部报告。即使模块为空或维度均为 UNAVAILABLE 也必须生成资料不足的有限报告；必须标明不可外发，并如实列出缺失模块、资料置信度和缺失事实。"
+                    "根据当前任务 memory_context.modules、DRAFT 参数和已完成维度的 dependency_outputs 生成内部报告。即使模块为空或维度均为 UNAVAILABLE 也必须生成资料不足的有限报告；必须标明不可外发，并如实列出缺失模块、资料置信度和缺失事实。"
                 ),
                 input_model=InternalReportSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -514,7 +504,7 @@ def build_coverage_review_skill_bindings() -> tuple[SkillBinding, ...]:
 
 
 def build_coverage_review_task_definition() -> TaskDefinition:
-    """以声明式流水线编译可恢复的第 4 版保障检视静态 DAG。
+    """以声明式流水线编译可恢复的第 5 版保障检视静态 DAG。
 
     ``collect`` 阶段的三个只读节点可并行；``analyze`` 在定义加载时按六个固定维度
     展开，保证步骤 ID 可持久化；所有分析完成后，客户版与内部版报告并行生成。
@@ -531,16 +521,18 @@ def build_coverage_review_task_definition() -> TaskDefinition:
             agent=WorkflowAgentDefinition(
                 system_prompt=(
                     "你负责保险家庭保障检视工作流。每次只调用当前 DAG 步骤唯一已绑定"
-                    "的 Tool，并严格使用 arguments Schema 输出结果。subject_id、"
-                    "memory_modules、parameters 和依赖输出都是只读事实，不得篡改、"
-                    "补造或回写。memory_modules 包含服务启动时关联的全部记忆；"
+                    "的 Tool，并严格使用 arguments Schema 输出结果。memory_context、"
+                    "parameters 和依赖输出都是只读事实，不得篡改、补造或回写。"
+                    "memory_context.subject_id 是当前客户编码，memory_context.modules "
+                    "包含服务启动时关联的全部记忆；"
                     "available=false 表示模块已关联但该客户暂无数据。收集步骤必须忠实"
-                    "整理所有可用模块；分析步骤必须使用 execute 并原样传递 subject_id、"
-                    "memory_modules 和 parameters，由 Handler 决定执行 calculator.py 或"
+                    "整理所有可用模块；分析步骤必须使用 execute 并原样传递 parameters，"
+                    "主体和模块由 Handler 从可信执行上下文读取，再决定执行 calculator.py 或"
                     "返回 UNAVAILABLE；报告步骤必须只引用任务快照和已完成分析结果。"
                     "不能仅因模块未关联、available=false 或模块集合为空而 request_input，"
                     "此时必须 execute 并生成资料不足的有限输出。"
                 ),
+                include_memory_context=True,
                 prompt_version=COVERAGE_REVIEW_TASK_VERSION,
             ),
             input_model=CoverageReviewTaskInput,

@@ -1,9 +1,9 @@
 """协调可插拔主体记忆模块、外部数据适配器与保障检视工作流。
 
 本模块是保险领域的应用层编排边界：``InsuranceService`` 在启动时接收零个、一个或
-任意多个 ``SubjectMemoryModule``，用 ``SubjectMemoryCatalog`` 冻结模块集合，并在任务
-启动或继续推进前为指定客户读取全部模块快照。``WorkflowAgent`` 因而能看到本次服务
-明确关联的所有记忆，而不是只看到写死的客户档案。
+任意多个 ``SubjectMemoryModule``，用 ``SubjectMemoryCatalog`` 冻结模块集合，再把目录
+一次性交给 ``WorkflowTaskService``。公共任务记忆组件会在根任务绑定客户后自动读取
+全部模块并随 ``TaskInstance`` 持久化；本服务不再遍历模块或把系统记忆塞进业务输入。
 
 ``InsuranceService`` 不负责 HTTP 身份解析、模型 Tool 参数处理或具体记忆的写入校验；
 这些职责分别留在宿主集成层、工作流 Agent 和各 ``SubjectMemoryModule`` 中。若没有
@@ -25,32 +25,32 @@ from business_platform.verticals.insurance.adapters import (
     CustomerDataAdapter,
     MockCustomerDataAdapter,
 )
-from business_platform.verticals.insurance.coverage_review import (
-    COVERAGE_REVIEW_TASK_NAME,
-    build_coverage_review_task_registration,
-    build_draft_parameters,
-)
 from business_platform.verticals.insurance.constants import (
     INSURANCE_TASK_DOMAIN,
     INSURANCE_WORKFLOW_NAMESPACE,
     INSURANCE_WORKFLOW_NAMESPACE_DEPENDENCIES,
 )
-from business_platform.verticals.insurance.profile import (
-    CUSTOMER_PROFILE_MEMORY_TYPE,
-    CustomerProfileMemoryModule,
+from business_platform.verticals.insurance.coverage_review import (
+    COVERAGE_REVIEW_TASK_NAME,
+    COVERAGE_REVIEW_TASK_VERSION,
+    build_coverage_review_task_registration,
+    build_draft_parameters,
 )
 from business_platform.verticals.insurance.plan_recommendation import (
     PLAN_RECOMMENDATION_TASK_NAME,
     build_plan_recommendation_task_registrations,
 )
+from business_platform.verticals.insurance.profile import (
+    CUSTOMER_PROFILE_MEMORY_TYPE,
+    CustomerProfileMemoryModule,
+)
 from business_platform.workflows import (
     ExternalEffectLedger,
-    InteractionKind,
     TaskFocusRepository,
     TaskInstance,
     TaskRepository,
+    TaskStatus,
     WorkflowCatalog,
-    WorkflowInteractionResponse,
     WorkflowModelFactory,
     WorkflowTaskService,
 )
@@ -63,7 +63,7 @@ class InsuranceService:
     已认证的所有者 ID，并把它同时传递给客户档案与任务 Repository。
 
     ``memory_catalog`` 是服务启动时关联的完整记忆能力集合。空目录是合法配置；
-    此时保障检视仍会创建任务并向 LLM 暴露空的 ``memory_modules``。客户档案专用
+    此时保障检视仍会创建任务，并在 ``memory_context.modules`` 中保存空目录。客户档案专用
     调用通过 ``customer_profiles`` 解析可选模块；未关联
     ``CustomerProfileMemoryModule`` 时会得到明确的模块不可用异常，而不会阻止其它
     记忆模块或保障检视本身工作。
@@ -163,6 +163,7 @@ class InsuranceService:
         self.tasks = WorkflowTaskService(
             engine,
             task_domain=INSURANCE_TASK_DOMAIN,
+            memory_catalog=self.memory_catalog,
         )
         self._data_adapter = data_adapter or MockCustomerDataAdapter()
 
@@ -180,8 +181,9 @@ class InsuranceService:
         ``customer_id`` 可以为空或错误：工作流会产生精确 ``InputRequest``，且不会
         自动创建客户。为了让任务列表尽可能按主体筛选，本方法只在真实档案确实存在于
         当前 owner 下时才把编码写入 ``TaskInstance.subject_id``；未提供或错误编码不会
-        被当成已验证主体元数据。客户随后在交互中纠正编码时，权威值保存在任务输入，
-        原先为空的 subject_id 不会被伪造更新。
+        被当成已验证主体元数据。客户随后在交互中纠正编码时，直接只读的
+        ``insurance-plan-load-profile`` Handler 会在真实查询成功后请求公共 Engine
+        一次性绑定主体并采集全部模块，不需要本服务猜测 input_data 字段。
 
         ``coverage_needs`` 只在档案字段为空时作为阶段 1 草稿补充；``premium_budget``
         则允许调用方在启动时一并提供阶段 2 输入。两者均会先经过
@@ -240,26 +242,6 @@ class InsuranceService:
             )
         return module
 
-    async def _memory_snapshot_payload(
-        self, *, owner_id: str, customer_id: str
-    ) -> dict[str, dict[str, Any]]:
-        """读取全部关联模块，并转换为可持久化和可发送给 LLM 的 JSON 快照。
-
-        ``SubjectMemoryCatalog.snapshot_all`` 返回经过各模块 Schema 校验的 Pydantic
-        对象；这里统一使用 JSON 模式导出，确保 ``TaskRepository`` 的内存和 SQL 实现
-        获得完全相同的数据形状。返回字典以 ``memory_type`` 为键，使未来模块可以在
-        不修改 ``InsuranceService`` 的情况下加入或移除。
-        """
-
-        snapshots = await self.memory_catalog.snapshot_all(
-            owner_id=owner_id,
-            subject_id=customer_id,
-        )
-        return {
-            memory_type: snapshot.model_dump(mode="json")
-            for memory_type, snapshot in snapshots.items()
-        }
-
     async def start_coverage_review(
         self,
         *,
@@ -269,10 +251,10 @@ class InsuranceService:
     ) -> TaskInstance:
         """基于当前全部记忆模块启动保障检视，并推进到本轮稳定状态。
 
-        方法会读取服务启动时关联的每一个 ``SubjectMemoryModule``。模块有客户数据时
-        快照包含版本和完整数据；尚无数据时仍包含 ``available=False`` 和模块说明；
-        一个模块都未关联时则保存空字典。随后这些快照和当前评估参数一起固化到任务
-        输入，并立即调用 ``advance`` 执行所有当前可达的 DAG 步骤。
+        ``WorkflowTaskService.start_task`` 会根据 ``subject_id`` 自动读取服务启动时关联
+        的每一个 ``SubjectMemoryModule``，并把结构化结果保存到
+        ``TaskInstance.memory_context``。本方法只构造本次评估参数，再立即调用
+        ``advance`` 执行所有当前可达的 DAG 步骤。
         """
         # ``CustomerDataAdapter`` 只服务于客户档案。该模块未关联时不得调用 Adapter，
         # 否则一个已被启动配置删除的能力仍会通过旁路执行。当前 Mock 不返回任何变更；
@@ -282,10 +264,6 @@ class InsuranceService:
             await self._data_adapter.fetch_profile_patch(
                 owner_id=owner_id, customer_id=customer_id
             )
-        memory_modules = await self._memory_snapshot_payload(
-            owner_id=owner_id,
-            customer_id=customer_id,
-        )
         parameters = build_draft_parameters()
         task = await self.tasks.start_task(
             workflow_namespace=INSURANCE_WORKFLOW_NAMESPACE,
@@ -294,53 +272,21 @@ class InsuranceService:
             subject_id=customer_id,
             thread_id=thread_id,
             input_data={
-                "subject_id": customer_id,
-                "memory_modules": memory_modules,
                 "parameters": parameters.model_dump(mode="json"),
             },
         )
         return await self.tasks.advance_task(task.id, owner_id=owner_id)
 
     async def advance_task(self, task_id: str, *, owner_id: str) -> TaskInstance:
-        """按任务定义推进保险任务；保障检视会刷新记忆，方案推荐直接恢复。
+        """按任务定义推进保险任务，不在普通推进中刷新或注入主体记忆。
 
-        保障检视先按所有者读取绑定客户的全部最新记忆模块；若其当前等待输入，会把
-        完整模块快照作为精确交互答复提交。方案推荐的客户档案读写已经封装在固定
-        Handler 中，且普通用户回答必须绑定 interaction_id，因此这里只调用通用
-        ``WorkflowTaskService.advance_task``，不能注入 ``memory_modules``。如果两个任务
-        共用保障检视的刷新逻辑，方案推荐的封闭 Task Schema 会拒绝额外字段，也可能把
-        未经阶段 1 Review 的档案快照绕进任务输入。
+        根任务已经持久化冻结的 ``memory_context``，Subworkflow 和 Workflow Run 会在
+        执行时通过 ``root_task_id`` 读取。新的业务输入仍必须使用精确
+        ``interaction_id`` 回答；正式客户档案确实提交成功时，则由
+        ``update_profile_and_advance`` 显式刷新一次任务记忆。
         """
-        task = await self.tasks.get_task(task_id, owner_id=owner_id)
-        if task is None:
-            raise KeyError(f"task not found: {task_id}")
-        if task.task_name == PLAN_RECOMMENDATION_TASK_NAME:
-            return await self.tasks.advance_task(task_id, owner_id=owner_id)
-        if task.subject_id is None:
-            raise ValueError("coverage-review task has no bound customer")
-        memory_snapshot = {
-            "memory_modules": await self._memory_snapshot_payload(
-                owner_id=owner_id,
-                customer_id=task.subject_id,
-            ),
-        }
-        interactions = await self.tasks.get_pending_interactions(
-            task_id,
-            owner_id=owner_id,
-            # 这里仅恢复调用方指定的保障检视任务。子流程拥有独立的资料需求，
-            # 必须由其自身 task_id 调用 respond_to_interaction() 明确回答。
-            include_task_tree=False,
-        )
-        responses = {
-            interaction.id: WorkflowInteractionResponse(input_patch=memory_snapshot)
-            for interaction in interactions
-            if interaction.kind is InteractionKind.INPUT
-        }
-        return await self.tasks.advance_task(
-            task_id,
-            owner_id=owner_id,
-            interaction_responses=responses or None,
-        )
+
+        return await self.tasks.advance_task(task_id, owner_id=owner_id)
 
     async def update_profile_and_advance(
         self,
@@ -360,6 +306,32 @@ class InsuranceService:
         Candidate，此时返回 (None, candidate)，不会提前推进工作流。只有档案更新
         实际生效后，才返回更新后的任务和档案版本信息。
         """
+        task = await self.tasks.get_task(task_id, owner_id=owner_id)
+        if task is None:
+            raise KeyError(f"task not found: {task_id}")
+        if task.task_name != COVERAGE_REVIEW_TASK_NAME:
+            raise ValueError(
+                "profile update-and-advance only supports a coverage review task"
+            )
+        if task.definition_version != COVERAGE_REVIEW_TASK_VERSION:
+            # 当前进程只注册 V5，不恢复旧任务。必须在正式档案写入前拒绝旧版本，不能
+            # 先提交客户事实，再在 refresh 时才发现对应定义已经按断代策略移除。
+            raise ValueError(
+                "profile update-and-advance requires the current coverage review version"
+            )
+        if task.subject_id != customer_id:
+            # 不允许“更新客户 A、刷新客户 B 的任务”。即使两个 ID 都属于同一 owner，
+            # 这仍会让 TaskMemoryContext 与本次正式写入来源错配。
+            raise ValueError(
+                "customer_id must match the coverage review task subject_id"
+            )
+        if task.status is not TaskStatus.WAITING_INPUT:
+            # 先在正式档案写入前完成状态检查。否则档案已经提交后才发现任务正在 Review、
+            # Confirmation 或执行中，就既无法安全替换其事实基线，也无法回滚刚才的写入。
+            raise ValueError(
+                "profile update-and-advance requires a coverage review waiting for input"
+            )
+
         source = (
             MemoryUpdateSource.MODEL_INFERENCE
             if inferred
@@ -379,6 +351,9 @@ class InsuranceService:
             # 候选仍未进入正式档案，使用旧快照继续任务会把未经确认的推断带入报告，
             # 因而必须在此返回而不能调用 advance_task。
             return None, candidate
+        # 只有正式档案更新已经成功，才重采集根任务记忆并让这张纯只读 DAG 从头重算。
+        # 普通 advance_task 永远不会做这件事，外部并发修改也不会在任务中静默生效。
+        await self.tasks.refresh_memory_context(task_id, owner_id=owner_id)
         return await self.advance_task(task_id, owner_id=owner_id), {
             "profile": profile,
             "version": version,

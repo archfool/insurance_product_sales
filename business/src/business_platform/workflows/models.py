@@ -24,6 +24,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from business_platform.workflows.memory import TaskMemoryContext
+
 
 def utc_now() -> datetime:
     """返回供所有工作流后端使用的、带 UTC 时区信息的当前时间。
@@ -703,7 +705,9 @@ class ExternalEvaluationRequest(BaseModel):
         if self.scope is LoopScope.NODE and self.step_id is None:
             raise ValueError("node external evaluation request requires step_id")
         if self.scope is LoopScope.WORKFLOW and self.step_id is not None:
-            raise ValueError("workflow external evaluation request must not have step_id")
+            raise ValueError(
+                "workflow external evaluation request must not have step_id"
+            )
         return self
 
 
@@ -1520,19 +1524,24 @@ def workflow_interaction_id(
             )
         if candidate_revision < 1:
             raise ValueError("candidate_revision must be positive")
-        if kind is InteractionKind.CONFIRMATION and loop_scope is not LoopScope.WORKFLOW:
+        if (
+            kind is InteractionKind.CONFIRMATION
+            and loop_scope is not LoopScope.WORKFLOW
+        ):
             raise ValueError(
                 "task-level confirmation interaction requires workflow loop scope"
             )
-        identity = (
-            f"loop:{loop_scope.value}:{loop_id}:candidate:{candidate_revision}"
-        )
+        identity = f"loop:{loop_scope.value}:{loop_id}:candidate:{candidate_revision}"
     else:
         if step_id is None or attempt is None:
             raise ValueError("non-review interaction id requires step_id and attempt")
         if attempt < 0:
             raise ValueError("attempt must not be negative")
-        if loop_id is not None or loop_scope is not None or candidate_revision is not None:
+        if (
+            loop_id is not None
+            or loop_scope is not None
+            or candidate_revision is not None
+        ):
             raise ValueError("non-review interaction id must not declare loop identity")
         identity = f"step:{step_id}:attempt:{attempt}"
     return str(
@@ -1709,6 +1718,11 @@ class WorkflowAgentDefinition(BaseModel):
     model_name: str | None = None
     # 工作流特有的业务指令。通用安全和受控执行约束由 WorkflowAgent 额外附加。
     system_prompt: str = Field(min_length=1)
+    # 是否把根任务冻结的 TaskMemoryContext 加入该 WorkflowAgent 的模型请求。记忆仍会
+    # 自动持久化；本开关只控制 AI 可见性，默认关闭可防止新模块被无意发送给所有模型。
+    # Python Handler 不受该开关影响，它始终通过 SkillExecutionContext.memory_context
+    # 读取可信上下文。需要记忆参与推理的 Workflow 必须在定义中明确开启。
+    include_memory_context: bool = False
     # Prompt 发生语义变更时递增，用于审计历史任务使用的 Agent 契约。
     prompt_version: str = Field(default="1", min_length=1)
     # 每次模型调用从任务专属历史中读取的最大消息数，限制长期任务的上下文膨胀。
@@ -1979,6 +1993,11 @@ class TaskInstance(BaseModel):
     owner_id: str = Field(min_length=1)
     # 可选的领域主体标识，例如客户或订单，用于业务筛选而非 DAG 调度。
     subject_id: str | None = None
+    # 根任务绑定主体时由 TaskMemoryCoordinator 自动采集的结构化记忆上下文。字段本身
+    # 是新断代持久化契约，因此没有默认值：旧 payload 缺少它时应明确无法恢复，而不是
+    # 被静默解释成“该任务没有记忆”。Subworkflow 和 WORKFLOW_RUN 显式保存 None，执行
+    # 时由 WorkflowEngine 通过 root_task_id 读取根任务的冻结上下文，不复制大块数据。
+    memory_context: TaskMemoryContext | None
     # 可选的宿主对话/会话线程标识，用于导航、列表筛选和 UI 关联。
     thread_id: str | None = None
     # 受管 child ``TaskInstance`` 的直接父 ``TaskInstance`` ID；根任务为空。
@@ -2048,6 +2067,11 @@ class TaskInstance(BaseModel):
         if self.root_task_id is None:
             # 构造根任务时省略 root_task_id 是正常便捷写法；持久化前在这里固定为自身。
             self.root_task_id = self.id
+        if self.memory_context is not None:
+            if self.root_task_id != self.id:
+                raise ValueError("only a root task may persist memory_context")
+            if self.subject_id != self.memory_context.subject_id:
+                raise ValueError("task subject_id must match memory_context subject_id")
         if self.execution_kind is TaskExecutionKind.WORKFLOW_RUN:
             if self.supervisor_task_id is None or self.workflow_iteration is None:
                 raise ValueError(
@@ -2060,7 +2084,10 @@ class TaskInstance(BaseModel):
                     "workflow run uses supervisor relationship, not parent task relationship"
                 )
         else:
-            if self.supervisor_task_id is not None or self.workflow_iteration is not None:
+            if (
+                self.supervisor_task_id is not None
+                or self.workflow_iteration is not None
+            ):
                 raise ValueError(
                     "only workflow run may declare supervisor relationship"
                 )
@@ -2070,7 +2097,9 @@ class TaskInstance(BaseModel):
             if self.workflow_loop is None:
                 raise ValueError("convergence supervisor requires workflow_loop")
             if self.steps:
-                raise ValueError("convergence supervisor must not execute workflow steps")
+                raise ValueError(
+                    "convergence supervisor must not execute workflow steps"
+                )
         elif self.workflow_loop is not None:
             raise ValueError("only convergence supervisor may own workflow_loop")
         return self
@@ -2083,6 +2112,7 @@ class TaskInstance(BaseModel):
         task_domain: str,
         owner_id: str,
         subject_id: str | None = None,
+        memory_context: TaskMemoryContext | None = None,
         thread_id: str | None = None,
         parent_task_id: str | None = None,
         parent_step_id: str | None = None,
@@ -2129,8 +2159,7 @@ class TaskInstance(BaseModel):
         normalized_input = definition.normalize_input(input_data or {})
         resolved_root_task_id = root_task_id or resolved_task_id
         owns_root_budget = (
-            resolved_root_task_id == resolved_task_id
-            and supervisor_task_id is None
+            resolved_root_task_id == resolved_task_id and supervisor_task_id is None
         )
         return cls(
             id=resolved_task_id,
@@ -2141,6 +2170,7 @@ class TaskInstance(BaseModel):
             execution_kind=resolved_kind,
             owner_id=owner_id,
             subject_id=subject_id,
+            memory_context=memory_context,
             thread_id=thread_id,
             parent_task_id=parent_task_id,
             parent_step_id=parent_step_id,
@@ -2177,6 +2207,9 @@ class EvaluationContext(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     task: TaskInstance
+    # 根任务冻结的主体记忆。child 和 WORKFLOW_RUN 自身不复制该字段，由 Engine 在执行
+    # Evaluator 前通过 root_task_id 读取并投影；没有装配目录或尚未绑定主体时为 None。
+    memory_context: TaskMemoryContext | None
     step: WorkflowStep | None = None
     loop: LoopExecution
     candidate: dict[str, Any]
@@ -2214,6 +2247,12 @@ class SkillExecutionResult(BaseModel):
 
     # Handler 内部若自行调用模型，应通过该字段显式报告用量；框架看不到的调用不会猜测。
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+    # 直接、只读 Handler 在确认一个真实业务主体后，可以请求 Engine 把根任务绑定到该
+    # 主体并自动采集全部记忆。它放在共同基类中，是因为 Handler 可能已经确认主体，
+    # 但仍需用 SkillNeedsInput 补充其它业务事实；主体绑定不应被迫等到 Candidate 完成。
+    # Engine 会限制只能由 StepAgentMode.DISABLED 的 NONE/READ Skill 使用，并拒绝 child
+    # 或改绑已有主体。
+    bind_subject_id: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def reject_direct_base_instance(self) -> SkillExecutionResult:
@@ -2268,6 +2307,9 @@ class SkillExecutionContext(BaseModel):
 
     # 本波调度开始时的完整任务深拷贝，只读使用，修改不会写回 Repository。
     task: TaskInstance
+    # 当前任务树根实例冻结的结构化主体记忆。它与 input_data 分开，Handler 修改本副本
+    # 也不会写回正式记忆或根任务；需要写正式数据时仍必须调用具体领域模块。
+    memory_context: TaskMemoryContext | None
     # 当前唯一被允许执行的定义节点；Handler 不应自行跳转到其他步骤。
     step: WorkflowStep
     # 调度时复制的跨轮任务输入快照，包含此前已精确回答的业务事实。
@@ -2305,6 +2347,8 @@ class RouterRuleContext(BaseModel):
 
     # Rule 运行时看到的完整任务快照，应只读，不得直接篡改状态。
     task: TaskInstance
+    # 由 Engine 从根任务投影的冻结记忆，供确定性 Rule 使用；不会复制进 child payload。
+    memory_context: TaskMemoryContext | None
     # 正在决策的 ROUTER 定义步骤。
     step: WorkflowStep
     # 当前任务累积输入的隔离快照，供 Rule 按业务事实筛选候选。

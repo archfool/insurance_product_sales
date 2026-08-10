@@ -9,8 +9,9 @@
 - `business_platform.workflows`：带 `workflow_namespace` 的版本化任务定义、按
   `task_domain` 隔离的任务实例、声明式 Pipeline Builder、启动期任务目录、DAG
   调度器和内存/SQL 仓储；
-- `business_platform.subject_memory`：按 owner/subject 隔离的版本化 JSON 文档，以及启动期
-  可组合的 `SubjectMemoryModule` / `SubjectMemoryCatalog`；
+- `business_platform.subject_memory`：按 owner/subject 隔离的版本化文档；
+  `SubjectMemoryModule` 提供类型化只读能力，`MutableSubjectMemoryModule` 提供创建、读取、
+  整文档更新和逻辑删除，`SubjectMemoryCatalog` 负责启动期组合；
 - `business_platform.verticals.insurance`：保险领域模型、可选客户档案模块、保障检视
   和基于 Convergence 质量循环的方案推荐。
 
@@ -20,7 +21,15 @@
 生命周期调用，不需要了解保险或教学领域。`WorkflowTaskService`、
 `WorkflowPersistenceBundle` 和 `ServiceHandle` 提供跨垂直领域复用的任务操作与运行时
 装配；`BusinessGatewayExtension` 会同时初始化 `InsuranceService` 和
-`TutorialService`，具体垂直服务仍负责自己的启动输入、主体记忆刷新和领域写入规则。
+`TutorialService`，具体垂直服务仍负责自己的启动输入和领域写入规则。
+
+垂直服务只需在启动时把 `SubjectMemoryCatalog` 传给 `WorkflowTaskService`。公共
+`TaskMemoryCoordinator` 会在根任务绑定主体后，把全部模块自动固化到
+`TaskInstance.memory_context`；Subworkflow 和 Workflow Run 通过根任务读取，不复制
+快照。普通推进不会刷新正式资料，只有领域写入成功后才显式调用
+`refresh_memory_context()`；该入口只原地重启正在等待输入的纯只读根任务，复杂流程
+应启动新任务。记忆持久化与 AI 可见性分开，后者由默认关闭的
+`WorkflowAgentDefinition.include_memory_context` 控制。
 
 ## 入门示例
 
@@ -94,9 +103,10 @@ SQL 部署时，适配层会在 DeerFlow 核心数据库初始化后运行本包
 不会修改宿主的 `alembic_version` 或 DeerFlow 表。`database.backend=memory` 时不
 运行 SQL 迁移，而改用内存仓储。
 
-Convergence 改造采用数据库断代：任务树和外部操作表直接修改既有 Alembic 基线，没有
-提供旧业务数据库升级 migration，也不会恢复旧 Review payload。使用本版本时必须从空
-业务数据库按当前基线重建；仅保留旧库的相同 Alembic revision 号不能获得新列和索引。
+Convergence 与主体记忆文档 CRUD 改造采用数据库断代：任务树、外部操作表和主体记忆表
+直接修改既有 Alembic 基线，没有提供旧业务数据库升级 migration，也不会恢复旧 Review
+payload。使用本版本时必须从空业务数据库按当前基线重建；仅保留旧库的相同 Alembic
+revision 号不能获得新列和索引。
 
 在本仓库中，`backend/pyproject.toml` 将该目录声明为 editable path dependency，
 所以以下既有入口保持不变：

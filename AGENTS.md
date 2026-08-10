@@ -82,6 +82,27 @@ when false, keep the authoritative `IterationRecord` / `LoopExecution` feedback 
 redact the current Node's evaluation text from Handler task snapshots; Workflow-level false
 must create the next `WORKFLOW_RUN` without `workflow_feedback`.
 
+Business services that associate `SubjectMemoryModule` instances must build one
+`SubjectMemoryCatalog` at startup and pass it to
+`WorkflowTaskService(memory_catalog=...)`. The workflow layer persists the resulting
+`TaskMemoryContext` only on the root `TaskInstance`; Subworkflow children and Workflow Runs
+resolve it through `root_task_id` at execution time. Do not put system-loaded memory back in
+business `input_data`, duplicate it into child payloads, or refresh it on ordinary `advance`.
+After an explicitly approved domain write succeeds, `refresh_memory_context()` may restart
+the same task only when it is a root `WAITING_INPUT` task whose DAG contains plain
+`NONE`/`READ` Skill steps and no Router, Subworkflow, Node Convergence, or write effect; the
+whole DAG is invalidated so one result never mixes memory versions. Start a new task for more
+complex workflows. `WorkflowAgentDefinition.include_memory_context` controls AI visibility
+separately and defaults to `False`.
+
+主体记忆的公共模块分成两层：`SubjectMemoryModule` 只负责类型化读取和任务快照，
+`MutableSubjectMemoryModule` 统一负责创建、读取、整文档更新、逻辑删除和 Candidate 分流。
+新增可写记忆时应提交完整 Pydantic 文档，并通过领域钩子校验正文身份和来源；不要为每种
+记忆重复封装 Repository Patch，也不要向调用方增加通用字段级 ADD/REPLACE/REMOVE。
+`delete_document()` 是带 `expected_version` 的逻辑删除，会保留最后快照和 revision；它
+不是跨任务事件、旧 `TaskMemoryContext` 和审计历史的隐私数据物理清除。本次表结构按断代
+方案直接修改 `0001_business_schema.py`，旧业务数据库不能原地升级。
+
 Business tools decorated with `@tool(parse_docstring=True)` use Google-style `Args:`
 sections. Keep JSON examples outside `Args:` so LangChain does not parse JSON keys as
 function parameter names during module import.
