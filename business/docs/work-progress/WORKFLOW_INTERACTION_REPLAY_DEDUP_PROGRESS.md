@@ -123,7 +123,7 @@ WorkflowStateError: interaction is not pending: <interaction_id>
 - 已记录推荐方案、选择理由和简单吞错的风险。
 - 用户已确认采用第四节的推荐组合。
 - 用户已特别确认本次改动范围只能位于
-  `/Users/yucuigao/src/deer-flow/business`：
+  `/Users/yucuigao/src/insurance_product_sales/business`：
   - 可以修改 `business_platform.workflows` 的通用交互模型与控制逻辑；
   - 可以修改 `business_platform.integrations.deerflow.tools` 的教学 Tool 投影；
   - 不得修改 `backend/packages/harness/deerflow/agents/lead_agent/agent.py`；

@@ -10,12 +10,14 @@
 之间的序列化契约，字段名称、枚举值和默认值会进入持久化 payload。Definition 则是
 启动期、进程内的版本化 Python 契约：其中的 ``input_model`` 保存 Model 类本身，不能
 直接作为 JSON payload 持久化；需要审计或发送给 LLM 时应调用 ``input_json_schema()``
-取得可序列化投影。调整任何一层时都应考虑已有 ``TaskInstance`` 的恢复版本。
+取得可序列化投影。本次 Convergence 改造采用断代契约：新代码只读取按本文件当前字段
+创建的任务快照，不转换旧 Review payload，也不恢复旧版本运行中的任务。
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -71,10 +73,9 @@ def _validate_object_input_model(
 class TaskStatus(StrEnum):
     """持久化 ``TaskInstance`` 对外可见的汇总生命周期。
 
-    ``WorkflowEngine`` 根据各 ``StepExecution`` 的状态计算大多数值。三个
-    ``WAITING_*`` 交互状态和 ``WAITING_CHILD`` 表示任务需要用户回答或 child
-    ``TaskInstance`` 的结果；``SUSPENDED`` 则是调用方显式设置的可恢复暂停，不是
-    自动汇总结果。
+    ``WorkflowEngine`` 根据各 ``StepExecution`` 的状态计算大多数值。``WAITING_*``
+    可能表示等待用户、外部 Evaluator 或 child ``TaskInstance``；``SUSPENDED`` 则是
+    调用方显式设置的可恢复暂停，不是自动汇总结果。
 
     ``COMPLETED``、``CANCELLED`` 和 ``FAILED`` 是终态；对终态任务调用
     ``WorkflowEngine.advance`` 不会再次执行 Skill。
@@ -87,6 +88,12 @@ class TaskStatus(StrEnum):
     # ``WorkflowEngine`` 已将至少一个 ``StepExecution`` 持久化为 RUNNING，worker 正在
     # 调用 Handler。通常是短暂中间状态；调用方应读取快照而不是并发重复 ``advance()``。
     RUNNING = "running"
+    # Candidate 已经持久化，Evaluator 正在独立执行。把这个阶段公开出来，可以让调用方
+    # 区分“业务 Handler 仍在运行”和“业务结果已生成、正在做质量判断”。
+    EVALUATING = "evaluating"
+    # ExternalEvaluator 的请求已经持久化，Engine 正在等待外部评价结果。该状态不会由
+    # 普通 InputRequest 或 HumanEvaluator 使用，外部回调到达后才会继续推进。
+    WAITING_EXTERNAL_EVALUATION = "waiting_external_evaluation"
     # 某个 Skill 返回 ``InputRequest``，缺少事实而不能安全继续。调用方应读取
     # ``pending_interactions``，再用实际等待 ``TaskInstance`` 的 ``task_id`` 和
     # ``interaction_id`` 提交 ``WorkflowInteractionResponse``。
@@ -94,9 +101,8 @@ class TaskStatus(StrEnum):
     # 某个 Skill 返回 ``ConfirmationRequest``，已经产生暂存 ``output`` 但正在等待批准
     # 或拒绝。批准后结果进入 ``output_data``；拒绝后对应 ``StepExecution`` 和任务失败。
     WAITING_CONFIRMATION = "waiting_confirmation"
-    # 某个带 ``ReviewPolicy`` 的 Skill 已生成可展示候选结果，正在等待用户接受当前
-    # revision 或提交修改意见。接受后步骤完成；修改时由受控反馈边失效指定上游及其
-    # 下游输出，再从固定目标步骤重新执行。该状态不同于审批拒绝，不表示任务失败。
+    # HumanEvaluator 已展示当前 Candidate，正在等待用户接受、修改或拒绝。修改只会让
+    # 当前 Loop 进入下一轮，不会跳转到任意其它步骤。
     WAITING_REVIEW = "waiting_review"
     # Router 已展示白名单候选，正在等待用户选择或改选。调用方只能提交持久化候选
     # 集合中的 ID；选择后才会执行对应 Skill 或创建 child ``TaskInstance``。
@@ -146,15 +152,20 @@ class StepStatus(StrEnum):
     # 某个 worker 已认领本次尝试，Handler 正在执行。此时不应重复触发；正常完成后会
     # 进入 COMPLETED 或某个等待状态。
     RUNNING = "running"
+    # 当前 Node 的 Candidate 已经生成，Evaluator 正在评价；Candidate 尚未进入
+    # TaskInstance.output_data，因此依赖本 Node 的后续步骤仍不能开始。
+    EVALUATING = "evaluating"
+    # ExternalEvaluator 尚未回传当前 Candidate 的评价。恢复任务时必须继续等待同一个
+    # evaluation_id，不能重新发送请求或接受旧 Candidate 的迟到结果。
+    WAITING_EXTERNAL_EVALUATION = "waiting_external_evaluation"
     # Handler 缺少信息并提出一个或多个 ``InputRequest``。用户逐项回答后，全部关联
     # 交互解决时当前 ``WorkflowStep`` 回到 PENDING 并再次执行。
     WAITING_INPUT = "waiting_input"
     # Handler 已产生暂存结果，但需要 ``ConfirmationRequest``。批准后 COMPLETED；拒绝
     # 后 FAILED，且不会重新调用 Handler。
     WAITING_CONFIRMATION = "waiting_confirmation"
-    # Handler 已产生候选结果和 ``ReviewRequest``，等待用户接受或提出修改。只有
-    # ``WorkflowStep.review_policy`` 明确声明的步骤才能进入该状态；修改不会失败，
-    # 而是按照定义期固定的反馈目标恢复一段 DAG。
+    # HumanEvaluator 已为当前 Node Candidate 创建 ``ReviewRequest``。接受后继续提交，
+    # 修改后只重做当前 Node，拒绝后失败。
     WAITING_REVIEW = "waiting_review"
     # Router 已给出允许的候选分支，等待用户选择。选择后会执行对应 Skill，或创建对应
     # child ``TaskInstance``。
@@ -188,6 +199,22 @@ class SideEffectLevel(StrEnum):
     WRITE = "write"
     # 会触发无法由系统可靠撤销的动作，例如发送通知、扣费或提交不可逆指令。
     IRREVERSIBLE = "irreversible"
+
+
+class TaskExecutionKind(StrEnum):
+    """说明一个 ``TaskInstance`` 在 Workflow Convergence 中承担的职责。
+
+    普通 Workflow 仍由 ``DIRECT`` 实例直接执行 DAG；配置 Workflow Convergence 后，
+    对外任务是 ``CONVERGENCE_SUPERVISOR``，每一轮 DAG 则使用独立的
+    ``WORKFLOW_RUN``。如果没有这层区分，Supervisor 会把自己再次识别为需要收敛的
+    Workflow，形成递归创建；或者只能清空同一份 ``steps``，覆盖已经结束的旧轮次。
+    ``WorkflowSupervisor``、Repository 和任务列表会共同使用该字段决定推进、关联与
+    展示方式。
+    """
+
+    DIRECT = "direct"
+    CONVERGENCE_SUPERVISOR = "convergence_supervisor"
+    WORKFLOW_RUN = "workflow_run"
 
 
 class InputRequest(BaseModel):
@@ -242,123 +269,520 @@ class ConfirmationRequest(BaseModel):
 
 
 class ReviewDecision(StrEnum):
-    """用户对一个可迭代候选结果作出的受控决定。
+    """用户通过 ``HumanEvaluator`` 对当前 Candidate 作出的决定。
 
-    ``ReviewDecision`` 与布尔型审批刻意分离。审批中的 ``False`` 表示拒绝操作并终止
-    当前步骤；Review 中的 ``REVISE`` 则表示结果尚需调整，Engine 应沿定义期固定反馈边
-    回退。若复用同一个布尔字段，调用方无法区分“拒绝执行”和“请修改后再看”。
+    ``REVISE`` 只表示当前 Candidate 质量还不够，需要把明确意见交给下一轮 Producer；
+    它不再携带跳转目标，也不会重置某一段 DAG。``REJECT`` 则明确结束当前 Loop 并将其
+    判为失败。保留三个不同值可以避免把“请修改”和“彻底拒绝”混成同一个布尔值。
     """
 
     ACCEPT = "accept"
     REVISE = "revise"
-
-
-class ReviewPolicy(BaseModel):
-    """声明一个步骤允许回退到哪个固定步骤以及最多修订多少次。
-
-    ``ReviewPolicy`` 是静态 ``TaskDefinition`` 的一部分，不能由 LLM 或用户动态指定
-    ``revise_to_step_id``。使用它可以在保留基础依赖图为 DAG 的同时表达受控反馈边；
-    如果没有该定义，运行时只能信任自由文本决定跳转目标，既无法在加载期检查祖先关系，
-    也无法安全失效下游输出。
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    revise_to_step_id: str = Field(
-        min_length=1,
-        description="用户要求修改时重新进入的固定 WorkflowStep.id。",
-    )
-    max_revisions: int = Field(
-        default=16,
-        ge=1,
-        description="该 Review 步骤允许接受 revise 决定的最大次数。",
-    )
+    REJECT = "reject"
 
 
 class ReviewRequest(BaseModel):
-    """展示一个候选输出并请求用户接受或提出修改意见。
+    """``HumanEvaluator`` 向用户展示的 Candidate 审核请求。
 
-    Handler 负责生成 ``prompt``，Engine 负责覆盖 ``reviewed_revision``。用户回答必须
-    原样携带该 revision，才能防止对旧候选结果的延迟答复误作用到新版本。
+    本模型只负责人机交互，不再决定 Loop 如何跳转。``HumanEvaluator`` 根据当前
+    Candidate 和评价上下文生成 ``prompt``，``LoopController`` 写入
+    ``candidate_revision``。用户回答必须原样带回这个版本号，才能拒绝旧页面或旧消息
+    对新 Candidate 的迟到操作。
     """
 
     model_config = ConfigDict(frozen=True)
 
     prompt: str = Field(min_length=1)
     risk: str = ""
-    reviewed_revision: int = Field(
-        default=0,
-        ge=0,
-        description="Engine 分配的候选结果 revision；Handler 不得自行决定该值。",
+    candidate_revision: int = Field(
+        ge=1,
+        description="LoopController 分配的 Candidate revision。",
     )
 
 
 class ReviewResponse(BaseModel):
-    """对 ``ReviewRequest`` 的结构化接受或修改答复。"""
+    """用户对 ``ReviewRequest`` 的结构化答复。"""
 
     model_config = ConfigDict(frozen=True)
 
     decision: ReviewDecision
-    reviewed_revision: int = Field(ge=1)
-    revision_instructions: str = ""
+    candidate_revision: int = Field(ge=1)
+    instructions: str = ""
 
     @model_validator(mode="after")
     def validate_decision(self) -> ReviewResponse:
-        """要求 revise 携带明确修改意见，并禁止 accept 夹带未执行指令。"""
+        """要求 ``REVISE`` 携带意见，并禁止终结决定夹带不会执行的指令。"""
 
-        instructions = self.revision_instructions.strip()
+        instructions = self.instructions.strip()
         if self.decision is ReviewDecision.REVISE and not instructions:
-            raise ValueError("revise review response requires revision_instructions")
-        if self.decision is ReviewDecision.ACCEPT and instructions:
-            raise ValueError("accept review response must not include revision_instructions")
+            raise ValueError("revise review response requires instructions")
+        if (
+            self.decision in {ReviewDecision.ACCEPT, ReviewDecision.REJECT}
+            and instructions
+        ):
+            raise ValueError(
+                "accept or reject review response must not include instructions"
+            )
         return self
 
 
-class RevisionFeedback(BaseModel):
-    """一次受控回退后交给目标步骤的最新修改上下文。
+class EvaluatorKind(StrEnum):
+    """Evaluator 的实现类别；具体 Python 实现由启动期 Registry 绑定。"""
 
-    ``WorkflowEngine`` 把该对象注入 ``SkillExecutionContext.revision_feedback``，并由
-    ``WorkflowAgent`` 放进下一次模型请求。这样修改意见无需污染
-    ``TaskInstance.input_data`` 的业务 Schema，也不会只能依赖可能被裁剪的消息历史。
+    RULE = "rule"
+    AI = "ai"
+    HUMAN = "human"
+    EXTERNAL = "external"
+    COMPOSITE = "composite"
+
+
+class EvaluatorRef(BaseModel):
+    """在一个 Workflow 自己的 Evaluator Registry 中精确引用一个 Evaluator。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(min_length=1)
+    version: str = Field(default="1", min_length=1)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """返回 Registry 查找使用的稳定键。"""
+
+        return (self.name, self.version)
+
+
+class EvaluatorDefinition(BaseModel):
+    """Evaluator 的版本化静态说明。
+
+    该类只保存可以审计的配置，不保存 Rule、Human 或 External 的 Python callable；这些
+    实现由 Evaluator Registry 在启动时绑定。这样持久化数据不会意外序列化函数或模型
+    客户端，AI 的模型与 Prompt 版本又能稳定记录。若没有 ``EvaluatorDefinition``，
+    ``ConvergencePolicy`` 只能直接持有任意 callable，Catalog 无法检查 Human 升级路径、
+    Composite 子项和恢复时所需的精确版本。
     """
 
     model_config = ConfigDict(frozen=True)
 
-    source_step_id: str = Field(min_length=1)
-    target_step_id: str = Field(min_length=1)
-    reviewed_revision: int = Field(ge=1)
-    revision_number: int = Field(ge=1)
-    instructions: str = Field(min_length=1)
-    # 被回退目标最近一次候选输出的隔离副本。多轮 revise 必须以上一版候选为基础继续
-    # 修改；若这里只保留最新文字意见，第二轮修改会重新从最初输入生成，并丢失第一轮
-    # 已经确认保留的调整。
-    previous_output: dict[str, Any] = Field(default_factory=dict)
-    # 发起 Review 的步骤刚刚展示给用户的结果。跨步骤反馈（例如保费试算要求回到保额
-    # 分配）需要同时看到“要修改的上游候选”和“触发修改的下游试算”；否则用户使用
-    # “把第二套方案调低一些”等相对表达时，目标步骤无法知道它指向哪份结果。
-    source_output: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=utc_now)
+    name: str = Field(min_length=1)
+    version: str = Field(default="1", min_length=1)
+    kind: EvaluatorKind
+    description: str = ""
+    # 以下四项仅由 AI Evaluator 的运行器读取。model_name=None 表示使用宿主默认模型。
+    model_name: str | None = None
+    system_prompt: str | None = None
+    prompt_version: str = Field(default="1", min_length=1)
+    max_protocol_attempts: int = Field(default=3, ge=1)
+    # CompositeEvaluator 按声明顺序执行这些子 Evaluator；聚合优先级固定为
+    # FAIL > ITERATE > NEEDS_HUMAN > ACCEPT，不开放可变策略，避免同一评价历史被不同
+    # 进程解释成不同最终结果。
+    evaluators: tuple[EvaluatorRef, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_kind_configuration(self) -> EvaluatorDefinition:
+        """拒绝缺少专属配置或把专属配置放错类别的定义。"""
+
+        if self.kind is EvaluatorKind.AI:
+            if self.system_prompt is None or not self.system_prompt.strip():
+                raise ValueError("ai evaluator requires system_prompt")
+            if self.evaluators:
+                raise ValueError("ai evaluator must not declare child evaluators")
+            return self
+        if self.system_prompt is not None or self.model_name is not None:
+            raise ValueError("only ai evaluator may declare model configuration")
+        if self.kind is EvaluatorKind.COMPOSITE:
+            if not self.evaluators:
+                raise ValueError("composite evaluator requires child evaluators")
+            if len({item.key for item in self.evaluators}) != len(self.evaluators):
+                raise ValueError("composite evaluator child references must be unique")
+            if any(item.key == self.key for item in self.evaluators):
+                raise ValueError("composite evaluator must not reference itself")
+        elif self.evaluators:
+            raise ValueError("only composite evaluator may declare child evaluators")
+        return self
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """返回 Registry 注册和查找使用的稳定键。"""
+
+        return (self.name, self.version)
+
+    @property
+    def ref(self) -> EvaluatorRef:
+        """生成可安全放入 ``ConvergencePolicy`` 的精确引用。"""
+
+        return EvaluatorRef(name=self.name, version=self.version)
 
 
-class WorkflowRevisionRecord(BaseModel):
-    """任务级持久化修订历史，记录反馈原因和被失效的旧输出。
+class EvaluationVerdict(StrEnum):
+    """Evaluator 对一版 Candidate 作出的结构化结论。"""
 
-    Repository 已保存整份任务 revision 事件，本模型仍保留紧凑的业务修订索引，使 UI、
-    Agent 和人工审计无需重放所有数据库事件即可回答“为什么回退、回退到哪里、哪些结果
-    被替换”。如果缺少该记录，步骤状态虽然可以重新执行，但旧结果与用户修改意见之间
-    没有直接关联。
+    ACCEPT = "accept"
+    ITERATE = "iterate"
+    NEEDS_HUMAN = "needs_human"
+    FAIL = "fail"
+
+
+class EvaluationIssueSeverity(StrEnum):
+    """一个 ``EvaluationIssue`` 对 Candidate 的影响程度。"""
+
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
+class EvaluationIssue(BaseModel):
+    """Evaluator 发现的一项可展示、可供下一轮处理的具体问题。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    path: str | None = None
+    severity: EvaluationIssueSeverity | None = None
+    suggestion: str | None = None
+
+
+class ExecutionUsage(BaseModel):
+    """一次 Producer 或 Evaluator 执行报告的模型用量。
+
+    ``ExecutionUsage`` 只承担统计和预算判断，不负责向用户收费。Rule 与 Human 通常都
+    是零用量；AI 和 External 可以报告 token 与成本。统一模型能让 Node Loop、Workflow
+    Loop 和根任务预算使用同一套加总方式。如果没有它，嵌套循环只能各自看局部次数，
+    无法限制整棵任务树的模型消耗。
     """
 
     model_config = ConfigDict(frozen=True)
 
-    source_step_id: str = Field(min_length=1)
-    target_step_id: str = Field(min_length=1)
-    reviewed_revision: int = Field(ge=1)
-    revision_number: int = Field(ge=1)
-    instructions: str = Field(min_length=1)
-    invalidated_step_ids: tuple[str, ...]
-    previous_outputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost: Decimal = Field(default=Decimal("0"), ge=0)
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    # 数值为 0 既可能表示“确实没有使用”，也可能表示 Provider 没有报告。两个显式标记
+    # 让启用 token/cost 上限的运行时拒绝未知值，而不是误把未知消耗当作零。
+    tokens_reported: bool = False
+    cost_reported: bool = False
+
+    @model_validator(mode="after")
+    def validate_token_breakdown(self) -> ExecutionUsage:
+        """如果同时报告分项和总量，拒绝小于已知分项之和的总量。"""
+
+        known = self.input_tokens + self.output_tokens
+        if self.total_tokens < known:
+            raise ValueError("total_tokens must include input_tokens and output_tokens")
+        return self
+
+
+class EvaluationOutcome(BaseModel):
+    """一次 Evaluator 执行后持久化的完整结论与来源。
+
+    ``LoopController`` 只读取这个模型推进状态，不解析自由文本，也不允许 Evaluator
+    直接修改任务。``component_outcomes`` 保存 CompositeEvaluator 的子结果，恢复任务时
+    就不必重复执行已经完成的子 Evaluator；没有这份明细，进程中断后可能再次调用外部
+    或 AI 评价并产生不一致结果。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    evaluation_id: str = Field(min_length=1)
+    evaluator: EvaluatorRef
+    verdict: EvaluationVerdict
+    reason: str = Field(min_length=1)
+    instructions: str = ""
+    issues: tuple[EvaluationIssue, ...] = ()
+    scores: dict[str, float] = Field(default_factory=dict)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    progress_signature: str | None = None
+    candidate_revision: int = Field(ge=1)
+    model_name: str | None = None
+    prompt_version: str | None = None
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+    component_outcomes: tuple[EvaluationOutcome, ...] = ()
+    evaluated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_iteration_guidance(self) -> EvaluationOutcome:
+        """保证 ``ITERATE`` 至少给下一轮一项可执行依据。"""
+
+        if (
+            self.verdict is EvaluationVerdict.ITERATE
+            and not self.instructions.strip()
+            and not self.issues
+        ):
+            raise ValueError("iterate evaluation requires instructions or issues")
+        return self
+
+
+class ExhaustedAction(StrEnum):
+    """局部或根 Loop 预算耗尽后的受控处理方式。"""
+
+    FAIL = "fail"
+    NEEDS_HUMAN = "needs_human"
+    ACCEPT_LAST = "accept_last"
+
+
+class EvaluatorErrorAction(StrEnum):
+    """Evaluator 执行异常后的处理方式；本次不把它当作技术重试。"""
+
+    FAIL = "fail"
+    NEEDS_HUMAN = "needs_human"
+
+
+class ConvergencePolicy(BaseModel):
+    """声明一个 Node 或整个 Workflow 如何反复生成并评价 Candidate。
+
+    ``ConvergencePolicy`` 只描述质量循环，不改变 DAG，也不接受运行时跳转目标。
+    ``WorkflowStep.convergence`` 让当前 Node 自己重做，``TaskDefinition.convergence``
+    则由 ``WorkflowSupervisor`` 创建新的独立 Workflow Run。若没有该模型，人工、规则、
+    AI 与 External 的判断只能分别嵌入 Handler，无法共享预算、审计和恢复语义。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    evaluator: EvaluatorRef
+    # 主 Evaluator 返回 NEEDS_HUMAN，或耗尽/异常策略要求人工判断时，使用该引用生成
+    # ReviewRequest；它必须在 Catalog 中解析为 Human Evaluator。
+    escalation_evaluator: EvaluatorRef | None = None
+    # 是否把本层 Loop 上一轮生成的 IterationFeedback 提供给下一轮 Producer。默认 True
+    # 让 WorkflowAgent、Router/Subworkflow Agent 和普通 Handler 能按未接受原因继续改进；
+    # False 只关闭这条“生产侧投影”，不会删除 IterationRecord.feedback、
+    # LoopExecution.latest_feedback 或 EvaluationOutcome，也不会阻止 Evaluator 读取历史
+    # 反馈。Node 与 Workflow 各自使用自己的 ConvergencePolicy，因此一层关闭不会覆盖
+    # 另一层明确允许的反馈。
+    pass_feedback_to_producer: bool = True
+    # 必填且包含第一版 Candidate。定义作者必须主动决定上限，框架不猜默认轮数。
+    max_iterations: int = Field(ge=1)
+    max_elapsed_seconds: float | None = Field(default=None, gt=0)
+    max_model_tokens: int | None = Field(default=None, ge=1)
+    max_cost: Decimal | None = Field(default=None, gt=0)
+    no_progress_limit: int = Field(default=2, ge=1)
+    max_side_effect_level: SideEffectLevel = SideEffectLevel.READ
+    on_exhausted: ExhaustedAction = ExhaustedAction.NEEDS_HUMAN
+    on_evaluator_error: EvaluatorErrorAction = EvaluatorErrorAction.NEEDS_HUMAN
+
+    @model_validator(mode="after")
+    def validate_escalation_path(self) -> ConvergencePolicy:
+        """需要转人工的静态策略必须明确指定 Human Evaluator。"""
+
+        needs_human = (
+            self.on_exhausted is ExhaustedAction.NEEDS_HUMAN
+            or self.on_evaluator_error is EvaluatorErrorAction.NEEDS_HUMAN
+        )
+        if needs_human and self.escalation_evaluator is None:
+            raise ValueError(
+                "convergence policy that may escalate requires escalation_evaluator"
+            )
+        return self
+
+
+class LoopBudget(BaseModel):
+    """根任务对整棵嵌套 Loop 共用的安全上限。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_total_iterations: int = Field(default=64, ge=1)
+    max_elapsed_seconds: float | None = Field(default=None, gt=0)
+    max_model_tokens: int | None = Field(default=None, ge=1)
+    max_cost: Decimal | None = Field(default=None, gt=0)
+
+
+class LoopBudgetState(BaseModel):
+    """根任务持久化的实际 Loop 消耗和幂等预留。
+
+    Engine 在开始一轮前先把 ``loop_id:iteration_number`` 放进
+    ``iteration_reservations``，再增加 ``total_iterations``。即使进程随后崩溃，该轮也
+    会保守计入预算，不会因为重复恢复而突破上限。没有预留键，仅保存一个计数会让“已
+    扣预算但尚未执行”和“完全没有扣预算”在恢复时无法区分。
+    """
+
+    started_at: datetime = Field(default_factory=utc_now)
+    iteration_reservations: tuple[str, ...] = ()
+    total_iterations: int = Field(default=0, ge=0)
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_reservations(self) -> LoopBudgetState:
+        """保证每次计数都有唯一、可恢复的预留键。"""
+
+        if len(set(self.iteration_reservations)) != len(self.iteration_reservations):
+            raise ValueError("loop iteration reservation keys must be unique")
+        if self.total_iterations != len(self.iteration_reservations):
+            raise ValueError(
+                "total_iterations must equal the number of iteration reservations"
+            )
+        return self
+
+
+class LoopScope(StrEnum):
+    """Loop 重新执行当前 Node，还是创建新的完整 Workflow Run。"""
+
+    NODE = "node"
+    WORKFLOW = "workflow"
+
+
+class LoopStatus(StrEnum):
+    """``LoopExecution`` 的可恢复细粒度生命周期。"""
+
+    IDLE = "idle"
+    RUNNING_BODY = "running_body"
+    CANDIDATE_READY = "candidate_ready"
+    EVALUATING = "evaluating"
+    WAITING_EXTERNAL_EVALUATION = "waiting_external_evaluation"
+    WAITING_REVIEW = "waiting_review"
+    WAITING_CONFIRMATION = "waiting_confirmation"
+    ITERATING = "iterating"
+    ACCEPTED = "accepted"
+    FAILED = "failed"
+    EXHAUSTED = "exhausted"
+    CANCELLED = "cancelled"
+
+
+class IterationStatus(StrEnum):
+    """一条 ``IterationRecord`` 从 Body 开始到结束的状态。"""
+
+    RUNNING = "running"
+    CANDIDATE_READY = "candidate_ready"
+    EVALUATING = "evaluating"
+    WAITING_EXTERNAL_EVALUATION = "waiting_external_evaluation"
+    WAITING_REVIEW = "waiting_review"
+    WAITING_CONFIRMATION = "waiting_confirmation"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class IterationFeedback(BaseModel):
+    """上一版 Candidate 交给下一轮 Producer 的完整改进依据。
+
+    该模型替代旧 ``RevisionFeedback``。它不包含跳转目标，因为 Loop 的范围已经由
+    ``LoopScope`` 固定；``previous_candidate`` 与结构化问题一起持久化，保证多轮修改
+    不会因 Agent 消息裁剪而退回最初版本。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    loop_id: str = Field(min_length=1)
+    iteration_number: int = Field(ge=1)
+    candidate_revision: int = Field(ge=1)
+    reason: str = Field(min_length=1)
+    instructions: str = ""
+    issues: tuple[EvaluationIssue, ...] = ()
+    previous_candidate: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class ExternalEvaluationRequest(BaseModel):
+    """已发给 ExternalEvaluator、等待回调的不可变请求快照。
+
+    ``evaluation_id`` 与 ``candidate_revision`` 共同构成围栏。外部系统即使稍后重复回调，
+    Engine 也只能接受当前 Loop 正在等待的同一请求，不能把旧 Candidate 的结果写到新
+    一轮。该模型只定义核心服务接口，不假设 HTTP 鉴权或签名方式。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    evaluation_id: str = Field(min_length=1)
+    evaluator: EvaluatorRef
+    task_id: str = Field(min_length=1)
+    loop_id: str = Field(min_length=1)
+    scope: LoopScope
+    step_id: str | None = None
+    iteration_number: int = Field(ge=1)
+    candidate_revision: int = Field(ge=1)
+    candidate: dict[str, Any]
+    candidate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime = Field(default_factory=utc_now)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> ExternalEvaluationRequest:
+        """Node 请求必须指明 step，Workflow 请求则不能伪造 step。"""
+
+        if self.scope is LoopScope.NODE and self.step_id is None:
+            raise ValueError("node external evaluation request requires step_id")
+        if self.scope is LoopScope.WORKFLOW and self.step_id is not None:
+            raise ValueError("workflow external evaluation request must not have step_id")
+        return self
+
+
+class IterationRecord(BaseModel):
+    """一个质量 iteration 的 Candidate、评价和执行来源审计记录。"""
+
+    iteration_number: int = Field(ge=1)
+    candidate_revision: int = Field(default=0, ge=0)
+    status: IterationStatus = IterationStatus.RUNNING
+    body_execution_id: str | None = None
+    child_task_id: str | None = None
+    candidate: dict[str, Any] = Field(default_factory=dict)
+    candidate_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    evaluation: EvaluationOutcome | None = None
+    feedback: IterationFeedback | None = None
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+    started_at: datetime = Field(default_factory=utc_now)
+    completed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_execution_source(self) -> IterationRecord:
+        """同一轮不能同时声称由 Node Body 和 child Workflow Run 产生。"""
+
+        if self.body_execution_id is not None and self.child_task_id is not None:
+            raise ValueError(
+                "iteration record must not have both body_execution_id and child_task_id"
+            )
+        return self
+
+
+class LoopExecution(BaseModel):
+    """一个 Node Loop 或 Workflow Loop 的完整可恢复状态。
+
+    ``LoopExecution`` 是 ``LoopController``、Evaluator 和 Repository 之间的核心持久化
+    契约。Candidate 在接受前只保存在这里，不能写入正式输出；每个旧 iteration 也作为
+    ``IterationRecord`` 保留，而不是清空步骤再执行。缺少该模型会让进程恢复时不知道
+    正在等外部评价、等人工还是准备下一轮，并可能重复提交 Candidate 或外部操作。
+    """
+
+    loop_id: str = Field(default_factory=lambda: str(uuid4()))
+    scope: LoopScope
+    step_id: str | None = None
+    status: LoopStatus = LoopStatus.IDLE
+    current_iteration: int = Field(default=0, ge=0)
+    candidate_revision: int = Field(default=0, ge=0)
+    current_candidate: dict[str, Any] = Field(default_factory=dict)
+    candidate_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    accepted_candidate: dict[str, Any] = Field(default_factory=dict)
+    post_accept_confirmation_request: ConfirmationRequest | None = None
+    iterations: tuple[IterationRecord, ...] = ()
+    latest_feedback: IterationFeedback | None = None
+    evaluation_id: str | None = None
+    evaluation_lease_expires_at: datetime | None = None
+    evaluation_last_heartbeat_at: datetime | None = None
+    pending_external_request: ExternalEvaluationRequest | None = None
+    no_progress_count: int = Field(default=0, ge=0)
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+    # 非空表示当前 Loop 已因局部轮次、根预算、时间、token、cost 或无进展上限耗尽。
+    # Engine 转入 HumanEvaluator 后仍保留该原因，并据此拒绝 REVISE，避免人工回答绕过
+    # 已经生效的硬预算继续创建 iteration。若只把耗尽原因写进瞬时异常，进程恢复后便
+    # 无法区分“普通质量审核”和“最后结果裁决”，审计记录也会丢失真正的停止原因。
+    exhaustion_reason: str | None = None
+    # CompositeEvaluator 每完成一个子项就推进 cursor 并保存 partial_evaluations；崩溃恢复
+    # 后只执行剩余子项，已经完成的 Rule/AI/External 不会被重复调用。
+    evaluator_cursor: int = Field(default=0, ge=0)
+    partial_evaluations: tuple[EvaluationOutcome, ...] = ()
+    started_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    completed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> LoopExecution:
+        """Node Loop 必须绑定 step；Workflow Loop 不得伪造一个普通 step。"""
+
+        if self.scope is LoopScope.NODE and self.step_id is None:
+            raise ValueError("node loop requires step_id")
+        if self.scope is LoopScope.WORKFLOW and self.step_id is not None:
+            raise ValueError("workflow loop must not have step_id")
+        return self
 
 
 class StepAgentAction(StrEnum):
@@ -413,6 +837,9 @@ class WorkflowAgentMessage(BaseModel):
     step_id: str
     # 该消息产生时对应的步骤尝试次数；重试可与历史尝试区分。
     attempt: int = Field(ge=0)
+    # assistant 消息保存本次模型响应的标准用量；user 消息使用零值。Engine 据此把
+    # WorkflowAgent 的消耗计入根 LoopBudget，而无需重新解析 Provider 私有元数据。
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
     created_at: datetime = Field(default_factory=utc_now)
 
     @model_validator(mode="after")
@@ -845,7 +1272,7 @@ class InteractionKind(StrEnum):
     INPUT = "input"
     # 请求用户批准或拒绝已经生成的暂存结果或外部动作。
     CONFIRMATION = "confirmation"
-    # 请求用户接受当前候选 revision，或提交修改意见并沿静态 ReviewPolicy 回退。
+    # HumanEvaluator 请求用户接受、修改或拒绝当前 Candidate。
     REVIEW = "review"
     # 请求用户从 Router 持久化候选白名单中选择一个分支。
     SELECTION = "selection"
@@ -864,13 +1291,13 @@ class InteractionStatus(StrEnum):
 
 
 class WorkflowInteraction(BaseModel):
-    """任务步骤向外暴露的一项带稳定 ID 的跨轮交互记录。
+    """Task 或 Node 向外暴露的一项带稳定 ID 的跨轮交互记录。
 
     用户答案本身仍写入任务输入或步骤决策，不在本记录中复制可能敏感的原始值；首次
     成功回答只额外保存一个不可逆的规范化指纹，用于判断后续调用是否是完全相同的幂等
     重放。记录因此既能成为 API、Tool 与 UI 共享的展示/审计契约，又不会为了去重再保存
-    一份完整 `input_patch`。`id` 在一次 `StepExecution` 尝试中由 `WorkflowEngine`
-    确定性生成，重读历史快照不会改变。
+    一份完整 `input_patch`。普通交互的 `id` 在一次 `StepExecution` 尝试中确定生成；
+    Review 的 `id` 则由 Loop 和 Candidate revision 确定生成。
 
     如果没有 `resolved_response_fingerprint`，状态机只能知道交互已经解决，却无法区分
     “同一回答因并行 Tool Call 或网络重试再次到达”和“调用方试图用不同回答覆盖既有
@@ -881,8 +1308,13 @@ class WorkflowInteraction(BaseModel):
     id: str = Field(min_length=1)
     # 实际等待回答的任务 ID；树级展示时不得误用根任务 ID 代替它。
     task_id: str = Field(min_length=1)
-    # 在 task_id 所属定义中产生本次交互的步骤 ID。
-    step_id: str = Field(min_length=1)
+    # INPUT、SELECTION、普通 Node CONFIRMATION 以及 Node Review 所属步骤。Workflow
+    # Review 和 Workflow Candidate 接受后的 CONFIRMATION 都属于 Supervisor，没有普通
+    # StepExecution，因此必须为 None，不能伪造一个 result_step_id。
+    step_id: str | None = None
+    # REVIEW 或 Workflow 级 CONFIRMATION 所属 Loop；普通步骤交互保持为空。
+    loop_id: str | None = None
+    loop_scope: LoopScope | None = None
     # 决定调用方必须提供输入补丁、批准值还是候选 ID 的交互类别。
     kind: InteractionKind
     # 当前是否仍可回答；解决或取消后的记录保留用于审计。
@@ -927,14 +1359,44 @@ class WorkflowInteraction(BaseModel):
             raise ValueError(
                 "only a resolved workflow interaction may have a response fingerprint"
             )
+        if self.kind is InteractionKind.REVIEW:
+            if self.review_request is None:
+                raise ValueError("review interaction requires review_request")
+            if self.loop_id is None or self.loop_scope is None:
+                raise ValueError("review interaction requires loop_id and loop_scope")
+            if self.loop_scope is LoopScope.NODE and self.step_id is None:
+                raise ValueError("node review interaction requires step_id")
+            if self.loop_scope is LoopScope.WORKFLOW and self.step_id is not None:
+                raise ValueError("workflow review interaction must not have step_id")
+            return self
+        if (
+            self.kind is InteractionKind.CONFIRMATION
+            and self.confirmation_request is not None
+            and self.step_id is None
+        ):
+            # Workflow Convergence 的 Candidate 已经被 Evaluator 接受后，确认屏障属于
+            # ``CONVERGENCE_SUPERVISOR``，而 Supervisor 不执行 ``result_step_id`` 对应的
+            # Step。这里要求 Workflow Loop 身份，既能由 interaction_id 隔离 Candidate
+            # revision，也避免为了复用 Node 分支伪造一份不存在的 StepExecution。
+            if self.loop_id is None or self.loop_scope is not LoopScope.WORKFLOW:
+                raise ValueError(
+                    "workflow confirmation interaction requires workflow loop identity"
+                )
+            return self
+        if self.step_id is None:
+            raise ValueError(
+                "input, selection, or node confirmation interaction requires step_id"
+            )
+        if self.loop_id is not None or self.loop_scope is not None:
+            raise ValueError(
+                "only review or workflow confirmation may declare loop identity"
+            )
         if self.kind is InteractionKind.INPUT and self.input_request is not None:
             return self
         if (
             self.kind is InteractionKind.CONFIRMATION
             and self.confirmation_request is not None
         ):
-            return self
-        if self.kind is InteractionKind.REVIEW and self.review_request is not None:
             return self
         if (
             self.kind is InteractionKind.SELECTION
@@ -1030,33 +1492,77 @@ class WorkflowTaskFocus(BaseModel):
 
 
 def workflow_interaction_id(
-    *, task_id: str, step_id: str, kind: InteractionKind, attempt: int, ordinal: int = 0
+    *,
+    task_id: str,
+    kind: InteractionKind,
+    step_id: str | None = None,
+    attempt: int | None = None,
+    loop_id: str | None = None,
+    loop_scope: LoopScope | None = None,
+    candidate_revision: int | None = None,
+    ordinal: int = 0,
 ) -> str:
-    """生成可从旧快照重建的稳定交互 ID。
+    """为普通步骤交互或 Human Review 生成稳定 UUIDv5。
 
-    UUIDv5 不依赖进程内随机数，因此历史任务在升级后第一次被读取时即使尚未把
-    交互镜像写回 JSON payload，调用方看到的 ID 与下一轮提交时解析到的 ID 也一致。
+    Review 以及 Workflow Candidate 接受后的 Confirmation 都以
+    ``loop_id + loop_scope + candidate_revision`` 为身份，因此 Workflow Convergence
+    即使没有 ``step_id`` 也能创建交互；普通交互仍以步骤和 attempt 为身份。两类参数
+    不能混用，否则不同生命周期可能生成看似合法但含义冲突的 ID。
     """
 
+    loop_interaction = kind is InteractionKind.REVIEW or (
+        kind is InteractionKind.CONFIRMATION and step_id is None
+    )
+    if loop_interaction:
+        if loop_id is None or loop_scope is None or candidate_revision is None:
+            raise ValueError(
+                "loop interaction id requires loop_id, loop_scope and candidate_revision"
+            )
+        if candidate_revision < 1:
+            raise ValueError("candidate_revision must be positive")
+        if kind is InteractionKind.CONFIRMATION and loop_scope is not LoopScope.WORKFLOW:
+            raise ValueError(
+                "task-level confirmation interaction requires workflow loop scope"
+            )
+        identity = (
+            f"loop:{loop_scope.value}:{loop_id}:candidate:{candidate_revision}"
+        )
+    else:
+        if step_id is None or attempt is None:
+            raise ValueError("non-review interaction id requires step_id and attempt")
+        if attempt < 0:
+            raise ValueError("attempt must not be negative")
+        if loop_id is not None or loop_scope is not None or candidate_revision is not None:
+            raise ValueError("non-review interaction id must not declare loop identity")
+        identity = f"step:{step_id}:attempt:{attempt}"
     return str(
         uuid5(
             NAMESPACE_URL,
-            f"business-workflow:{task_id}:{step_id}:{kind.value}:{attempt}:{ordinal}",
+            f"business-workflow:{task_id}:{kind.value}:{identity}:{ordinal}",
         )
     )
 
 
-def workflow_step_idempotency_key(*, task_id: str, step_id: str) -> str:
-    """为一个持久化步骤生成跨执行尝试不变的幂等键。
+def workflow_step_idempotency_key(
+    *, task_id: str, step_id: str, iteration_number: int
+) -> str:
+    """为一个 Node 的一个质量 iteration 生成跨技术尝试不变的幂等键。
 
     ``WorkflowEngine`` 会在首次调度前把这个键写入 ``StepExecution``，并在每次调用
-    Handler 时原样传入。
-    该键是外部写操作的去重边界：Handler 应将其传给支持 idempotency key 的 API，或
-    用它作为自身事务/outbox 去重记录的唯一键。它不替代外部系统的原子去重实现。
+    Handler 时原样传入。同一 iteration 的技术重投继续使用同一个键；Evaluator 要求
+    ITERATE 后使用新的 iteration_number，从而允许作者明确放宽 SideEffectLevel 后执行
+    新一轮外部操作。它不替代外部系统的原子去重实现。
     """
 
+    if iteration_number < 1:
+        raise ValueError("iteration_number must be positive")
+
     return str(
-        uuid5(NAMESPACE_URL, f"business-workflow-idempotency:{task_id}:{step_id}")
+        uuid5(
+            NAMESPACE_URL,
+            "business-workflow-idempotency:"
+            f"{task_id}:{step_id}:iteration:{iteration_number}",
+        )
     )
 
 
@@ -1146,9 +1652,9 @@ class WorkflowStep(BaseModel):
     # 控制普通 Skill 是否在 Handler 前经过 WorkflowAgent。DISABLED 节点没有
     # StepAgentDecision，也不会创建 Agent 消息，但仍保留完整工作流执行边界。
     agent_mode: StepAgentMode = StepAgentMode.REQUIRED
-    # 可选的受控反馈策略。只有普通 Skill 可以生成 ReviewRequest；策略固定回退目标
-    # 和次数上限，运行时不得从 Handler 输出或用户回答中接受任意步骤 ID。
-    review_policy: ReviewPolicy | None = None
+    # 可选的 Node Convergence 策略。Skill、Subworkflow 和 Router 都可以产生 Candidate；
+    # 配置后 Candidate 先由 Evaluator 接受，才会提交到正式输出并解锁后续节点。
+    convergence: ConvergencePolicy | None = None
 
     @model_validator(mode="after")
     def validate_target(self) -> WorkflowStep:
@@ -1185,10 +1691,6 @@ class WorkflowStep(BaseModel):
             # DISABLED 节点没有 StepAgentDecision，不能伪造一个 SKIP 决定。确定性的
             # 条件分支应由 Router 或独立节点表达，而不是复用 LLM 专属的 allow_skip。
             raise ValueError("direct workflow steps may not allow agent skip")
-        if self.review_policy is not None and self.kind is not WorkflowStepKind.SKILL:
-            # Router 与 Subworkflow 拥有独立选择和 child 生命周期；允许 Review 直接
-            # 重置它们会产生无法安全解绑的候选或子任务。第一版仅允许普通 Skill。
-            raise ValueError("only skill workflow steps may declare review_policy")
         return self
 
 
@@ -1250,6 +1752,15 @@ class TaskDefinition(BaseModel):
     input_model: type[BaseModel]
     # 按声明顺序保存的完整 DAG 节点集合；依赖和环由 validate_graph 在加载期校验。
     steps: tuple[WorkflowStep, ...] = ()
+    # Workflow Convergence 的静态策略。为空时 TaskInstance 直接执行一次 DAG；非空时
+    # 对外 TaskInstance 成为 Supervisor，每轮由独立 Workflow Run 执行这份 DAG。
+    convergence: ConvergencePolicy | None = None
+    # 配置 Workflow Convergence 时，唯一正式 Candidate 来自这个终点 Step。
+    result_step_id: str | None = None
+    # result_step_id 输出必须满足的 Pydantic 契约。Evaluator 只能看到校验后的投影。
+    result_model: type[BaseModel] | None = None
+    # 根任务的全部 Node/Workflow Loop 共用该预算；子任务不另起一份独立总预算。
+    loop_budget: LoopBudget = Field(default_factory=LoopBudget)
 
     @field_validator("input_model")
     @classmethod
@@ -1261,6 +1772,17 @@ class TaskDefinition(BaseModel):
             contract_name="task",
             reserved_properties=frozenset({"__workflow_parent__"}),
         )
+
+    @field_validator("result_model")
+    @classmethod
+    def validate_result_model(
+        cls, result_model: type[BaseModel] | None
+    ) -> type[BaseModel] | None:
+        """Workflow 正式结果存在时，要求它使用 JSON object Model。"""
+
+        if result_model is None:
+            return None
+        return _validate_object_input_model(result_model, contract_name="task result")
 
     def input_json_schema(self) -> dict[str, Any]:
         """生成供父 ``WorkflowAgent`` 准备 subworkflow handoff 的 JSON Schema。"""
@@ -1277,6 +1799,21 @@ class TaskDefinition(BaseModel):
 
         validated = self.input_model.model_validate(value)
         return validated.model_dump(mode="json", exclude_unset=True)
+
+    def result_json_schema(self) -> dict[str, Any]:
+        """返回 Workflow Convergence 正式结果的 JSON Schema。"""
+
+        if self.result_model is None:
+            raise ValueError("task definition has no result_model")
+        return self.result_model.model_json_schema()
+
+    def normalize_result(self, value: dict[str, Any]) -> dict[str, Any]:
+        """在调用 Evaluator 前校验并规范化 Workflow 的唯一正式 Candidate。"""
+
+        if self.result_model is None:
+            raise ValueError("task definition has no result_model")
+        validated = self.result_model.model_validate(value)
+        return validated.model_dump(mode="json")
 
     @model_validator(mode="after")
     def validate_graph(self) -> TaskDefinition:
@@ -1322,99 +1859,29 @@ class TaskDefinition(BaseModel):
         for step_id in ids:
             visit(step_id)
 
-        # Review 的反馈边不加入 depends_on，因此基础图仍保持 DAG。这里额外验证每条
-        # 反馈只指向当前步骤自身或其静态祖先；若允许跳到任意无关节点，回退时就无法
-        # 确定哪些完成输出依赖旧结果，也无法保证重新调度后仍能到达 Review 步骤。
-        ancestors: dict[str, set[str]] = {}
-
-        def collect_ancestors(step_id: str) -> set[str]:
-            cached = ancestors.get(step_id)
-            if cached is not None:
-                return cached
-            result: set[str] = set()
-            for dependency in dependencies[step_id]:
-                result.add(dependency)
-                result.update(collect_ancestors(dependency))
-            ancestors[step_id] = result
-            return result
-
-        for step in self.steps:
-            policy = step.review_policy
-            if policy is None:
-                continue
-            target = policy.revise_to_step_id
-            if target not in known:
+        if self.convergence is None:
+            if self.result_step_id is not None or self.result_model is not None:
                 raise ValueError(
-                    f"step {step.id!r} review target is unknown: {target!r}"
+                    "result_step_id and result_model require workflow convergence"
                 )
-            if target != step.id and target not in collect_ancestors(step.id):
-                raise ValueError(
-                    f"step {step.id!r} review target must be itself or an ancestor: "
-                    f"{target!r}"
-                )
+            return self
+
+        if self.result_step_id is None or self.result_model is None:
+            raise ValueError(
+                "workflow convergence requires result_step_id and result_model"
+            )
+        result_step = next(
+            (step for step in self.steps if step.id == self.result_step_id), None
+        )
+        if result_step is None:
+            raise ValueError(
+                f"workflow result_step_id is unknown: {self.result_step_id!r}"
+            )
+        if any(self.result_step_id in step.depends_on for step in self.steps):
+            raise ValueError("workflow result_step_id must identify a terminal step")
+        if result_step.allow_skip:
+            raise ValueError("workflow result step must not allow skip")
         return self
-
-    def feedback_region_step_ids(self, source_step_id: str) -> tuple[str, ...]:
-        """返回一次 revise 可能重新执行的全部步骤 ID。
-
-        运行时会失效反馈目标及其全部后代，但 ``source_step_id`` 的严格后代在 Review
-        被接受前不可能开始，因此它们不属于“已经执行后会被重放”的危险区间。真正需要
-        在装配期检查副作用的集合是：
-
-        ``反馈目标的 descendants - Review 步骤的 strict descendants``。
-
-        这个定义除了覆盖反馈目标到 Review 的直接路径，也覆盖从目标分叉出去、可能与
-        Review 并行完成的旁路。若只检查两者之间的祖先路径，旁路写操作可能已经提交，
-        revise 后却被清空状态并再次执行；若把 Review 之后的所有正常提交步骤也算进来，
-        又会错误禁止“先 Review、接受后再写库”的安全工作流。
-        """
-
-        by_id = {step.id: step for step in self.steps}
-        source = by_id[source_step_id]
-        if source.review_policy is None:
-            raise ValueError(f"step {source_step_id!r} has no review_policy")
-        target_id = source.review_policy.revise_to_step_id
-
-        reverse_dependencies: dict[str, list[str]] = {
-            step.id: [] for step in self.steps
-        }
-        for step in self.steps:
-            for dependency in step.depends_on:
-                reverse_dependencies[dependency].append(step.id)
-        def descendants_of(step_id: str) -> set[str]:
-            """收集包含起点自身的传递后代集合。"""
-
-            result: set[str] = set()
-            pending_descendants = [step_id]
-            while pending_descendants:
-                current = pending_descendants.pop()
-                if current in result:
-                    continue
-                result.add(current)
-                pending_descendants.extend(reverse_dependencies[current])
-            return result
-
-        descendants_of_target = descendants_of(target_id)
-        strict_descendants_of_source = descendants_of(source_step_id) - {
-            source_step_id
-        }
-        region = descendants_of_target - strict_descendants_of_source
-        return tuple(step.id for step in self.steps if step.id in region)
-
-    def descendant_step_ids(self, step_id: str) -> tuple[str, ...]:
-        """按定义顺序返回指定步骤及其全部传递后代，供运行时失效旧输出。"""
-
-        descendants = {step_id}
-        changed = True
-        while changed:
-            changed = False
-            for step in self.steps:
-                if step.id in descendants:
-                    continue
-                if any(dependency in descendants for dependency in step.depends_on):
-                    descendants.add(step.id)
-                    changed = True
-        return tuple(step.id for step in self.steps if step.id in descendants)
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -1437,6 +1904,11 @@ class StepExecution(BaseModel):
     attempts: int = 0
     # 最近一次成功返回的暂存输出；确认、输入补充或子工作流完成前也可能尚未投影。
     output: dict[str, Any] = Field(default_factory=dict)
+    # 本步骤已经提交到任务快照的模型 token 与费用。普通 Step 没有 LoopExecution 可供
+    # 保存 usage，WORKFLOW_RUN 的 Supervisor 又必须在重启和 CAS 重投后确定性汇总整轮
+    # 消耗，因此不能只在某次 advance() 的局部变量中累加。Node Convergence 的逐轮明细
+    # 仍以 LoopExecution/IterationRecord 为准；该字段保存步骤级已提交总量，便于统一读取。
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
     # 最近一次 LLM 预处理的受控决定；重试写操作时可复用这份已审计的参数而非重新猜测。
     agent_decision: (
         StepAgentDecision | RouterAgentDecision | SubworkflowAgentDecision | None
@@ -1446,17 +1918,9 @@ class StepExecution(BaseModel):
     input_requests: tuple[InputRequest, ...] = ()
     # WAITING_CONFIRMATION 时唯一待批准的请求；得到结果后会被清空。
     confirmation_request: ConfirmationRequest | None = None
-    # WAITING_REVIEW 时唯一待审阅的候选请求；接受或回退后会被清空。
-    review_request: ReviewRequest | None = None
-    # 当前步骤已经向用户展示过的候选版本号。每次 Handler 返回新的 ReviewRequest 时
-    # 单调递增，用户必须在 ReviewResponse 中回传同一个值。
-    review_revision: int = Field(default=0, ge=0)
-    # 当前 ReviewPolicy 已消费的 revise 次数；accept 不增加。该计数用于执行
-    # max_revisions 上限，并在回退重置步骤状态时保留。
-    revision_count: int = Field(default=0, ge=0)
-    # 最近一次把执行重新导向当前步骤的修改意见。Engine 会把它显式注入 Handler 和
-    # WorkflowAgent；它不是客户事实，因此不进入 TaskInstance.input_data。
-    revision_feedback: RevisionFeedback | None = None
+    # 配置 WorkflowStep.convergence 时保存 Node Loop 的全部状态。Human Review 请求
+    # 统一放在 WorkflowInteraction，Candidate、评价和反馈统一放在该 LoopExecution。
+    loop: LoopExecution | None = None
     # ROUTER 运行后的完整筛选、建议和最终选择快照，恢复时不得重新猜测历史决定。
     router_decision: RouterDecision | None = None
     # WAITING_SELECTION 时面向用户的候选展示请求；选择完成后通常不再保留。
@@ -1473,7 +1937,8 @@ class StepExecution(BaseModel):
     error: str | None = None
     # 当前或最近一次执行 lease 的随机围栏标识，用于拒绝失租 worker 的晚到结果。
     execution_id: str | None = None
-    # 同一 task/step 跨重试保持不变的外部写去重键，应传递给支持幂等的提供方。
+    # 同一 task/step/iteration 跨技术重投保持不变的外部写去重键；质量迭代开始新一轮
+    # 时会生成新键，让显式允许的外部操作可以再次发生。
     idempotency_key: str | None = None
     # 当前执行 lease 的 UTC 截止时间；超过后其他推进可将失联步骤恢复为失败。
     lease_expires_at: datetime | None = None
@@ -1507,6 +1972,9 @@ class TaskInstance(BaseModel):
     task_name: str = Field(min_length=1)
     # 启动时冻结的定义版本；恢复必须使用它而非同名最新版本。
     definition_version: str = Field(min_length=1)
+    # 当前实例是普通 DAG、Workflow Convergence 的逻辑 Supervisor，还是 Supervisor
+    # 管理的一轮独立 DAG Run。
+    execution_kind: TaskExecutionKind = TaskExecutionKind.DIRECT
     # 任务的租户/资源所有者；Repository 的每次读写都必须用它隔离数据。
     owner_id: str = Field(min_length=1)
     # 可选的领域主体标识，例如客户或订单，用于业务筛选而非 DAG 调度。
@@ -1518,6 +1986,12 @@ class TaskInstance(BaseModel):
     # 创建该 child ``TaskInstance`` 的父 ``WorkflowStep`` ID；与 parent_task_id 同时存在时
     # 才构成受管调用边。
     parent_step_id: str | None = None
+    # WORKFLOW_RUN 所属 Supervisor。它不是业务 Subworkflow 父子边，因此不会增加 depth。
+    supervisor_task_id: str | None = None
+    # WORKFLOW_RUN 在所属 Supervisor 中的质量轮次，从 1 开始。
+    workflow_iteration: int | None = Field(default=None, ge=1)
+    # 当前 child 是父 Node Loop 的哪一轮创建的；普通非循环 Subworkflow 可以为空。
+    parent_iteration: int | None = Field(default=None, ge=1)
     # 整棵受管 ``TaskInstance`` 树的根 ID；根任务等于自身，便于跨层查询和传播限制。
     root_task_id: str | None = None
     # 相对根任务的层级，根为 0；用于子工作流深度限制和树形诊断。
@@ -1528,14 +2002,24 @@ class TaskInstance(BaseModel):
     input_data: dict[str, Any] = Field(default_factory=dict)
     # 已成功完成步骤按步骤 ID 投影出的稳定输出，不包含仅暂存或失败步骤的结果。
     output_data: dict[str, Any] = Field(default_factory=dict)
+    # Workflow 对外公开的正式结果。Supervisor 只在 Candidate 评价和可选确认都通过后写入；
+    # 它与 WORKFLOW_RUN 内部的 output_data 分开，父 Subworkflow 不需要看到整张内部 DAG。
+    result_data: dict[str, Any] = Field(default_factory=dict)
+    # Workflow Candidate 被 Evaluator 接受后仍需确认时，Supervisor 在这里保存确认屏障。
+    result_confirmation_request: ConfirmationRequest | None = None
+    # 只有 CONVERGENCE_SUPERVISOR 保存 Workflow Scope 的 LoopExecution。
+    workflow_loop: LoopExecution | None = None
+    # WORKFLOW_RUN 接收上一轮 Workflow Candidate 的改进意见；第一轮为空。
+    workflow_feedback: IterationFeedback | None = None
+    # 只在整棵任务树根实例保存共享预算状态，所有 child 和 Workflow Run 通过
+    # root_task_id 定位并原子更新它。
+    loop_budget_state: LoopBudgetState | None = None
     # 当前 TaskInstance 专属 Agent 的有限消息历史；父子任务不共享此字段。
     agent_messages: tuple[WorkflowAgentMessage, ...] = ()
     # 每个声明步骤的运行时快照，键必须等于 WorkflowStep.id。
     steps: dict[str, StepExecution] = Field(default_factory=dict)
     # 全部跨轮交互审计记录，键等于交互 ID；已解决/取消记录也必须保留。
     interactions: dict[str, WorkflowInteraction] = Field(default_factory=dict)
-    # 每次 Review revise 的业务审计索引，记录反馈、回退目标和被替换的旧输出。
-    revision_history: tuple[WorkflowRevisionRecord, ...] = ()
     # 当前仍待答交互的按时间排序缓存投影，仅供读取展示，不能作为提交来源修改。
     pending_interactions: tuple[WorkflowInteraction, ...] = ()
     # 当前所有 WAITING_INPUT 步骤的去重请求视图，仅供展示，不保存用户答案。
@@ -1554,15 +2038,41 @@ class TaskInstance(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
     @model_validator(mode="after")
-    def normalize_lineage(self) -> TaskInstance:
-        """补齐旧快照缺失的根任务 ID，并拒绝无父任务的父步骤引用。"""
+    def validate_execution_identity(self) -> TaskInstance:
+        """校验 Subworkflow 边与 Supervisor/Run 边没有混用。"""
 
-        if self.parent_step_id is not None and self.parent_task_id is None:
-            raise ValueError("parent_step_id requires parent_task_id")
+        if (self.parent_task_id is None) != (self.parent_step_id is None):
+            raise ValueError("parent_task_id and parent_step_id must appear together")
+        if self.parent_iteration is not None and self.parent_task_id is None:
+            raise ValueError("parent_iteration requires a parent task relationship")
         if self.root_task_id is None:
-            # 历史快照没有树字段时，将它们视为独立根任务；旧的 parent_task_id 只是
-            # 业务关联，并不一定是由 Subworkflow 节点创建的调用边。
+            # 构造根任务时省略 root_task_id 是正常便捷写法；持久化前在这里固定为自身。
             self.root_task_id = self.id
+        if self.execution_kind is TaskExecutionKind.WORKFLOW_RUN:
+            if self.supervisor_task_id is None or self.workflow_iteration is None:
+                raise ValueError(
+                    "workflow run requires supervisor_task_id and workflow_iteration"
+                )
+            if self.workflow_loop is not None:
+                raise ValueError("workflow run must not own workflow_loop")
+            if self.parent_task_id is not None:
+                raise ValueError(
+                    "workflow run uses supervisor relationship, not parent task relationship"
+                )
+        else:
+            if self.supervisor_task_id is not None or self.workflow_iteration is not None:
+                raise ValueError(
+                    "only workflow run may declare supervisor relationship"
+                )
+            if self.workflow_feedback is not None:
+                raise ValueError("only workflow run may carry workflow_feedback")
+        if self.execution_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR:
+            if self.workflow_loop is None:
+                raise ValueError("convergence supervisor requires workflow_loop")
+            if self.steps:
+                raise ValueError("convergence supervisor must not execute workflow steps")
+        elif self.workflow_loop is not None:
+            raise ValueError("only convergence supervisor may own workflow_loop")
         return self
 
     @classmethod
@@ -1580,6 +2090,11 @@ class TaskInstance(BaseModel):
         depth: int = 0,
         input_data: dict[str, Any] | None = None,
         task_id: str | None = None,
+        execution_kind: TaskExecutionKind | None = None,
+        supervisor_task_id: str | None = None,
+        workflow_iteration: int | None = None,
+        parent_iteration: int | None = None,
+        workflow_feedback: IterationFeedback | None = None,
     ) -> TaskInstance:
         """依据已验证 ``TaskDefinition`` 创建尚未执行的 ``READY`` ``TaskInstance``。
 
@@ -1592,45 +2107,151 @@ class TaskInstance(BaseModel):
         """
 
         resolved_task_id = task_id or str(uuid4())
+        resolved_kind = execution_kind or (
+            TaskExecutionKind.CONVERGENCE_SUPERVISOR
+            if definition.convergence is not None
+            else TaskExecutionKind.DIRECT
+        )
+        if (
+            definition.convergence is None
+            and resolved_kind is not TaskExecutionKind.DIRECT
+        ):
+            raise ValueError(
+                "task without workflow convergence must use direct execution"
+            )
+        if (
+            definition.convergence is not None
+            and resolved_kind is TaskExecutionKind.DIRECT
+        ):
+            raise ValueError(
+                "task with workflow convergence must use supervisor or workflow run"
+            )
         normalized_input = definition.normalize_input(input_data or {})
+        resolved_root_task_id = root_task_id or resolved_task_id
+        owns_root_budget = (
+            resolved_root_task_id == resolved_task_id
+            and supervisor_task_id is None
+        )
         return cls(
             id=resolved_task_id,
             workflow_namespace=definition.workflow_namespace,
             task_domain=task_domain,
             task_name=definition.name,
             definition_version=definition.version,
+            execution_kind=resolved_kind,
             owner_id=owner_id,
             subject_id=subject_id,
             thread_id=thread_id,
             parent_task_id=parent_task_id,
             parent_step_id=parent_step_id,
-            root_task_id=root_task_id or resolved_task_id,
+            supervisor_task_id=supervisor_task_id,
+            workflow_iteration=workflow_iteration,
+            parent_iteration=parent_iteration,
+            root_task_id=resolved_root_task_id,
             depth=depth,
             input_data=normalized_input,
-            steps={step.id: StepExecution() for step in definition.steps},
+            steps=(
+                {}
+                if resolved_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR
+                else {step.id: StepExecution() for step in definition.steps}
+            ),
+            workflow_loop=(
+                LoopExecution(scope=LoopScope.WORKFLOW)
+                if resolved_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR
+                else None
+            ),
+            workflow_feedback=workflow_feedback,
+            loop_budget_state=(LoopBudgetState() if owns_root_budget else None),
         )
 
 
-class SkillExecutionResult(BaseModel):
-    """Skill Handler 单次尝试执行后返回给 ``WorkflowEngine`` 的结构化结果。
+class EvaluationContext(BaseModel):
+    """Evaluator 每次运行时获得的只读 Candidate 与任务快照。
 
-    ``output`` 总会先写入 ``StepExecution`` 的暂存输出。存在 ``input_requests`` 时，
-    ``WorkflowEngine`` 让 ``StepExecution``
-    等待补充输入；否则存在 ``confirmation_request`` 时等待人工批准；否则存在
-    ``review_request`` 时等待用户接受或修改；三者都没有时才完成步骤并投影输出到
-    任务级 ``output_data``。Handler 不应同时返回多种屏障，Engine 按上述顺序处理。
+    该模型把 Evaluator 所需数据收在一个窄接口中，不把 ``WorkflowEngine``、Repository
+    或状态迁移方法交给 Evaluator。这样 Rule、AI、Human、External 和 Composite 都只能
+    返回 ``EvaluationOutcome``，不能自行提交输出或改变 Loop。如果没有这个边界，某个
+    Evaluator 可以绕过 Candidate revision 围栏，直接改动活跃任务。
     """
 
-    # Handler 已计算出的结果；即使随后等待输入或确认，也先作为步骤暂存 output 保存。
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    task: TaskInstance
+    step: WorkflowStep | None = None
+    loop: LoopExecution
+    candidate: dict[str, Any]
+    candidate_revision: int = Field(ge=1)
+    iteration_feedback: IterationFeedback | None = None
+    input_data: dict[str, Any] = Field(default_factory=dict)
+    dependency_outputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    evaluation_id: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> EvaluationContext:
+        """Node Evaluation 必须有 step，Workflow Evaluation 必须没有 step。"""
+
+        if self.loop.scope is LoopScope.NODE and self.step is None:
+            raise ValueError("node evaluation context requires step")
+        if self.loop.scope is LoopScope.WORKFLOW and self.step is not None:
+            raise ValueError("workflow evaluation context must not have step")
+        if self.candidate_revision != self.loop.candidate_revision:
+            raise ValueError(
+                "evaluation context candidate_revision must match loop candidate_revision"
+            )
+        return self
+
+
+class SkillExecutionResult(BaseModel):
+    """Skill Handler 正常返回分支的共同基类。
+
+    Handler 只能返回 ``SkillNeedsInput`` 或 ``SkillCandidate``，失败继续通过抛异常表达。
+    旧的多个可空字段存在隐含优先级，Handler 同时填入 Input、Confirmation 和 Review 时
+    Engine 只能猜应走哪条路；使用明确子类后，每次成功返回只有一种语义。该基类保留
+    ``isinstance`` 边界，便于 SkillRegistry 拒绝普通 dict 或其它任意对象。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # Handler 内部若自行调用模型，应通过该字段显式报告用量；框架看不到的调用不会猜测。
+    usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
+
+    @model_validator(mode="after")
+    def reject_direct_base_instance(self) -> SkillExecutionResult:
+        """禁止直接实例化没有明确分支语义的基类。"""
+
+        if type(self) is SkillExecutionResult:
+            raise ValueError(
+                "use SkillNeedsInput or SkillCandidate instead of SkillExecutionResult"
+            )
+        return self
+
+
+class SkillNeedsInput(SkillExecutionResult):
+    """当前 iteration 缺少业务事实，回答后继续同一 iteration。
+
+    ``continuation_state`` 保存 Handler 已经计算、但尚不能作为正式 Candidate 提交的中间
+    状态。Engine 会把它暂存在 ``StepExecution.output``，不会投影到
+    ``TaskInstance.output_data``；用户回答后，同一个 Handler 可以继续读取它。若没有
+    这个字段，多轮 Input 每次都只能从头计算，像“先补 a、再补 b”的流程也可能丢掉已
+    经确认的 a 或并发合并基准。
+    """
+
+    kind: Literal["needs_input"] = "needs_input"
+    requests: tuple[InputRequest, ...] = Field(min_length=1)
+    continuation_state: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkillCandidate(SkillExecutionResult):
+    """Handler 已经产生一版 Candidate，等待评价或直接提交。
+
+    ``post_accept_confirmation_request`` 不会在 Handler 返回后立刻展示。配置
+    Convergence 时，Engine 必须先让 Evaluator 接受 Candidate，再创建 Confirmation
+    交互；拒绝确认仍使步骤失败，不会启动新的质量 iteration。
+    """
+
+    kind: Literal["candidate"] = "candidate"
     output: dict[str, Any] = Field(default_factory=dict)
-    # 非空时要求 ``WorkflowEngine`` 进入 WAITING_INPUT，并为每项请求创建可持久化交互。
-    input_requests: tuple[InputRequest, ...] = ()
-    # input_requests 为空且本字段非空时，要求 ``WorkflowEngine`` 进入
-    # WAITING_CONFIRMATION。
-    confirmation_request: ConfirmationRequest | None = None
-    # input_requests 与 confirmation_request 均为空且本字段非空时，要求 Engine
-    # 检查当前 WorkflowStep.review_policy 后进入 WAITING_REVIEW。
-    review_request: ReviewRequest | None = None
+    post_accept_confirmation_request: ConfirmationRequest | None = None
 
 
 class SkillExecutionContext(BaseModel):
@@ -1639,8 +2260,8 @@ class SkillExecutionContext(BaseModel):
     当前模型本身不是冻结对象，但 Handler 应将其视为只读输入：``WorkflowEngine``
     在调度前为
     ``task``、``input_data`` 和 ``dependency_outputs`` 创建深拷贝，直接修改这些值
-    不会写回持久化任务。Handler 必须通过 ``SkillExecutionResult`` 表达新的输出、
-    补充输入请求或确认屏障。
+    不会写回持久化任务。Handler 必须通过 ``SkillNeedsInput`` 或 ``SkillCandidate``
+    表达正常返回；失败仍通过异常交给 Engine 现有失败逻辑。
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -1657,11 +2278,16 @@ class SkillExecutionContext(BaseModel):
     prepared_input: dict[str, Any] = Field(default_factory=dict)
     # 生成 prepared_input 的完整受控决定，供 Handler 解释业务理由但不得绕过 Engine 状态机。
     agent_decision: StepAgentDecision | None = None
-    # 当前步骤因受控反馈边重新执行时的最新修改意见；首次执行时为 None。
-    revision_feedback: RevisionFeedback | None = None
+    # 当前 Producer 获准看到的最近一层改进意见。Node 反馈比外层 Workflow 反馈更具体，
+    # 因此在两者都允许传递时优先使用 Node；首次 iteration、没有反馈或对应
+    # ConvergencePolicy.pass_feedback_to_producer=False 时可以为 None。它不进入
+    # TaskInstance.input_data，因为评价意见不是客户业务事实。
+    iteration_feedback: IterationFeedback | None = None
+    # 质量 iteration 编号与技术 attempts 分开；Input 回答后重做 Handler 仍保持同一编号。
+    iteration_number: int = Field(default=1, ge=1)
     # 本次 lease 的随机执行标识，供日志、effect ledger 和执行结果围栏关联。
     execution_id: str = ""
-    # 同一 task/step 稳定的去重键，外部写操作应使用它抵御重试或重复投递。
+    # 同一 task/step/iteration 稳定的去重键，外部写操作应使用它抵御技术重投。
     idempotency_key: str = ""
     # 本次调用可用的 effect 账本门面；它是连接 Repository 的运行时 capability，不是
     # 可持久化业务数据。``exclude=True`` 只保证 ``model_dump()`` 等序列化投影不展示

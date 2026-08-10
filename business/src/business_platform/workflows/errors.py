@@ -5,6 +5,8 @@
 逻辑，避免各层因导入具体实现而产生循环依赖。
 """
 
+from typing import Any
+
 
 class WorkflowStateError(RuntimeError):
     """调用方请求了与当前持久化状态不兼容的状态迁移时抛出。
@@ -26,7 +28,16 @@ class WorkflowAgentProtocolError(ValueError):
     如果没有独立异常类型，执行器只能把模型格式错误、用户交互冲突和 Handler 业务异常
     都归为普通 ``ValueError``，既无法采用正确重试策略，也无法向日志和客户端说明真实
     失败边界。
+
+    ``usage`` 只在模型已经返回过响应、但全部响应都未通过 Tool 协议时携带累计
+    ``ExecutionUsage``。本模块不导入 ``models.py``，避免异常层反向形成循环依赖；
+    ``WorkflowEngine`` 会在使用前再次检查对象类型。没有响应的本地校验错误保持为
+    ``None``。
     """
+
+    def __init__(self, message: str, *, usage: Any | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 class WorkflowAgentPreparationTimeoutError(TimeoutError):
@@ -56,6 +67,7 @@ class WorkflowAgentPreparationTimeoutError(TimeoutError):
         maximum_protocol_attempts: int,
         timeout_seconds: float,
         consecutive_tool_json_errors: int,
+        usage: Any | None = None,
     ) -> None:
         super().__init__(message)
         self.last_protocol_error = last_protocol_error
@@ -63,3 +75,6 @@ class WorkflowAgentPreparationTimeoutError(TimeoutError):
         self.maximum_protocol_attempts = maximum_protocol_attempts
         self.timeout_seconds = timeout_seconds
         self.consecutive_tool_json_errors = consecutive_tool_json_errors
+        # 超时前已经完整返回的协议尝试仍然真实消耗模型资源。正在超时的那次调用没有
+        # 可验证响应，不能猜测它的数值；Engine 只累计这里保存的已知部分。
+        self.usage = usage

@@ -75,14 +75,18 @@ protocol repairs, while `handler_timeout_seconds` starts only after a valid `EXE
 decision (and is the only budget for `StepAgentMode.DISABLED`). Do not reintroduce one
 timeout around both phases. Model request payloads must not duplicate a schema already
 bound in the single Tool; persisted Agent messages retain full audit data, while
-model-side history projects only step/revision metadata and `action` / `reason`, with
-the current input/dependency/revision snapshot remaining authoritative.
+model-side history projects only step/attempt/iteration feedback metadata and `action` /
+`reason`, with the current input/dependency/iteration snapshot remaining authoritative.
+`ConvergencePolicy.pass_feedback_to_producer` only controls the next Producer projection:
+when false, keep the authoritative `IterationRecord` / `LoopExecution` feedback intact and
+redact the current Node's evaluation text from Handler task snapshots; Workflow-level false
+must create the next `WORKFLOW_RUN` without `workflow_feedback`.
 
 Business tools decorated with `@tool(parse_docstring=True)` use Google-style `Args:`
 sections. Keep JSON examples outside `Args:` so LangChain does not parse JSON keys as
 function parameter names during module import.
 
-Insurance plan recommendation V7 retains V3's single `balanced` tier and V4's
+Insurance plan recommendation V8 retains V3's single `balanced` tier and V4's
 profile-review conflict recovery. It treats
 `CustomerProfile.coverage_needs.*.target_amount` as a comparison baseline, not an
 immutable allocation total. The LLM Draft contains only judgments it must make; Python
@@ -100,6 +104,14 @@ deterministic assembly. The stage-4 premium Review must deterministically render
 normalized Ping An product, insured member, linked allocation responsibility, insured
 amount, premium, and term from `PremiumPlanOption.products`; do not replace that list
 with only a product count or infer dimension coverage from stage 3 alone.
+
+V8 extracts allocation plus premium calculation into the
+`insurance-plan-coverage-pricing` subworkflow. Its strong input contract contains the
+archived profile, confirmed budget, and confirmed existing-coverage snapshots; its sole
+formal result is `CoveragePricingResult`. Allocation uses Node Convergence and premium
+review uses Workflow Convergence, so a premium revision creates a fresh workflow run
+instead of rewinding step IDs. Do not merge those nodes back into the main DAG or restore
+`ReviewPolicy`/physical rewind behavior.
 
 During `review-profile-draft`, profile edits must stay inside the Workflow Review and
 may change only fields the user explicitly named; do not call

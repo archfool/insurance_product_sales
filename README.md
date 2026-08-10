@@ -710,12 +710,15 @@ LLM 节点的模型准备/Tool 协议修复与实际 Handler 使用两个独立�
 挤占 Handler 时限。模型阶段超时会保留最近一次脱敏协议错误；连续 Tool JSON 无效后
 最后一次修复被总预算取消时会明确展示该首因，只有实际 Handler 超时才报告
 `SkillExecutionTimeoutError`。模型请求也不再重复发送当前 Tool 已携带的 Schema，旧
-Agent 历史只投影步骤、revision 指令和 `action/reason`，避免过期业务快照反复进入上下文。
+Agent 历史只投影步骤、attempt、iteration feedback 和 `action/reason`，避免过期业务快照
+反复进入上下文。每层 `ConvergencePolicy` 可以用 `pass_feedback_to_producer` 决定是否
+把本层上一轮的未接受原因提供给下一轮 Handler/Agent；关闭投影不会删除持久化评价和
+反馈审计。
 
 该独立包的首个纵向切片将这些能力应用于保险销售：为每位代理人的每个客户家庭维护独立档案，
-并提供可恢复的六维保障检视和保险方案推荐。方案推荐使用受控 Review 完成档案、保额和保费
-的多轮修改，读取/更新真实客户档案，并在当前演示口径下由 LLM 使用既有知识生成中国平安
-具体产品、保费和理赔说明。档案八维目标在方案中是调整前基线；当前 V7 延续 V3 的
+并提供可恢复的六维保障检视和保险方案推荐。方案推荐使用 Convergence 质量循环完成档案、
+保额和保费的多轮修改，读取/更新真实客户档案，并在当前演示口径下由 LLM 使用既有知识
+生成中国平安具体产品、保费和理赔说明。档案八维目标在方案中是调整前基线；当前 V8 延续 V3 的
 单平衡档口径和 V4 的档案 Review 冲突恢复，只生成一套 `balanced` 平衡档，并由后续
 保费、理赔和最终报告继续使用。模型只填写需要判断的方案信息，调整后维度目标、责任
 范围、成员姓名、已有保障、缺口、顺序和保费合计由程序计算。缺失维度、成员未覆盖、
@@ -726,7 +729,10 @@ Agent 历史只投影步骤、revision 指令和 `action/reason`，避免过期�
 分配行等无法安全解释的引用仍会失败，产品公司仍严格限定为“中国平安”。阶段 4 Review
 会按成员逐项列出具体产品、关联维度/责任、保额、首年/续期保费和期限，并根据产品实际
 引用的分配行显示真实覆盖状态，不再只显示产品数量。代码不联网，也不查询产品、费率或
-条款数据库。六维检视仍输出
+条款数据库。V8 把“保额分配 → 保费试算”提取为独立 Subworkflow：保额分配使用 Node
+Convergence，产品/保费 Review 使用 Workflow Convergence；每次修改创建新的完整 Run，
+主 Workflow 只读取通过 `CoveragePricingResult` 校验的 accepted 结果，不再清空旧步骤。
+六维检视仍输出
 三个 DRAFT 测算场景，以及相互独立的客户版和内部版 Markdown/JSON 报告。内置参数和 Mock
 客户仅用于软件开发与演示，不代表经过验证的行业口径。该业务功能位于可独立发布的
 [`business-domain`](business/README.md) 包；详见[保险模块说明](business/src/business_platform/verticals/insurance/README.md)、
@@ -739,14 +745,14 @@ Agent 历史只投影步骤、revision 指令和 `action/reason`，避免过期�
 进程实际读取的 `config.yaml` 中，仅在 `config.example.yaml` 保留模板条目不会让已经创建的
 Lead Agent 自动获得该能力；修改工具配置后应重启 Agent。用户明确要求制定保险方案时，
 Lead Agent 通过 `start` 创建受控任务，并在后续轮次保留真实 `task_id`、
-`interaction_id` 和 `reviewed_revision`。任务停在档案、保额或保费 Review 时，Agent 必须
-展示当前待答内容并等待用户选择 accept 或 revise，不能用一次性普通文本方案替代 Workflow，
-也不能替用户自动确认。
+`interaction_id` 和 `candidate_revision`。任务停在档案、保额或保费 Review 时，Agent
+必须展示当前待答内容并等待用户选择 accept、带具体意见的 revise 或 reject，不能用
+一次性普通文本方案替代 Workflow，也不能替用户自动确认。
 
 为避免完整任务快照中的客户档案、步骤输出和历史交互挤出模型上下文，方案推荐 Tool 在
 `waiting_input`、`waiting_confirmation`、`waiting_review` 和 `waiting_selection` 状态只返回
 当前 `pending_interactions` 的最小投影，并把真实 `task_id`、`interaction_id` 以及 Review 的
-`reviewed_revision` 放在长 prompt 之前。`interactions` 与 `focused_interactions` 查询采用
+`candidate_revision` 放在长 prompt 之前。`interactions` 与 `focused_interactions` 查询采用
 相同投影。若回答使用的交互 ID 已失效，Tool 会明确要求重新查询当前交互；Workflow Engine
 仍按持久化 ID 精确校验，不会接受根据步骤名或问题文本猜测的标识。
 

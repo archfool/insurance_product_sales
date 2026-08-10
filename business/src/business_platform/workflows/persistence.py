@@ -4,6 +4,11 @@ SQL 后端同时维护两类数据：``business_workflow_tasks`` 保存每个任
 便于按 owner、subject 或 thread 快速读取；``business_workflow_task_events`` 只追加每次
 创建或成功状态变更后的完整快照，供审计和故障排查。两张表由同一事务写入，
 而当前快照更新通过 revision 条件实现乐观锁。
+
+Convergence 在这套基础上增加 Supervisor/Workflow Run 血缘、Node child iteration 和
+Evaluator lease 围栏。关键关联既保存在完整 payload 中，也物化成可唯一约束的列；
+否则数据库无法在两个进程并发时阻止同一 iteration 出现重复 child/Run，而只靠 Python
+预检查仍会留下竞争窗口。
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from sqlalchemy import (
     and_,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -32,12 +38,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 from business_platform.persistence.base import Base
 from business_platform.workflows.models import (
     StepStatus,
+    TaskExecutionKind,
     TaskInstance,
     TaskStatus,
     WorkflowTaskFocus,
     utc_now,
 )
 from business_platform.workflows.repository import (
+    EvaluationLease,
+    EvaluationLeaseHeartbeat,
+    EvaluationLeaseRenewal,
     ExecutionLease,
     ExecutionLeaseHeartbeat,
     ExecutionLeaseRenewal,
@@ -46,7 +56,10 @@ from business_platform.workflows.repository import (
     TaskListCursor,
     TaskListPage,
     TaskRepository,
+    evaluation_loop_for,
     validate_attached_children,
+    validate_task_identity_unchanged,
+    validate_workflow_run,
 )
 
 
@@ -90,14 +103,40 @@ class WorkflowTaskRow(Base):
             "root_task_id",
             "updated_at",
         ),
-        # 同一父步骤只能附着一个持久化子任务；SQL 的 NULL 唯一语义仍允许旧式、
-        # 仅带 parent_task_id 而没有 parent_step_id 的业务关联记录并存。
+        # 普通 Subworkflow 的 parent_iteration 是 NULL。若把它直接放进普通唯一索引，
+        # SQLite/PostgreSQL 会把多个 NULL 当作互不相同，从而允许同一父步骤重复创建 child。
+        # 这个部分索引只覆盖普通 child，并按父任务与父步骤保持唯一。
         Index(
             "uq_business_workflow_task_parent_step",
             "owner_id",
             "task_domain",
             "parent_task_id",
             "parent_step_id",
+            unique=True,
+            sqlite_where=text("parent_iteration IS NULL"),
+            postgresql_where=text("parent_iteration IS NULL"),
+        ),
+        # Node Loop 的 Subworkflow 每一轮都可以创建一个新 child，因此非空
+        # parent_iteration 必须参与唯一键；同一轮的并发重复创建仍会被数据库拦住。
+        Index(
+            "uq_business_workflow_task_parent_step_iteration",
+            "owner_id",
+            "task_domain",
+            "parent_task_id",
+            "parent_step_id",
+            "parent_iteration",
+            unique=True,
+            sqlite_where=text("parent_iteration IS NOT NULL"),
+            postgresql_where=text("parent_iteration IS NOT NULL"),
+        ),
+        # Workflow Run 不占用普通 parent_step 关系，而由 Supervisor 与 iteration 唯一
+        # 定位。这条约束阻止两个 worker 为同一轮创建不同 Run。
+        Index(
+            "uq_business_workflow_task_supervisor_iteration",
+            "owner_id",
+            "task_domain",
+            "supervisor_task_id",
+            "workflow_iteration",
             unique=True,
         ),
     )
@@ -118,8 +157,14 @@ class WorkflowTaskRow(Base):
     thread_id: Mapped[str | None] = mapped_column(String(64), index=True)
     parent_task_id: Mapped[str | None] = mapped_column(String(64), index=True)
     parent_step_id: Mapped[str | None] = mapped_column(String(128), index=True)
-    root_task_id: Mapped[str | None] = mapped_column(String(64), index=True)
-    depth: Mapped[int | None] = mapped_column(Integer)
+    parent_iteration: Mapped[int | None] = mapped_column(Integer)
+    root_task_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False)
+    execution_kind: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
+    supervisor_task_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    workflow_iteration: Mapped[int | None] = mapped_column(Integer)
 
     # status 与 revision 是轻量级查询／CAS 字段。revision 每次成功保存加一，
     # 不能仅依赖 payload_json 中的副本进行并发控制。
@@ -243,20 +288,19 @@ class SqlTaskRepository(TaskRepository):
                 "subject_id": row.subject_id,
                 "thread_id": row.thread_id,
                 "parent_task_id": row.parent_task_id,
+                "parent_step_id": row.parent_step_id,
+                "parent_iteration": row.parent_iteration,
+                "root_task_id": row.root_task_id,
+                "depth": row.depth,
+                "execution_kind": row.execution_kind,
+                "supervisor_task_id": row.supervisor_task_id,
+                "workflow_iteration": row.workflow_iteration,
                 "status": row.status,
                 "revision": row.revision,
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,
             }
         )
-        # 新增树列在升级前的历史行中可能仍为 NULL。此时保留 payload/default 的
-        # 兼容路径，而不是用 NULL 覆盖 TaskInstance 的安全默认值。
-        if row.parent_step_id is not None:
-            payload["parent_step_id"] = row.parent_step_id
-        if row.root_task_id is not None:
-            payload["root_task_id"] = row.root_task_id
-        if row.depth is not None:
-            payload["depth"] = row.depth
         return TaskInstance.model_validate(payload)
 
     @staticmethod
@@ -274,8 +318,12 @@ class SqlTaskRepository(TaskRepository):
             thread_id=task.thread_id,
             parent_task_id=task.parent_task_id,
             parent_step_id=task.parent_step_id,
+            parent_iteration=task.parent_iteration,
             root_task_id=task.root_task_id,
             depth=task.depth,
+            execution_kind=task.execution_kind.value,
+            supervisor_task_id=task.supervisor_task_id,
+            workflow_iteration=task.workflow_iteration,
             status=task.status.value,
             payload_json=SqlTaskRepository._payload(task),
             revision=task.revision,
@@ -306,6 +354,38 @@ class SqlTaskRepository(TaskRepository):
             summary=task.error or task.suspension_reason or "",
             created_at=task.updated_at,
         )
+
+    async def _validate_cas_identity(
+        self,
+        session: AsyncSession,
+        *,
+        proposed: TaskInstance,
+        expected_revision: int,
+    ) -> TaskInstance:
+        """在 SQL CAS 前读取当前快照并冻结创建期身份。
+
+        物化列的唯一索引只能防止两条记录使用同一谱系，不能防止一次 UPDATE 把已有任务
+        的 ``parent_task_id``、``root_task_id`` 或 ``execution_kind`` 改成另一组合法值。
+        因此 SQL 实现与内存实现一样，先用权威当前快照调用
+        ``validate_task_identity_unchanged``，再由后续 ``WHERE revision=...`` 处理读取后
+        发生的并发竞争。若缺少本方法，两种 Repository 会对同一非法保存给出不同结果。
+        """
+
+        row = await session.scalar(
+            select(WorkflowTaskRow).where(
+                WorkflowTaskRow.id == proposed.id,
+                WorkflowTaskRow.owner_id == proposed.owner_id,
+                WorkflowTaskRow.task_domain == proposed.task_domain,
+            )
+        )
+        if row is None or row.revision != expected_revision:
+            raise TaskConflictError(
+                f"task {proposed.id} revision changed or is unavailable for owner "
+                f"{proposed.owner_id}"
+            )
+        current = self._instance(row)
+        validate_task_identity_unchanged(current, proposed)
+        return current
 
     async def create(self, task: TaskInstance) -> TaskInstance:
         """原子写入初始快照及 ``created`` 审计事件。
@@ -418,6 +498,11 @@ class SqlTaskRepository(TaskRepository):
         # 发起下一次状态转换。
         stored = task.model_copy(deep=True, update={"revision": next_revision})
         async with self._sf() as session:
+            await self._validate_cas_identity(
+                session,
+                proposed=task,
+                expected_revision=expected_revision,
+            )
             result = await session.execute(
                 update(WorkflowTaskRow)
                 .where(
@@ -437,8 +522,12 @@ class SqlTaskRepository(TaskRepository):
                     thread_id=stored.thread_id,
                     parent_task_id=stored.parent_task_id,
                     parent_step_id=stored.parent_step_id,
+                    parent_iteration=stored.parent_iteration,
                     root_task_id=stored.root_task_id,
                     depth=stored.depth,
+                    execution_kind=stored.execution_kind.value,
+                    supervisor_task_id=stored.supervisor_task_id,
+                    workflow_iteration=stored.workflow_iteration,
                     updated_at=stored.updated_at,
                 )
             )
@@ -476,6 +565,11 @@ class SqlTaskRepository(TaskRepository):
         stored_parent = parent.model_copy(deep=True, update={"revision": next_revision})
         stored_children = tuple(child.model_copy(deep=True) for child in children)
         async with self._sf() as session:
+            await self._validate_cas_identity(
+                session,
+                proposed=parent,
+                expected_revision=expected_revision,
+            )
             result = await session.execute(
                 update(WorkflowTaskRow)
                 .where(
@@ -492,8 +586,12 @@ class SqlTaskRepository(TaskRepository):
                     thread_id=stored_parent.thread_id,
                     parent_task_id=stored_parent.parent_task_id,
                     parent_step_id=stored_parent.parent_step_id,
+                    parent_iteration=stored_parent.parent_iteration,
                     root_task_id=stored_parent.root_task_id,
                     depth=stored_parent.depth,
+                    execution_kind=stored_parent.execution_kind.value,
+                    supervisor_task_id=stored_parent.supervisor_task_id,
+                    workflow_iteration=stored_parent.workflow_iteration,
                     updated_at=stored_parent.updated_at,
                 )
             )
@@ -532,6 +630,93 @@ class SqlTaskRepository(TaskRepository):
                 ) from exc
             return stored_parent, stored_children
 
+    async def attach_workflow_run(
+        self,
+        supervisor: TaskInstance,
+        *,
+        expected_revision: int,
+        run: TaskInstance,
+    ) -> tuple[TaskInstance, TaskInstance]:
+        """原子推进 Supervisor revision，并创建当前 iteration 的唯一 Workflow Run。
+
+        这条写路径与 ``attach_children`` 分开：Workflow Run 不是普通业务 child，不使用
+        ``parent_task_id`` / ``parent_step_id``，只使用专门的 Supervisor 血缘。若缺少该
+        原子边界，两个 worker 可能各自创建一轮 Run，或只保存 Supervisor 关联而没有 Run。
+        """
+
+        validate_workflow_run(supervisor, run)
+        next_revision = expected_revision + 1
+        stored_supervisor = supervisor.model_copy(
+            deep=True, update={"revision": next_revision}
+        )
+        stored_run = run.model_copy(deep=True)
+        async with self._sf() as session:
+            await self._validate_cas_identity(
+                session,
+                proposed=supervisor,
+                expected_revision=expected_revision,
+            )
+            result = await session.execute(
+                update(WorkflowTaskRow)
+                .where(
+                    WorkflowTaskRow.id == supervisor.id,
+                    WorkflowTaskRow.owner_id == supervisor.owner_id,
+                    WorkflowTaskRow.task_domain == supervisor.task_domain,
+                    WorkflowTaskRow.execution_kind
+                    == TaskExecutionKind.CONVERGENCE_SUPERVISOR.value,
+                    WorkflowTaskRow.revision == expected_revision,
+                )
+                .values(
+                    status=stored_supervisor.status.value,
+                    payload_json=self._payload(stored_supervisor),
+                    revision=next_revision,
+                    subject_id=stored_supervisor.subject_id,
+                    thread_id=stored_supervisor.thread_id,
+                    parent_task_id=stored_supervisor.parent_task_id,
+                    parent_step_id=stored_supervisor.parent_step_id,
+                    parent_iteration=stored_supervisor.parent_iteration,
+                    root_task_id=stored_supervisor.root_task_id,
+                    depth=stored_supervisor.depth,
+                    execution_kind=stored_supervisor.execution_kind.value,
+                    supervisor_task_id=stored_supervisor.supervisor_task_id,
+                    workflow_iteration=stored_supervisor.workflow_iteration,
+                    updated_at=stored_supervisor.updated_at,
+                )
+            )
+            if result.rowcount != 1:
+                await session.rollback()
+                raise TaskConflictError(
+                    "workflow supervisor revision changed or is unavailable for owner: "
+                    f"{supervisor.id}"
+                )
+            session.add_all(
+                [
+                    self._event(
+                        stored_supervisor,
+                        event_type="state_changed",
+                        from_revision=expected_revision,
+                        to_revision=next_revision,
+                    ),
+                    self._row(stored_run),
+                    self._event(
+                        stored_run,
+                        event_type="created",
+                        from_revision=-1,
+                        to_revision=stored_run.revision,
+                    ),
+                ]
+            )
+            try:
+                await session.commit()
+            except Exception as exc:
+                # 主键冲突和 supervisor+iteration 唯一索引冲突都回滚整个事务；调用方
+                # 重新读取 Supervisor 后即可看见实际获胜的 Run。
+                await session.rollback()
+                raise TaskConflictError(
+                    f"could not attach workflow run to supervisor {supervisor.id}"
+                ) from exc
+            return stored_supervisor, stored_run
+
     async def save_many(
         self, tasks: tuple[TaskInstance, ...]
     ) -> tuple[TaskInstance, ...]:
@@ -549,6 +734,11 @@ class SqlTaskRepository(TaskRepository):
         )
         async with self._sf() as session:
             for task, stored in zip(tasks, stored_tasks, strict=True):
+                await self._validate_cas_identity(
+                    session,
+                    proposed=task,
+                    expected_revision=task.revision,
+                )
                 result = await session.execute(
                     update(WorkflowTaskRow)
                     .where(
@@ -565,8 +755,12 @@ class SqlTaskRepository(TaskRepository):
                         thread_id=stored.thread_id,
                         parent_task_id=stored.parent_task_id,
                         parent_step_id=stored.parent_step_id,
+                        parent_iteration=stored.parent_iteration,
                         root_task_id=stored.root_task_id,
                         depth=stored.depth,
+                        execution_kind=stored.execution_kind.value,
+                        supervisor_task_id=stored.supervisor_task_id,
+                        workflow_iteration=stored.workflow_iteration,
                         updated_at=stored.updated_at,
                     )
                 )
@@ -658,8 +852,12 @@ class SqlTaskRepository(TaskRepository):
                     thread_id=stored.thread_id,
                     parent_task_id=stored.parent_task_id,
                     parent_step_id=stored.parent_step_id,
+                    parent_iteration=stored.parent_iteration,
                     root_task_id=stored.root_task_id,
                     depth=stored.depth,
+                    execution_kind=stored.execution_kind.value,
+                    supervisor_task_id=stored.supervisor_task_id,
+                    workflow_iteration=stored.workflow_iteration,
                     updated_at=stored.updated_at,
                 )
             )
@@ -711,6 +909,7 @@ class SqlTaskRepository(TaskRepository):
                 ):
                     return None
 
+            validate_task_identity_unchanged(current, task)
             stored = task.model_copy(
                 deep=True, update={"revision": current.revision + 1}
             )
@@ -730,8 +929,180 @@ class SqlTaskRepository(TaskRepository):
                     thread_id=stored.thread_id,
                     parent_task_id=stored.parent_task_id,
                     parent_step_id=stored.parent_step_id,
+                    parent_iteration=stored.parent_iteration,
                     root_task_id=stored.root_task_id,
                     depth=stored.depth,
+                    execution_kind=stored.execution_kind.value,
+                    supervisor_task_id=stored.supervisor_task_id,
+                    workflow_iteration=stored.workflow_iteration,
+                    updated_at=stored.updated_at,
+                )
+            )
+            if result.rowcount != 1:
+                await session.rollback()
+                return None
+            session.add(
+                self._event(
+                    stored,
+                    event_type="state_changed",
+                    from_revision=current.revision,
+                    to_revision=stored.revision,
+                )
+            )
+            await session.commit()
+            return stored
+
+    async def renew_evaluation_lease(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        heartbeat: EvaluationLeaseHeartbeat,
+    ) -> EvaluationLeaseRenewal | None:
+        """以任务 revision CAS 续约一个未过期、未换 Candidate 的 Evaluator lease。"""
+
+        async with self._sf() as session:
+            row = await session.scalar(
+                select(WorkflowTaskRow).where(
+                    WorkflowTaskRow.id == task_id,
+                    WorkflowTaskRow.owner_id == owner_id,
+                    WorkflowTaskRow.task_domain == task_domain,
+                )
+            )
+            if row is None:
+                return None
+            current = self._instance(row)
+            if current.status.terminal or current.status is TaskStatus.SUSPENDED:
+                return None
+            loop = evaluation_loop_for(current, step_id=heartbeat.step_id)
+            now = utc_now()
+            heartbeat_at = _as_utc(heartbeat.heartbeat_at)
+            requested_expiry = _as_utc(heartbeat.lease_expires_at)
+            current_expiry = (
+                loop.evaluation_lease_expires_at if loop is not None else None
+            )
+            if (
+                loop is None
+                or loop.loop_id != heartbeat.loop_id
+                or loop.evaluation_id != heartbeat.evaluation_id
+                or loop.candidate_revision != heartbeat.candidate_revision
+                or current_expiry is None
+                or _as_utc(current_expiry) <= now
+                or requested_expiry <= now
+                or requested_expiry <= heartbeat_at
+            ):
+                return None
+            stored = current.model_copy(deep=True)
+            stored_loop = evaluation_loop_for(stored, step_id=heartbeat.step_id)
+            assert stored_loop is not None
+            stored_loop.evaluation_last_heartbeat_at = heartbeat_at
+            stored_loop.evaluation_lease_expires_at = requested_expiry
+            # 只更新 Loop 自身时间，不改 TaskInstance.updated_at；这样列表不会被高频
+            # Evaluator 心跳不断顶到最前面，但恢复诊断仍能看到 Loop 最近确实有活动。
+            stored_loop.updated_at = now
+            stored.revision = current.revision + 1
+            result = await session.execute(
+                update(WorkflowTaskRow)
+                .where(
+                    WorkflowTaskRow.id == task_id,
+                    WorkflowTaskRow.owner_id == owner_id,
+                    WorkflowTaskRow.task_domain == task_domain,
+                    WorkflowTaskRow.revision == current.revision,
+                )
+                .values(
+                    status=stored.status.value,
+                    payload_json=self._payload(stored),
+                    revision=stored.revision,
+                    subject_id=stored.subject_id,
+                    thread_id=stored.thread_id,
+                    parent_task_id=stored.parent_task_id,
+                    parent_step_id=stored.parent_step_id,
+                    parent_iteration=stored.parent_iteration,
+                    root_task_id=stored.root_task_id,
+                    depth=stored.depth,
+                    execution_kind=stored.execution_kind.value,
+                    supervisor_task_id=stored.supervisor_task_id,
+                    workflow_iteration=stored.workflow_iteration,
+                    updated_at=stored.updated_at,
+                )
+            )
+            if result.rowcount != 1:
+                await session.rollback()
+                return None
+            await session.commit()
+            return EvaluationLeaseRenewal(
+                task=stored,
+                renewed_lease=EvaluationLease(
+                    step_id=heartbeat.step_id,
+                    loop_id=heartbeat.loop_id,
+                    evaluation_id=heartbeat.evaluation_id,
+                    candidate_revision=heartbeat.candidate_revision,
+                ),
+            )
+
+    async def commit_evaluation_outcome(
+        self,
+        task: TaskInstance,
+        *,
+        lease: EvaluationLease,
+    ) -> TaskInstance | None:
+        """以当前 EvaluationLease 和任务 revision 围栏提交评价后的状态归约。"""
+
+        async with self._sf() as session:
+            row = await session.scalar(
+                select(WorkflowTaskRow).where(
+                    WorkflowTaskRow.id == task.id,
+                    WorkflowTaskRow.owner_id == task.owner_id,
+                    WorkflowTaskRow.task_domain == task.task_domain,
+                )
+            )
+            if row is None:
+                return None
+            current = self._instance(row)
+            if (
+                current.revision != task.revision
+                or current.status.terminal
+                or current.status is TaskStatus.SUSPENDED
+            ):
+                return None
+            loop = evaluation_loop_for(current, step_id=lease.step_id)
+            now = utc_now()
+            if (
+                loop is None
+                or loop.loop_id != lease.loop_id
+                or loop.evaluation_id != lease.evaluation_id
+                or loop.candidate_revision != lease.candidate_revision
+                or loop.evaluation_lease_expires_at is None
+                or _as_utc(loop.evaluation_lease_expires_at) <= now
+            ):
+                return None
+            validate_task_identity_unchanged(current, task)
+            stored = task.model_copy(
+                deep=True, update={"revision": current.revision + 1}
+            )
+            result = await session.execute(
+                update(WorkflowTaskRow)
+                .where(
+                    WorkflowTaskRow.id == task.id,
+                    WorkflowTaskRow.owner_id == task.owner_id,
+                    WorkflowTaskRow.task_domain == task.task_domain,
+                    WorkflowTaskRow.revision == current.revision,
+                )
+                .values(
+                    status=stored.status.value,
+                    payload_json=self._payload(stored),
+                    revision=stored.revision,
+                    subject_id=stored.subject_id,
+                    thread_id=stored.thread_id,
+                    parent_task_id=stored.parent_task_id,
+                    parent_step_id=stored.parent_step_id,
+                    parent_iteration=stored.parent_iteration,
+                    root_task_id=stored.root_task_id,
+                    depth=stored.depth,
+                    execution_kind=stored.execution_kind.value,
+                    supervisor_task_id=stored.supervisor_task_id,
+                    workflow_iteration=stored.workflow_iteration,
                     updated_at=stored.updated_at,
                 )
             )
@@ -764,6 +1135,10 @@ class SqlTaskRepository(TaskRepository):
         stmt = select(WorkflowTaskRow).where(
             WorkflowTaskRow.owner_id == owner_id,
             WorkflowTaskRow.task_domain == task_domain,
+            # ``WORKFLOW_RUN`` 是 Supervisor 的内部质量 iteration。普通任务列表隐藏它，
+            # 避免一次逻辑 Workflow 被展示成多项独立业务任务；任务树和按 ID 查询仍会
+            # 返回完整 Run，待答 Input/Confirmation 也不会因此消失。
+            WorkflowTaskRow.execution_kind != TaskExecutionKind.WORKFLOW_RUN.value,
         )
         if subject_id is not None:
             stmt = stmt.where(WorkflowTaskRow.subject_id == subject_id)
@@ -795,6 +1170,7 @@ class SqlTaskRepository(TaskRepository):
         stmt = select(WorkflowTaskRow).where(
             WorkflowTaskRow.owner_id == owner_id,
             WorkflowTaskRow.task_domain == task_domain,
+            WorkflowTaskRow.execution_kind != TaskExecutionKind.WORKFLOW_RUN.value,
         )
         if subject_id is not None:
             stmt = stmt.where(WorkflowTaskRow.subject_id == subject_id)

@@ -19,10 +19,13 @@ from business_platform.workflows.agent import (
     WorkflowAgent,
     WorkflowStepExecution,
 )
+from business_platform.workflows.evaluation import sum_execution_usages
 from business_platform.workflows.models import (
+    ExecutionUsage,
     SkillExecutionContext,
     StepAgentAction,
     StepAgentMode,
+    WorkflowAgentMessage,
 )
 
 
@@ -143,17 +146,29 @@ class AgentStepExecutor:
                         messages=messages,
                         offload_sync=self._policy.offload_sync_handlers,
                     )
-                return await self._execute_handler_with_timeout(
-                    agent.execute_prepared_step(
-                        context,
+                try:
+                    return await self._execute_handler_with_timeout(
+                        agent.execute_prepared_step(
+                            context,
+                            decision=decision,
+                            messages=messages,
+                            offload_sync=self._policy.offload_sync_handlers,
+                        ),
+                        skill_name=definition.name,
+                        skill_version=definition.version,
+                        timeout_seconds=definition.handler_timeout_seconds,
+                    )
+                except Exception as exc:
+                    # Handler 失败不会产生 WorkflowStepExecution，但此前的模型准备响应
+                    # 已经真实发生。把已知用量挂到原异常上，Engine 就能继续保留原始
+                    # Handler/timeout 类型和错误文本，同时把这部分消耗写入局部与根预算。
+                    # 若不这样做，持续让 Handler 失败便能反复绕过 token/cost 上限。
+                    self._attach_completed_agent_context(
+                        exc,
                         decision=decision,
                         messages=messages,
-                        offload_sync=self._policy.offload_sync_handlers,
-                    ),
-                    skill_name=definition.name,
-                    skill_version=definition.version,
-                    timeout_seconds=definition.handler_timeout_seconds,
-                )
+                    )
+                    raise
             # `WorkflowStep` 的模型校验已经保证只有普通 SKILL 可以使用 `DISABLED`。
             # 这里仍以枚举显式分流，避免以后增加新模式时静默落入直接 Handler 路径。
             if context.step.agent_mode is StepAgentMode.DISABLED:
@@ -169,6 +184,42 @@ class AgentStepExecutor:
             raise ValueError(
                 f"unsupported workflow step agent mode: {context.step.agent_mode!r}"
             )
+
+    @staticmethod
+    def _attach_completed_agent_context(
+        error: Exception,
+        *,
+        decision: object,
+        messages: tuple[WorkflowAgentMessage, ...],
+    ) -> None:
+        """将 Handler 开始前已经完成的 Agent 审计上下文附在原异常上。
+
+        Engine 已用 ``error.usage`` 作为失败路径的窄计量协议。这里不包装异常，是为了
+        让 ``SkillExecutionTimeoutError`` 和领域 Handler 的具体错误类型保持不变；只
+        增加已验证的 decision/messages 和 ``ExecutionUsage`` 属性。Engine 随后会把
+        decision/messages 写入失败步骤的正常审计历史；否则 Handler 抛错会让已经发生
+        的模型决定看似从未存在。若 Handler 自己也通过异常报告了用量，两部分会合并，
+        且默认全零未报告值不会污染真实 Provider 的 reported 标记。
+        """
+
+        setattr(error, "workflow_agent_decision", decision)
+        setattr(error, "workflow_agent_messages", messages)
+        usages = [
+            message.usage for message in messages if message.role == "assistant"
+        ]
+        existing = getattr(error, "usage", None)
+        if isinstance(existing, ExecutionUsage) and (
+            existing.input_tokens != 0
+            or existing.output_tokens != 0
+            or existing.total_tokens != 0
+            or existing.cost != 0
+            or existing.tokens_reported
+            or existing.cost_reported
+        ):
+            usages.append(existing)
+        if not usages:
+            return
+        setattr(error, "usage", sum_execution_usages(usages))
 
     @staticmethod
     async def _execute_handler_with_timeout(

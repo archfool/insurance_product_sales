@@ -132,13 +132,12 @@ async def _active_plan_profile_reviews(
         owner_id=owner_id,
         scope_id=thread_id,
     )
-    focused_matches = tuple(
-        interaction
-        for interaction in focused_interactions
-        if await matches(interaction)
-    )
+    focused_matches: list[WorkflowInteraction] = []
+    for interaction in focused_interactions:
+        if await matches(interaction):
+            focused_matches.append(interaction)
     if focused_matches:
-        return focused_matches
+        return tuple(focused_matches)
 
     candidates: dict[str, WorkflowInteraction] = {}
     tasks = await service.tasks.list_tasks(
@@ -225,8 +224,8 @@ def _tutorial_pending_interaction_payload(
             **base,
             "prompt": request.prompt,
             "risk": request.risk,
-            "reviewed_revision": request.reviewed_revision,
-            "allowed_decisions": ["accept", "revise"],
+            "candidate_revision": request.candidate_revision,
+            "allowed_decisions": ["accept", "revise", "reject"],
         }
 
     request = interaction.selection_request
@@ -275,9 +274,10 @@ def _tutorial_waiting_instruction(status: TaskStatus) -> str:
     if status is TaskStatus.WAITING_REVIEW:
         return (
             "请向用户完整展示 interaction.prompt 和 risk 并等待决定；下一轮必须使用"
-            "该项真实 task_id、interaction_id 和 reviewed_revision，通过 respond 提交 "
-            "review。接受时 decision=accept 且 revision_instructions 为空；修改时 "
-            "decision=revise 并提供非空 revision_instructions。"
+            "该项真实 task_id、interaction_id 和 candidate_revision，通过 respond 提交 "
+            "review。接受时 decision=accept 且 instructions 为空；修改时 "
+            "decision=revise 并提供非空 instructions；彻底拒绝时 decision=reject 且 "
+            "instructions 为空。"
         )
     return (
         "请向用户完整展示 interaction.prompt、candidates、推荐项和理由并等待选择；"
@@ -412,10 +412,10 @@ def _insurance_plan_pending_interaction_payload(
             )
         return {
             **locator,
-            # `reviewed_revision` 与 `interaction_id` 共同防止旧页面、旧消息或并行
+            # `candidate_revision` 与 `interaction_id` 共同防止旧页面、旧消息或并行
             # Agent 把过期 Review 决定应用到已经重新生成的候选方案。
-            "reviewed_revision": request.reviewed_revision,
-            "allowed_decisions": ["accept", "revise"],
+            "candidate_revision": request.candidate_revision,
+            "allowed_decisions": ["accept", "revise", "reject"],
             "prompt": request.prompt,
             "risk": request.risk,
         }
@@ -465,8 +465,8 @@ def _insurance_plan_waiting_instruction(status: TaskStatus) -> str:
     if status is TaskStatus.WAITING_REVIEW:
         return (
             "请完整展示每项 interaction.prompt 和 risk 并等待用户接受或提出修改；"
-            "下一轮必须原样使用该项真实 task_id、interaction_id 和 reviewed_revision，"
-            "通过 respond 提交 review。decision=accept 时 revision_instructions 必须"
+            "下一轮必须原样使用该项真实 task_id、interaction_id 和 candidate_revision，"
+            "通过 respond 提交 review。decision=accept 或 reject 时 instructions 必须"
             "为空；decision=revise 时必须提供具体修改意见。若 interaction.step_id 为 "
             "review-profile-draft，用户提出的档案修改只能提交 revise，禁止调用 "
             "insurance_update_customer_profile 直接写正式档案；修改意见只能包含用户"
@@ -498,7 +498,7 @@ def _insurance_plan_interactions_instruction(
         "请按每项 kind 展示完整请求并等待用户回答。respond 必须逐项使用该项自身的"
         "真实 task_id 和 interaction_id，不能用根任务 ID 替代 child task_id，也不能"
         "根据 step_id、prompt 或数组下标构造标识。input 提交 input_patch；"
-        "confirmation 提交 approved；review 原样携带 reviewed_revision 并提交 "
+        "confirmation 提交 approved；review 原样携带 candidate_revision 并提交 "
         "review；selection 提交 selected_candidate_id。"
     )
 
@@ -614,14 +614,14 @@ def _insurance_plan_state_error_result(
             "本次回答发生状态冲突，不能根据旧快照判断回答是否已经生效。请使用当前 "
             "task_id 调用 interactions，重新读取当前 pending interactions；如果该项"
             "仍待回答，再只使用返回项自身的真实 task_id、interaction_id 和 "
-            "reviewed_revision 提交用户原回答。禁止根据 step_id、prompt、错误中的"
+            "candidate_revision 提交用户原回答。禁止根据 step_id、prompt、错误中的"
             "旧值或数组下标猜测 interaction_id。"
         )
     else:
         instruction = (
             "本次操作发生状态冲突，不能根据旧快照判断任务是否已经变化。请先调用 "
             "status 读取当前任务状态，并在需要用户回答时调用 interactions 获取"
-            "持久化的真实 task_id、interaction_id 和 reviewed_revision；不要根据"
+            "持久化的真实 task_id、interaction_id 和 candidate_revision；不要根据"
             "旧快照猜测下一步。"
         )
     return _json(
@@ -748,7 +748,7 @@ async def insurance_update_customer_profile(
                 {
                     "task_id": active_review.task_id,
                     "interaction_id": active_review.id,
-                    "reviewed_revision": review_request.reviewed_revision,
+                    "candidate_revision": review_request.candidate_revision,
                 }
             )
         return _json(
@@ -787,14 +787,14 @@ async def insurance_update_customer_profile(
                 "attempted_patch": patch,
                 "task_id": active_review.task_id,
                 "interaction_id": active_review.id,
-                "reviewed_revision": review_request.reviewed_revision,
+                "candidate_revision": review_request.candidate_revision,
                 "required_tool": "insurance_plan_recommendation",
                 "required_action": "respond",
                 "required_response": {
                     "review": {
                         "decision": "revise",
-                        "reviewed_revision": review_request.reviewed_revision,
-                        "revision_instructions": (
+                        "candidate_revision": review_request.candidate_revision,
+                        "instructions": (
                             "请根据当前用户原话重新填写具体修改意见，只包含用户明确"
                             "点名的档案字段和值，不复制 attempted_patch 中的模型推断，"
                             "也不进行任何派生调整。"
@@ -971,16 +971,16 @@ async def insurance_plan_recommendation(
 
     调用 ``start`` 后必须保存返回的真实 ``task_id``。需要重新读取待答项时使用
     ``interactions``，并从结果中取得实际等待任务的 ``task_id``、稳定
-    ``interaction_id`` 和当前 ``reviewed_revision``；不能根据问题文本、步骤名或数组
+    ``interaction_id`` 和当前 ``candidate_revision``；不能根据问题文本、步骤名或数组
     下标自行构造这些标识。收到用户回答后才调用 ``respond``：INPUT 使用
     ``response.input_patch``；普通确认使用 ``response.approved``；方案 Review 使用
     ``response.review``；候选选择使用 ``response.selected_candidate_id``。
 
-    Review 的 ``reviewed_revision`` 必须原样使用当前 ReviewRequest 的值，不能提交
-    旧版本。``decision=accept`` 时 ``revision_instructions`` 必须为空；
-    ``decision=revise`` 时必须填写具体修改意见。档案 Review 和保额分配 Review 的
-    revise 会回到各自生成步骤；保费试算 Review 的 revise 会回到保额分配，使旧保额
-    分配和旧保费试算一起失效并重新生成。每个 Review 默认最多 revise 16 次。
+    Review 的 ``candidate_revision`` 必须原样使用当前 ReviewRequest 的值，不能提交
+    旧版本。``decision=accept`` 或 ``decision=reject`` 时 ``instructions`` 必须为空；
+    ``decision=revise`` 时必须填写具体修改意见。Node Convergence 的 revise 只创建当前
+    Node 的下一轮；多 Node 质量迭代由独立 Subworkflow 的 Workflow Convergence 创建
+    新 Run，不再清空某段 DAG。各策略的 ``max_iterations`` 包含第一版 Candidate。
 
     当当前交互的 ``step_id`` 是 ``review-profile-draft`` 时，用户提出的档案修改属于
     本任务草稿，必须使用本 Tool 的 ``respond`` + ``review.decision=revise`` 提交；
@@ -989,8 +989,8 @@ async def insurance_plan_recommendation(
     目标；这些派生调整应由后续保额分配阶段形成方案建议。
 
     Review 修改示例：
-    ``{"review": {"decision": "revise", "reviewed_revision": 1,
-    "revision_instructions": "降低家庭经济支柱的年缴保费"}}``。
+    ``{"review": {"decision": "revise", "candidate_revision": 1,
+    "instructions": "降低家庭经济支柱的年缴保费"}}``。
 
     Args:
         action: 要执行的工作流操作。start 创建新任务；status 查询任务；interactions

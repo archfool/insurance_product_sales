@@ -42,9 +42,11 @@ from business_platform.workflows import (
     RouterDefinition,
     RouterRuleContext,
     RouterRuleResult,
+    SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SkillNeedsInput,
     StepAgentMode,
     StepStatus,
     TaskDefinition,
@@ -206,7 +208,7 @@ def _store_llm_output(context: SkillExecutionContext) -> SkillExecutionResult:
     不再产生、改写或伪造任何业务内容。
     """
 
-    return SkillExecutionResult(output=context.prepared_input)
+    return SkillCandidate(output=context.prepared_input)
 
 
 def _collect_topic(context: SkillExecutionContext) -> SkillExecutionResult:
@@ -224,8 +226,8 @@ def _collect_topic(context: SkillExecutionContext) -> SkillExecutionResult:
 
     topic = context.input_data.get("topic")
     if not topic:
-        return SkillExecutionResult(
-            input_requests=(
+        return SkillNeedsInput(
+            requests=(
                 InputRequest(
                     path="/topic",
                     prompt=(
@@ -238,7 +240,7 @@ def _collect_topic(context: SkillExecutionContext) -> SkillExecutionResult:
             )
         )
 
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "topic": topic,
             "writing_requirements": context.input_data.get("writing_requirements"),
@@ -267,7 +269,7 @@ def _measure_analysis_text_length(
             raise ValueError(f"{step_id} must output a string content field")
         analysis_texts[step_id] = content
     combined_text = "\n\n".join(analysis_texts.values())
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "analysis_text_lengths": {
                 "research-audience": len(analysis_texts["research-audience"]),
@@ -343,14 +345,14 @@ def _store_llm_output_for_article_confirmation(
         field="content",
     )
 
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             **context.prepared_input,
             "writing_requirements": context.input_data.get("writing_requirements"),
             "review_clarity": clarity_review,
             "review_style": style_review,
         },
-        confirmation_request=ConfirmationRequest(
+        post_accept_confirmation_request=ConfirmationRequest(
             prompt=(
                 "展示要求（必须遵守）：以下确认内容必须完整展示给用户。必须先逐字"
                 "复制 tutorial-review-clarity 和 tutorial-review-style 的原始文本，"
@@ -443,7 +445,7 @@ def _build_writing_brief_confirmation(
     # 再明确列出必须原样保留的两个完整标题，使生成阶段和展示阶段都能看到约束。若只
     # 修改 Skill description，当前步骤使用 `StepAgentMode.DISABLED`，该说明不会经过
     # WorkflowAgent，也无法约束外层 Lead Agent 的最终回复。
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "content": brief,
             "topic": topic,
@@ -452,7 +454,7 @@ def _build_writing_brief_confirmation(
             "research_angle": angle_research,
             "analysis_text_lengths": statistics,
         },
-        confirmation_request=ConfirmationRequest(
+        post_accept_confirmation_request=ConfirmationRequest(
             prompt=(
                 "写作简报：\n"
                 f"{brief}\n\n"

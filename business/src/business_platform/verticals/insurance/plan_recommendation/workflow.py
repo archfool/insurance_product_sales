@@ -5,7 +5,7 @@
 1. 读取真实客户档案，形成只存在于任务内的档案草稿并等待 Review；
 2. 用户接受后，以乐观锁一次性归档草稿，再收集年度保费区间；
 3. 根据八维家庭保障缺口生成成员、险种和责任级保额分配表；
-4. 使用中国平安具体产品生成平衡档保费方案，并允许回到保额分配重新试算；
+4. 在独立 Subworkflow 中使用中国平安具体产品生成平衡档保费方案；修改时新建完整 Run；
 5. 针对最终推荐产品生成理赔说明、健康告知与核保风险，最后汇总客户报告。
 
 需要语义分析和写作的节点由 ``WorkflowAgent`` 调用当前唯一 Skill Tool；客户编码查询、
@@ -48,19 +48,25 @@ from business_platform.verticals.insurance.profile import (
     CustomerProfileMemoryModule,
 )
 from business_platform.workflows import (
+    ConvergencePolicy,
+    EvaluationContext,
+    EvaluatorDefinition,
+    EvaluatorKind,
     ExternalEffectStatus,
     InputRequest,
-    ReviewPolicy,
     ReviewRequest,
     SideEffectLevel,
     SkillBinding,
+    SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SkillNeedsInput,
     StepAgentMode,
     TaskDefinition,
     TaskRegistration,
     WorkflowAgentDefinition,
+    bind_evaluator,
     bind_skill,
     skill,
     task_registration,
@@ -68,10 +74,13 @@ from business_platform.workflows import (
 )
 
 PLAN_RECOMMENDATION_TASK_NAME = "insurance-plan-recommendation"
+# “保额分配→保费试算”需要作为一个整体重新运行，因此使用独立 Subworkflow。主 Workflow
+# 只持有该子任务的正式结果，不再知道某次修改应该跳回哪个内部步骤。
+PLAN_RECOMMENDATION_PRICING_TASK_NAME = "insurance-plan-pricing-convergence"
 # 本任务是新工作流，不注册任何旧版本定义，也不解析旧持久化 payload。步骤拓扑、
 # Skill Schema 或业务语义变化时应发布新版本，不能原地改写已持久化任务的恢复契约。
-PLAN_RECOMMENDATION_TASK_VERSION = "7"
-PLAN_RECOMMENDATION_SKILL_VERSION = "7"
+PLAN_RECOMMENDATION_TASK_VERSION = "8"
+PLAN_RECOMMENDATION_SKILL_VERSION = "8"
 
 _LOAD_PROFILE_STEP = "load-customer-profile"
 _PROFILE_DRAFT_STEP = "review-profile-draft"
@@ -85,8 +94,49 @@ _PREMIUM_BUDGET_STEP = "confirm-premium-budget"
 _EXISTING_COVERAGE_STEP = "confirm-existing-coverage"
 _ALLOCATION_STEP = "allocate-coverage"
 _PREMIUM_CALCULATION_STEP = "calculate-premiums"
+_PRICING_RESULT_STEP = "assemble-pricing-result"
+_PRICING_SUBWORKFLOW_STEP = "converge-coverage-and-premiums"
 _CLAIMS_VERIFICATION_STEP = "verify-claims"
 _FINAL_REPORT_STEP = "assemble-final-plan"
+
+# 三处人工审核虽然都使用 HumanEvaluator，但展示的数据、风险说明和 Loop 范围不同，
+# 因此使用三个独立的版本化定义。把它们合并成一个按 step_id 分支的大 Handler，会让
+# 子 Workflow 额外看见主 Workflow 的档案审核能力，也会使审计记录无法直接说明用户
+# 当时审核的是档案、保额还是完整产品方案。
+_PROFILE_REVIEW_EVALUATOR = EvaluatorDefinition(
+    name="insurance-plan-profile-human-review",
+    version=PLAN_RECOMMENDATION_SKILL_VERSION,
+    kind=EvaluatorKind.HUMAN,
+    description="完整展示档案 Candidate，等待客户接受、修改或拒绝。",
+)
+_ALLOCATION_REVIEW_EVALUATOR = EvaluatorDefinition(
+    name="insurance-plan-allocation-human-review",
+    version=PLAN_RECOMMENDATION_SKILL_VERSION,
+    kind=EvaluatorKind.HUMAN,
+    description="展示平衡档保额分配、预算状态和全部警告，等待客户审核。",
+)
+_PRICING_REVIEW_EVALUATOR = EvaluatorDefinition(
+    name="insurance-plan-pricing-human-review",
+    version=PLAN_RECOMMENDATION_SKILL_VERSION,
+    kind=EvaluatorKind.HUMAN,
+    description="逐项展示平衡档中国平安产品与保费，等待客户审核完整结果。",
+)
+
+
+def _human_convergence(evaluator: EvaluatorDefinition) -> ConvergencePolicy:
+    """为本业务的人工质量迭代建立统一上限。
+
+    旧 `max_revisions=16` 只计算“修改次数”，第一版结果不在其中；`max_iterations=17`
+    则包含第一版 Candidate，因此两者允许的总生产次数一致。主 Evaluator 与
+    `escalation_evaluator` 都引用同一个 HumanEvaluator，是因为人工审核本身已经是本
+    业务最终判断入口；预算耗尽或评价异常时仍由同一位用户决定接受最后一版或结束。
+    """
+
+    return ConvergencePolicy(
+        evaluator=evaluator.ref,
+        escalation_evaluator=evaluator.ref,
+        max_iterations=17,
+    )
 
 _DIMENSION_LABELS: dict[CoverageDimension, str] = {
     CoverageDimension.DISEASE: "疾病保障",
@@ -323,6 +373,63 @@ class PlanRecommendationTaskInput(_ClosedModel):
     profile_conflict_resolution: ProfileConflictResolution | None = None
 
 
+class PricingArchivedProfile(_ClosedModel):
+    """主 Workflow 交给保额与保费 Subworkflow 的已归档档案事实。
+
+    本模型对应 `archive-profile` 的正式输出，只保留该输出本来就拥有的字段，不允许
+    Subworkflow 再次查询或写入客户档案。这样 Workflow Convergence 创建新的 Run 时，
+    每一轮都使用用户已经接受的同一份档案快照；如果重新读取数据库，外部并发修改会在
+    用户没有重新审核档案的情况下改变保额方案。
+    """
+
+    customer_id: str = Field(min_length=1)
+    profile_version: int = Field(ge=1)
+    profile: CustomerProfile
+    updated: bool
+
+
+class PricingBudgetSnapshot(_ClosedModel):
+    """主 Workflow 已确认的预算步骤完整输出。"""
+
+    budget_status: Literal["confirmed", "confirmed_with_warnings"]
+    premium_budget: AnnualPremiumBudget
+    known_existing_annual_premium: Decimal = Field(ge=0)
+    policies_missing_annual_premium: list[str] = Field(default_factory=list)
+    validation_warnings: list[str] = Field(default_factory=list)
+
+
+class PricingExistingCoverage(_ClosedModel):
+    """主 Workflow 已核对的已有保障明细和相关警告。"""
+
+    amounts: ExistingCoverageAmounts
+    member_amounts: list[ExistingMemberCoverageAmounts] = Field(default_factory=list)
+    source: str = Field(min_length=1)
+    confirmation_reason: str = Field(min_length=1)
+    comparison_notes: list[str] = Field(default_factory=list)
+    validation_warnings: list[str] = Field(default_factory=list)
+
+
+class PricingExistingCoverageSnapshot(_ClosedModel):
+    """`confirm-existing-coverage` 交给 Subworkflow 的完整正式输出。"""
+
+    coverage_status: Literal["confirmed", "confirmed_with_warnings"]
+    existing_coverage: PricingExistingCoverage
+
+
+class CoveragePricingWorkflowInput(_ClosedModel):
+    """“保额分配→保费试算” Subworkflow 每个 Run 的封闭输入。
+
+    三个字段分别来自主 Workflow 的 `archive-profile`、`confirm-premium-budget` 和
+    `confirm-existing-coverage`。它们都是用户已确认或确定性 Handler 已核对的事实，
+    子 Workflow 只能据此生成新 Candidate，不能接收任意主任务输入。没有这层强类型
+    handoff，父 Agent 可能漏传警告或把尚未确认的数据带进新的 Workflow Run。
+    """
+
+    archived_profile: PricingArchivedProfile
+    budget_snapshot: PricingBudgetSnapshot
+    existing_coverage_snapshot: PricingExistingCoverageSnapshot
+
+
 class EmptySkillInput(_ClosedModel):
     """确定性直接节点使用的空 Tool 参数模型。"""
 
@@ -330,10 +437,10 @@ class EmptySkillInput(_ClosedModel):
 class ProfileDraftSkillInput(_ClosedModel):
     """LLM 根据最新 Review 意见生成的受限 JSON Pointer Patch。
 
-    初次展示必须返回空 ``patch``；只有 ``revision_feedback`` 存在时才可生成修改。
+    初次展示必须返回空 ``patch``；只有 ``iteration_feedback`` 存在时才可生成修改。
     Handler 会在上一版草稿上应用 Patch、重新校验完整 ``CustomerProfile``，并拒绝
     修改 ``customer_id`` 或 ``field_evidence``。Patch 只能对应用户在本轮
-    ``revision_feedback.instructions`` 中明确点名的字段；例如用户只修改年收入时，
+    ``iteration_feedback.instructions`` 中明确点名的字段；例如用户只修改年收入时，
     不得自动联动身故、伤残或其它保障目标，派生调整应留给后续保额分配阶段。这里不让
     LLM 直接提交整份 Profile，可以减少无关字段被重新措辞、推断或丢失的风险。
     """
@@ -353,10 +460,10 @@ class ProfileDraftSkillInput(_ClosedModel):
 
 
 class CoverageTier(StrEnum):
-    """当前 V7 流程唯一生成和向下游传递的平衡档。
+    """当前 V8 流程唯一生成和向下游传递的平衡档。
 
     V2 一次要求模型输出三个完整档次，实际 Provider 会在两万余字符处以
-    `finish_reason=length` 截断 Tool arguments。V3 引入单平衡档，V4 至 V7 保持该分配
+    `finish_reason=length` 截断 Tool arguments。V3 引入单平衡档，V4 至 V8 保持该分配
     契约，继续用 `CoverageTier` 关联保额、保费和最终报告，但只暴露 `BALANCED`，从
     Schema 根源阻止模型继续生成基础档或充分档。后续若重新引入多档，应先设计分步
     生成机制，不能只恢复枚举值。
@@ -806,6 +913,18 @@ class PremiumCalculationResult(_ClosedModel):
     validation_warnings: list[str] = Field(default_factory=list)
 
 
+class CoveragePricingResult(_ClosedModel):
+    """保额与保费 Subworkflow 的唯一正式结果。
+
+    `allocation_table` 与 `premium_calculation` 必须作为一个整体被 Workflow
+    Convergence 接受。主 Workflow 的理赔和最终报告只读取本对象，不再分别观察某一轮
+    的两个内部步骤；若没有该结果边界，保额可能来自新 Run、保费却来自旧 Run。
+    """
+
+    allocation_table: CoverageAllocationTable
+    premium_calculation: PremiumCalculationResult
+
+
 class ClaimPaymentMode(StrEnum):
     """理赔金属于定额给付还是费用补偿。"""
 
@@ -958,9 +1077,31 @@ def _profile_review_prompt(
     )
     return (
         "请核对以下客户档案。若内容正确，请选择 accept；若需要修改，请选择 revise，"
-        "并在 revision_instructions 中明确说明要修改的字段和值。\n\n"
+        "并在 instructions 中明确说明要修改的字段和值。\n\n"
         f"本轮变更摘要：{change_summary}\n\n"
         f"客户档案：\n{rendered}"
+    )
+
+
+def _profile_review_request(context: EvaluationContext) -> ReviewRequest:
+    """从档案 Node 的 Candidate 构造第一阶段人工审核请求。
+
+    `HumanEvaluator` 只能读取 `EvaluationContext.candidate`，不能依赖 Handler 的局部
+    变量。这样每次恢复、重新展示或多轮修改都以已经持久化的 Candidate 为唯一事实源；
+    如果仍由 `_profile_draft_handler` 直接返回 `ReviewRequest`，运行时就无法统一记录
+    Evaluator、Candidate revision 和 Loop iteration，也无法阻止旧页面回答新候选。
+    """
+
+    profile = CustomerProfile.model_validate(context.candidate["profile"])
+    change_summary = str(context.candidate.get("change_summary") or "未说明本轮变更")
+    return ReviewRequest(
+        prompt=_profile_review_prompt(profile, change_summary=change_summary),
+        risk=(
+            "选择 accept 后，下一步骤会把本草稿与真实客户档案做版本校验；"
+            "版本一致时直接归档，版本变化时展示合并后的候选档案并要求再次确认，"
+            "绝不静默覆盖其他请求已经写入的内容。"
+        ),
+        candidate_revision=context.candidate_revision,
     )
 
 
@@ -1028,8 +1169,11 @@ def _profile_conflict_input_result(
             "叠加到最新档案，请重新核对"
         ),
     )
-    return SkillExecutionResult(
-        output={
+    return SkillNeedsInput(
+        # `continuation_state` 只保存恢复同一 iteration 所需的服务端中间状态，不会进入
+        # TaskInstance.output_data，也不会被下游当成正式结果。用户回答后 Engine 会把
+        # 它恢复到当前 StepExecution.output，供 `_archive_profile_handler` 继续三方合并。
+        continuation_state={
             "customer_id": candidate.customer_id,
             "profile_version": latest_version,
             "profile": candidate.model_dump(mode="json"),
@@ -1041,7 +1185,7 @@ def _profile_conflict_input_result(
             "updated": False,
             "concurrent_change_detected": True,
         },
-        input_requests=(
+        requests=(
             InputRequest(
                 path="/profile_conflict_resolution",
                 prompt=(
@@ -1109,9 +1253,8 @@ def _load_profile_handler(
     async def handler(context: SkillExecutionContext) -> SkillExecutionResult:
         customer_id = str(context.input_data.get("customer_id") or "").strip()
         if not customer_id:
-            return SkillExecutionResult(
-                output={"lookup_status": "customer_id_required"},
-                input_requests=(
+            return SkillNeedsInput(
+                requests=(
                     InputRequest(
                         path="/customer_id",
                         prompt="请提供需要制定保险方案的客户编码。",
@@ -1126,12 +1269,8 @@ def _load_profile_handler(
         )
         if found is None:
             # 不区分“确实不存在”和“属于其他 owner”，避免客户编码成为跨租户探测器。
-            return SkillExecutionResult(
-                output={
-                    "lookup_status": "not_found_or_forbidden",
-                    "submitted_customer_id": customer_id,
-                },
-                input_requests=(
+            return SkillNeedsInput(
+                requests=(
                     InputRequest(
                         path="/customer_id",
                         prompt=(
@@ -1151,15 +1290,8 @@ def _load_profile_handler(
         if profile.coverage_needs is None:
             supplied_needs = context.input_data.get("coverage_needs")
             if supplied_needs is None:
-                return SkillExecutionResult(
-                    output={
-                        "lookup_status": "coverage_needs_required",
-                        "customer_id": customer_id,
-                        "profile_version": profile_version,
-                        "profile": profile.model_dump(mode="json"),
-                        "stored_profile": stored_profile.model_dump(mode="json"),
-                    },
-                    input_requests=(
+                return SkillNeedsInput(
+                    requests=(
                         InputRequest(
                             path="/coverage_needs",
                             prompt=(
@@ -1180,7 +1312,7 @@ def _load_profile_handler(
                 deep=True,
             )
 
-        return SkillExecutionResult(
+        return SkillCandidate(
             output={
                 "lookup_status": "found",
                 "customer_id": customer_id,
@@ -1203,11 +1335,11 @@ def _profile_draft_handler(
         raise ValueError("customer profile is not ready for review")
     base_profile = CustomerProfile.model_validate(loaded["profile"])
 
-    feedback = context.revision_feedback
-    if feedback is not None and feedback.previous_output.get("profile") is not None:
+    feedback = context.iteration_feedback
+    if feedback is not None and feedback.previous_candidate.get("profile") is not None:
         # 每轮修改以上一次展示的候选为基线，避免第二次 revise 丢失第一次调整。
         base_profile = CustomerProfile.model_validate(
-            feedback.previous_output["profile"]
+            feedback.previous_candidate["profile"]
         )
 
     prepared = ProfileDraftSkillInput.model_validate(context.prepared_input)
@@ -1231,20 +1363,9 @@ def _profile_draft_handler(
         "profile": candidate.model_dump(mode="json"),
         "change_summary": change_summary,
     }
-    return SkillExecutionResult(
-        output=output,
-        review_request=ReviewRequest(
-            prompt=_profile_review_prompt(
-                candidate,
-                change_summary=change_summary,
-            ),
-            risk=(
-                "选择 accept 后，下一步骤会把本草稿与真实客户档案做版本校验；"
-                "版本一致时直接归档，版本变化时展示合并后的候选档案并要求再次确认，"
-                "绝不静默覆盖其他请求已经写入的内容。"
-            ),
-        ),
-    )
+    # 档案审核由 Node Convergence 的 HumanEvaluator 统一创建 ReviewRequest。Handler
+    # 只提交 Candidate，避免生产结果的代码同时决定“谁来评价”和“下一轮如何执行”。
+    return SkillCandidate(output=output)
 
 
 def _archive_profile_handler(
@@ -1281,18 +1402,20 @@ def _archive_profile_handler(
         # 展示的合并候选和对应数据库基线。先把用户针对上一候选提交的 Patch 应用进去，
         # 可以在确认期间数据库再次变化时继续携带用户已经表达的修改，再基于新快照重新
         # 展示；若每次都回到最初 draft，用户刚确认的冲突修正会静默丢失。
-        previous_output = context.task.steps[context.step.id].output
-        previous_version = previous_output.get("profile_version")
+        continuation_state = context.task.steps[context.step.id].output
+        previous_version = continuation_state.get("profile_version")
         has_previous_conflict = (
-            previous_output.get("concurrent_change_detected") is True
-            and previous_output.get("merge_base_profile") is not None
-            and previous_output.get("profile") is not None
+            continuation_state.get("concurrent_change_detected") is True
+            and continuation_state.get("merge_base_profile") is not None
+            and continuation_state.get("profile") is not None
         )
         if has_previous_conflict:
             merge_original = CustomerProfile.model_validate(
-                previous_output["merge_base_profile"]
+                continuation_state["merge_base_profile"]
             )
-            merge_desired = CustomerProfile.model_validate(previous_output["profile"])
+            merge_desired = CustomerProfile.model_validate(
+                continuation_state["profile"]
+            )
             if (
                 resolution is not None
                 and resolution.reviewed_profile_version == previous_version
@@ -1324,7 +1447,7 @@ def _archive_profile_handler(
         # 已经展示过冲突候选时不能走这个捷径：用户可能在
         # `ProfileConflictResolution.patch` 中对候选增加修正，必须先消费该确认。
         if current_business == accepted_business and not has_previous_conflict:
-            return SkillExecutionResult(
+            return SkillCandidate(
                 output={
                     "customer_id": current.customer_id,
                     "profile_version": current_version,
@@ -1353,7 +1476,7 @@ def _archive_profile_handler(
             if accepted_business == current_business:
                 # 并发合并候选经用户确认后可能与最新档案完全一致，此时目标状态已经
                 # 达成，不应为了留下本任务痕迹再制造一个内容相同的新 revision。
-                return SkillExecutionResult(
+                return SkillCandidate(
                     output={
                         "customer_id": current.customer_id,
                         "profile_version": current_version,
@@ -1371,7 +1494,7 @@ def _archive_profile_handler(
             and current_data.get(field_name) != accepted_data.get(field_name)
         }
         if not patch:
-            return SkillExecutionResult(
+            return SkillCandidate(
                 output={
                     "customer_id": current.customer_id,
                     "profile_version": current_version,
@@ -1394,7 +1517,7 @@ def _archive_profile_handler(
             request_fingerprint=fingerprint,
         )
         if effect.status is ExternalEffectStatus.SUCCEEDED and effect.result:
-            return SkillExecutionResult(output=effect.result)
+            return SkillCandidate(output=effect.result)
 
         try:
             updated, updated_version, candidate = await profiles.update(
@@ -1439,7 +1562,7 @@ def _archive_profile_handler(
                     external_reference=str(latest_version),
                     result=result,
                 )
-                return SkillExecutionResult(output=result)
+                return SkillCandidate(output=result)
             return _profile_conflict_input_result(
                 original=current,
                 desired=accepted,
@@ -1459,7 +1582,7 @@ def _archive_profile_handler(
             external_reference=str(updated_version),
             result=result,
         )
-        return SkillExecutionResult(output=result)
+        return SkillCandidate(output=result)
 
     return handler
 
@@ -1478,8 +1601,8 @@ def _premium_budget_handler(
 
     raw_budget = context.input_data.get("premium_budget")
     if raw_budget is None:
-        return SkillExecutionResult(
-            input_requests=(
+        return SkillNeedsInput(
+            requests=(
                 InputRequest(
                     path="/premium_budget",
                     prompt=(
@@ -1511,7 +1634,7 @@ def _premium_budget_handler(
             "以下有效保单缺少年度保费，当前预算比较没有计入这些未知金额："
             + "、".join(missing_policy_ids)
         )
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "budget_status": (
                 "confirmed_with_warnings" if validation_warnings else "confirmed"
@@ -1695,7 +1818,7 @@ def _existing_coverage_handler(
             "validation_warnings。"
         )
 
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "coverage_status": (
                 "confirmed_with_warnings" if validation_warnings else "confirmed"
@@ -1730,25 +1853,22 @@ def _allocation_handler(
     相等校验并再次造成合法方案终态失败。
     """
 
-    archived = _dependency_output(context, _ARCHIVE_PROFILE_STEP)
-    budget_output = _dependency_output(context, _PREMIUM_BUDGET_STEP)
-    existing_output = _dependency_output(context, _EXISTING_COVERAGE_STEP)
-    profile = CustomerProfile.model_validate(archived["profile"])
+    pricing_input = CoveragePricingWorkflowInput.model_validate(context.input_data)
+    # 这里读取的是主 Workflow 已确认后交接的不可变快照，不重新读取客户档案或预算。
+    # 每个 Workflow Run 因此只改变模型生成的方案，不会让外部数据变化混进质量迭代。
+    profile = pricing_input.archived_profile.profile
     if profile.coverage_needs is None:
         raise ValueError("coverage_needs must be complete before allocation")
-    budget = AnnualPremiumBudget.model_validate(budget_output["premium_budget"])
-    existing_snapshot = existing_output.get("existing_coverage")
-    if not isinstance(existing_snapshot, dict):
-        raise ValueError("existing coverage must be available before allocation")
-    existing_amounts = ExistingCoverageAmounts.model_validate(
-        existing_snapshot["amounts"]
-    )
+    budget_output = pricing_input.budget_snapshot.model_dump(mode="json")
+    budget = pricing_input.budget_snapshot.premium_budget
+    existing_snapshot = pricing_input.existing_coverage_snapshot.existing_coverage
+    existing_amounts = existing_snapshot.amounts
     draft = CoverageAllocationDraft.model_validate(context.prepared_input)
 
     validation_warnings: list[str] = []
     for source_warnings in (
         budget_output.get("validation_warnings", []),
-        existing_snapshot.get("validation_warnings", []),
+        existing_snapshot.validation_warnings,
     ):
         if isinstance(source_warnings, list):
             validation_warnings.extend(str(item) for item in source_warnings)
@@ -1995,24 +2115,40 @@ def _allocation_handler(
     table = CoverageAllocationTable(
         key_insured_member_ids=draft.key_insured_member_ids,
         tier_allocations=[tier_result],
-        existing_coverage_source=str(existing_snapshot["source"]),
-        existing_coverage_confirmation_reason=str(
-            existing_snapshot["confirmation_reason"]
-        ),
+        existing_coverage_source=existing_snapshot.source,
+        existing_coverage_confirmation_reason=existing_snapshot.confirmation_reason,
         assumptions=draft.assumptions,
         missing_information_notes=draft.missing_information_notes,
         validation_warnings=validation_warnings,
     )
+    # 保额分配的人工审核由 Node Convergence 执行。Handler 只产生结构化 Candidate；
+    # HumanEvaluator 会从同一 Candidate 重建完整摘要，因此审核展示与正式候选不会分叉。
+    return SkillCandidate(output={"allocation_table": table.model_dump(mode="json")})
+
+
+def _allocation_review_request(context: EvaluationContext) -> ReviewRequest:
+    """从保额分配 Candidate 构造第三阶段人工审核请求。
+
+    原流程在 `_allocation_handler` 中一边生产结果一边决定是否等待 Review。Node
+    Convergence 把两件事拆开后，本函数仍按原来的字段顺序展示预算、警告和八维摘要，
+    但审核身份、轮次和下一轮反馈由通用 Loop 运行时负责。若省略本函数而只让 UI 展示
+    Candidate 原始 JSON，客户会失去原有的核对重点和风险说明。
+    """
+
+    table = CoverageAllocationTable.model_validate(
+        context.candidate["allocation_table"]
+    )
+    tier = table.tier_allocations[0]
     review_summary = {
-        "tier": tier_result.tier.value,
+        "tier": tier.tier.value,
         "estimated_budget_comparison": [
-            tier_result.estimated_budget_comparison_min,
-            tier_result.estimated_budget_comparison_max,
+            tier.estimated_budget_comparison_min,
+            tier.estimated_budget_comparison_max,
         ],
-        "within_maximum": tier_result.estimated_within_budget_maximum,
-        "below_minimum": tier_result.estimated_below_budget_minimum,
-        "over_budget_amount": tier_result.estimated_over_budget_amount,
-        "validation_warnings": validation_warnings,
+        "within_maximum": tier.estimated_within_budget_maximum,
+        "below_minimum": tier.estimated_below_budget_minimum,
+        "over_budget_amount": tier.estimated_over_budget_amount,
+        "validation_warnings": table.validation_warnings,
         "dimensions": [
             {
                 "dimension": dimension.dimension.value,
@@ -2025,30 +2161,28 @@ def _allocation_handler(
                 "remaining_gap": dimension.remaining_gap_amount,
                 "excess_existing": dimension.excess_existing_amount,
             }
-            for dimension in tier_result.dimensions
+            for dimension in tier.dimensions
         ],
     }
-    return SkillExecutionResult(
-        output={"allocation_table": table.model_dump(mode="json")},
-        review_request=ReviewRequest(
-            prompt=(
-                "平衡档保额分配表已经生成。业务偏差不会再直接终止任务，请重点核对"
-                " validation_warnings、各维度基线目标、程序汇总的调整后目标、维度级"
-                "已有保障、成员或家庭责任、计划新增、未补足缺口和预算状态。若认可"
-                "请选择 accept；如需修改请选择 revise，并说明要调整的维度、成员、"
-                "险种、金额或优先级。\n\n调整、预算与警告摘要：\n"
-                + json.dumps(
-                    review_summary,
-                    ensure_ascii=False,
-                    indent=2,
-                    default=str,
-                )
-            ),
-            risk=(
-                "本阶段只调整任务内方案，不写入客户档案或提交投保；接受前应核对"
-                " validation_warnings。"
-            ),
+    return ReviewRequest(
+        prompt=(
+            "平衡档保额分配表已经生成。业务偏差不会再直接终止任务，请重点核对"
+            " validation_warnings、各维度基线目标、程序汇总的调整后目标、维度级"
+            "已有保障、成员或家庭责任、计划新增、未补足缺口和预算状态。若认可"
+            "请选择 accept；如需修改请选择 revise，并说明要调整的维度、成员、"
+            "险种、金额或优先级。\n\n调整、预算与警告摘要：\n"
+            + json.dumps(
+                review_summary,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            )
         ),
+        risk=(
+            "本阶段只调整任务内方案，不写入客户档案或提交投保；接受前应核对"
+            " validation_warnings。"
+        ),
+        candidate_revision=context.candidate_revision,
     )
 
 
@@ -2084,12 +2218,11 @@ def _premium_review_prompt(
 ) -> str:
     """从规范化结果生成阶段 4 客户必须完整审阅的产品方案 Markdown。
 
-    `PremiumCalculationResult` 是阶段 4 的结构化权威结果，而等待 Review 的 DeerFlow
-    适配层出于上下文预算和交互定位安全，只向 Lead Agent 投影
-    `ReviewRequest.prompt`，不会重复暴露完整步骤输出。本函数把客户当前必须看到的
-    `option.products` 编入该 prompt，使具体产品、被保险人、保额与保费和持久化结果
-    使用同一事实源。若缺少这一步，Lead Agent 只能看到 `product_count`，只能自行概括
-    或省略产品名称。
+    `PremiumCalculationResult` 是阶段 4 的结构化权威结果，而 Workflow Convergence 的
+    HumanEvaluator 通过本函数生成 `ReviewRequest.prompt`。本函数把客户当前必须看到的
+    `option.products` 编入该 prompt，使具体产品、被保险人、保额与保费和正式 Candidate
+    使用同一事实源。若缺少这一步，Lead Agent 只能自行概括，容易省略产品名称或把
+    不同 Run 的数据混在一起。
 
     产品按 `profile.members` 的档案顺序分组；同一成员内保留 Handler 规范化后的产品
     顺序。保障覆盖不是根据“阶段 3 是否存在八个维度”推断，而是使用每个产品真实的
@@ -2278,7 +2411,7 @@ def _premium_review_prompt(
             "",
             "- 接受（accept）：接受本产品组合并继续后续理赔说明。",
             "- 修改（revise）：说明希望调整的成员、险种、保额、产品或预算目标；"
-            "系统会回到阶段 3 保额分配并重新试算。",
+            "系统会新建一轮并重新执行阶段 3 保额分配与阶段 4 保费试算。",
         ]
     )
     return "\n".join(sections)
@@ -2299,17 +2432,20 @@ def _premium_calculation_handler(
     终态错误。
     """
 
-    archived = _dependency_output(context, _ARCHIVE_PROFILE_STEP)
-    budget_output = _dependency_output(context, _PREMIUM_BUDGET_STEP)
+    pricing_input = CoveragePricingWorkflowInput.model_validate(context.input_data)
+    budget_output = pricing_input.budget_snapshot.model_dump(mode="json")
     allocation_output = _dependency_output(context, _ALLOCATION_STEP)
-    profile = CustomerProfile.model_validate(archived["profile"])
-    budget = AnnualPremiumBudget.model_validate(budget_output["premium_budget"])
+    profile = pricing_input.archived_profile.profile
+    budget = pricing_input.budget_snapshot.premium_budget
     allocation = CoverageAllocationTable.model_validate(
         allocation_output["allocation_table"]
     )
     draft = PremiumCalculationDraft.model_validate(context.prepared_input)
-    existing_annual_premium, missing_policy_ids = _existing_annual_premium_summary(
-        profile, context
+    # 预算步骤已经按主任务的测算日固定了现有保费口径。新 Workflow Run 直接复用该
+    # 快照，避免跨过午夜或外部档案变化后，同一轮保额与保费使用不同测算基线。
+    existing_annual_premium = pricing_input.budget_snapshot.known_existing_annual_premium
+    missing_policy_ids = list(
+        pricing_input.budget_snapshot.policies_missing_annual_premium
     )
     members_by_id = {member.id: member for member in profile.members}
     tier_allocation = allocation.tier_allocations[0]
@@ -2500,26 +2636,68 @@ def _premium_calculation_handler(
         budget_adjustment_summary=draft.budget_adjustment_summary,
         validation_warnings=validation_warnings,
     )
-    # 等待 Review 的 DeerFlow 投影只传递 `ReviewRequest.prompt`，不会携带完整步骤输出。
-    # 因此必须在这里使用已经规范化的 `option` 构造产品明细；如果仍只提供
-    # `product_count`，Lead Agent 没有可信数据可列出具体产品，只能自行概括。
-    review_prompt = _premium_review_prompt(
-        option=option,
-        profile=profile,
-        tier_lines=tier_lines,
-        budget=budget,
-        validation_warnings=validation_warnings,
+    # 产品明细审核已经提升为子 Workflow 的 Workflow Convergence。当前 Handler 只返回
+    # 保费 Candidate；Supervisor 会在整个“保额分配→保费试算”Run 结束后，从正式结果
+    # 中生成原有完整产品表格，用户提出修改时创建新的 Run，而不是物理回退步骤。
+    return SkillCandidate(
+        output={"premium_calculation": result.model_dump(mode="json")}
     )
-    return SkillExecutionResult(
-        output={"premium_calculation": result.model_dump(mode="json")},
-        review_request=ReviewRequest(
-            prompt=review_prompt,
-            risk=(
-                "选择 revise 会使当前保额分配和本次保费试算同时失效并重新生成；"
-                "接受前应逐项核对具体产品、被保险人、保额、保费、保障期限和 "
-                "validation_warnings。"
-            ),
+
+
+def _pricing_result_handler(context: SkillExecutionContext) -> SkillExecutionResult:
+    """把同一 Workflow Run 的保额和保费合并成唯一正式结果 Candidate。
+
+    本 Handler 是 Subworkflow 的终点 Node，只做强类型装配，不调用模型、不新增业务
+    判断。`TaskDefinition.result_step_id` 指向它以后，WorkflowSupervisor 会先使用
+    `CoveragePricingResult` 校验完整结果，再交给 Workflow Convergence；没有这个终点，
+    主 Workflow 无法只通过一个 child 结果同时取得同一 Run 的保额表和保费方案。
+    """
+
+    allocation_output = _dependency_output(context, _ALLOCATION_STEP)
+    premium_output = _dependency_output(context, _PREMIUM_CALCULATION_STEP)
+    result = CoveragePricingResult(
+        allocation_table=CoverageAllocationTable.model_validate(
+            allocation_output["allocation_table"]
         ),
+        premium_calculation=PremiumCalculationResult.model_validate(
+            premium_output["premium_calculation"]
+        ),
+    )
+    return SkillCandidate(output=result.model_dump(mode="json"))
+
+
+def _pricing_review_request(context: EvaluationContext) -> ReviewRequest:
+    """从 Subworkflow 正式 Candidate 构造第四阶段完整产品审核请求。
+
+    该 HumanEvaluator 运行在 Workflow Supervisor 上，`context.step` 因此为 `None`。
+    产品、被保险人、关联责任、保额、保费、期限与警告全部从
+    `EvaluationContext.candidate` 读取；档案和预算只从本 Run 的强类型输入读取。这样
+    用户选择 revise 时，框架可以丢弃整轮 Run 并创建新 Run，而不需要跳回内部节点。
+    """
+
+    result = CoveragePricingResult.model_validate(context.candidate)
+    pricing_input = CoveragePricingWorkflowInput.model_validate(context.input_data)
+    tier_allocation = result.allocation_table.tier_allocations[0]
+    tier_lines = {
+        line.line_id: line
+        for dimension_allocation in tier_allocation.dimensions
+        for line in dimension_allocation.lines
+    }
+    return ReviewRequest(
+        prompt=_premium_review_prompt(
+            option=result.premium_calculation.plan_option,
+            profile=pricing_input.archived_profile.profile,
+            tier_lines=tier_lines,
+            budget=pricing_input.budget_snapshot.premium_budget,
+            validation_warnings=result.premium_calculation.validation_warnings,
+        ),
+        risk=(
+            "选择 revise 会把当前 Candidate 记为 rejected，并创建新的 Workflow Run "
+            "重新生成保额分配和保费试算；旧 Run 仍保留在任务树中供审计。"
+            "接受前应逐项核对具体产品、被保险人、保额、保费、保障期限和 "
+            "validation_warnings。"
+        ),
+        candidate_revision=context.candidate_revision,
     )
 
 
@@ -2533,9 +2711,9 @@ def _claims_verification_handler(
     因为完全删除后最终报告无法提醒客户哪些中国平安产品尚无理赔说明。
     """
 
-    premium_output = _dependency_output(context, _PREMIUM_CALCULATION_STEP)
+    pricing_output = _dependency_output(context, _PRICING_SUBWORKFLOW_STEP)
     premium = PremiumCalculationResult.model_validate(
-        premium_output["premium_calculation"]
+        pricing_output["premium_calculation"]
     )
     recommended = premium.plan_option
     verification = ClaimsVerification.model_validate(context.prepared_input)
@@ -2593,7 +2771,7 @@ def _claims_verification_handler(
     verification = verification.model_copy(
         update={"validation_warnings": validation_warnings}
     )
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={"claims_verification": verification.model_dump(mode="json")}
     )
 
@@ -2612,8 +2790,9 @@ def _final_report_handler(
     archived = _dependency_output(context, _ARCHIVE_PROFILE_STEP)
     budget = _dependency_output(context, _PREMIUM_BUDGET_STEP)
     existing = _dependency_output(context, _EXISTING_COVERAGE_STEP)
-    allocation = _dependency_output(context, _ALLOCATION_STEP)
-    premium = _dependency_output(context, _PREMIUM_CALCULATION_STEP)
+    pricing = _dependency_output(context, _PRICING_SUBWORKFLOW_STEP)
+    allocation = {"allocation_table": pricing["allocation_table"]}
+    premium = {"premium_calculation": pricing["premium_calculation"]}
     claims = _dependency_output(context, _CLAIMS_VERIFICATION_STEP)
     # `FinalPlanNarrative` 的默认值只代表 Workflow Model 没有提供这段文字，并不代表
     # 相关业务结论成立。这里把缺失文案变成最终警告，同时继续汇总结构化结果；若省略
@@ -2660,7 +2839,7 @@ def _final_report_handler(
         if isinstance(source_warnings, list):
             validation_warnings.extend(str(item) for item in source_warnings)
     validation_warnings = list(dict.fromkeys(validation_warnings))
-    return SkillExecutionResult(
+    return SkillCandidate(
         output={
             "customer_id": archived["customer_id"],
             "profile_version": archived["profile_version"],
@@ -2676,7 +2855,7 @@ def _final_report_handler(
     )
 
 
-def build_plan_recommendation_skill_bindings(
+def _build_plan_recommendation_skill_bindings(
     profiles: CustomerProfileMemoryModule,
 ) -> tuple[SkillBinding, ...]:
     """构造方案推荐的全部局部 Skill 绑定。
@@ -2702,8 +2881,8 @@ def build_plan_recommendation_skill_bindings(
                 name="insurance-plan-profile-draft",
                 version=PLAN_RECOMMENDATION_SKILL_VERSION,
                 description=(
-                    "初次执行返回空 patch；收到 revision_feedback 后，仅根据用户修改"
-                    "意见在 previous_output.profile 上生成受限 JSON Pointer Patch。"
+                    "初次执行返回空 patch；收到 iteration_feedback 后，仅根据用户修改"
+                    "意见在 previous_candidate.profile 上生成受限 JSON Pointer Patch。"
                 ),
                 input_model=ProfileDraftSkillInput,
                 side_effect=SideEffectLevel.NONE,
@@ -2795,6 +2974,19 @@ def build_plan_recommendation_skill_bindings(
         ),
         bind_skill(
             SkillDefinition(
+                name="insurance-plan-assemble-pricing-result",
+                version=PLAN_RECOMMENDATION_SKILL_VERSION,
+                description=(
+                    "把同一 Workflow Run 的保额分配和保费试算装配成唯一正式结果；"
+                    "不生成新业务内容。"
+                ),
+                input_model=EmptySkillInput,
+                side_effect=SideEffectLevel.NONE,
+            ),
+            _pricing_result_handler,
+        ),
+        bind_skill(
+            SkillDefinition(
                 name="insurance-plan-verify-claims",
                 version=PLAN_RECOMMENDATION_SKILL_VERSION,
                 description=(
@@ -2828,11 +3020,12 @@ def build_plan_recommendation_skill_bindings(
 
 
 def build_plan_recommendation_task_definition() -> TaskDefinition:
-    """编译保险方案推荐的静态 DAG 与三条受控反馈边。
+    """编译面向客户的方案推荐主 Workflow。
 
-    档案 Review 和保额 Review 均回到自身；保费 Review 回到保额分配。真实档案归档
-    位于档案 Review 的严格下游，因此不会进入可重放区间；``WorkflowCatalog`` 会在
-    装配期再次依据 SideEffectLevel 验证这一点。
+    主 Workflow 只在档案草稿 Node 上执行质量迭代；真实档案归档、预算和已有保障
+    随后各执行一次。“保额分配→保费试算”由独立 Subworkflow 负责，主 Workflow 只
+    接收其已经通过 Workflow Convergence 的 `CoveragePricingResult`。这种边界保证
+    产品审核 revise 会创建新的完整 Run，不会清空或跳回主 DAG 中的任意步骤。
     """
 
     return (
@@ -2848,23 +3041,18 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                 system_prompt=(
                     "你负责中国家庭客户的保险方案推荐。每次必须调用当前 DAG 节点唯一"
                     "绑定的 Tool，并严格遵守参数 Schema。客户档案、年度预算和 dependency_"
-                    "outputs 是本任务事实；revision_feedback 是用户对上一版结果的明确"
-                    "修改意见。档案 Review 只能修改 revision_feedback.instructions 中"
+                    "outputs 是本任务事实；iteration_feedback 是用户对上一版 Candidate"
+                    "的明确修改意见。档案 Review 只能修改 iteration_feedback.instructions "
+                    "中"
                     "用户明确指定的字段，禁止根据收入、职业等修改自动联动其它档案字段；"
                     "例如只修改年收入时不得同时改写身故或伤残目标，派生目标调整应留到"
                     "保额分配阶段。不得修改客户编码、owner、档案版本、DAG 或反馈目标。"
-                    "保额分配时，档案 coverage_needs 的 target_amount 只是比较基线而非"
-                    "固定总额；只生成一个 balanced 平衡档。请尽量生成实际有依据的八维、"
-                    "成员/家庭责任、planned_new_amount、adjustment_factors 和说明，但"
-                    "不要为了形式完整编造信息。member_id 可选，填写时必须来自档案；"
-                    "不要提交可由 Handler 计算的调整后目标合计、已有保障行级分摊或"
-                    "allocation_scope。Handler 会补齐缺失维度，汇总分配行目标，套用"
-                    "维度级已有保障，并把成员未覆盖、新增超过缺口、预算超限和说明缺失"
-                    "写入 validation_warnings。此类业务偏差不需要通过伪造数据来规避。"
-                    "产品和保费阶段只能使用中国平安及具体产品名称，member_id 和 "
-                    "allocation_line_id 必须引用 dependency_outputs 中真实存在的对象；"
-                    "其它覆盖不足、成员不匹配或预算偏差会由 Handler 警告。产品、费率"
-                    "和条款由你使用既有知识生成，不联网、不查产品库/费率库/条款库。"
+                    "进入 converge-coverage-and-premiums 时，必须把 archive-profile、"
+                    "confirm-premium-budget 和 confirm-existing-coverage 的完成输出逐字段"
+                    "原样复制到 Subworkflow 输入：archived_profile 对应 archive-profile，"
+                    "budget_snapshot 对应 confirm-premium-budget，"
+                    "existing_coverage_snapshot 对应 confirm-existing-coverage。不能概括、"
+                    "补写或重新推断任何事实。"
                     "理赔阶段尽量说明能赔、赔多少、不能赔、材料和健康告知风险；缺少"
                     "部分说明会被保留为警告，不应编造内容。按当前演示要求，不输出"
                     "“非正式报价”“仅供参考”“需人工核保或条款核验”等总括免责声明；"
@@ -2875,7 +3063,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                     "更新；本工作流不得自行写回方案目标。"
                 ),
                 model_name=None,
-                prompt_version="7",
+                prompt_version="8",
             ),
             input_model=PlanRecommendationTaskInput,
         )
@@ -2896,10 +3084,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
             ),
             after=_LOAD_PROFILE_STEP,
             description="阶段1：完整展示档案草稿，按用户意见修改并反复确认。",
-            review_policy=ReviewPolicy(
-                revise_to_step_id=_PROFILE_DRAFT_STEP,
-                max_revisions=16,
-            ),
+            convergence=_human_convergence(_PROFILE_REVIEW_EVALUATOR),
         )
         .step(
             _ARCHIVE_PROFILE_STEP,
@@ -2940,42 +3125,19 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
             ),
             agent_mode=StepAgentMode.DISABLED,
         )
-        .step(
-            _ALLOCATION_STEP,
-            skill(
-                "insurance-plan-allocate-coverage",
-                PLAN_RECOMMENDATION_SKILL_VERSION,
-            ),
+        .subworkflow(
+            _PRICING_SUBWORKFLOW_STEP,
+            INSURANCE_WORKFLOW_NAMESPACE,
+            PLAN_RECOMMENDATION_PRICING_TASK_NAME,
+            definition_version=PLAN_RECOMMENDATION_TASK_VERSION,
             after=(
                 _ARCHIVE_PROFILE_STEP,
                 _PREMIUM_BUDGET_STEP,
                 _EXISTING_COVERAGE_STEP,
             ),
             description=(
-                "阶段3：以档案目标为基线，生成单平衡档逐维、成员和险种责任级分配。"
-            ),
-            review_policy=ReviewPolicy(
-                revise_to_step_id=_ALLOCATION_STEP,
-                max_revisions=16,
-            ),
-        )
-        .step(
-            _PREMIUM_CALCULATION_STEP,
-            skill(
-                "insurance-plan-calculate-premiums",
-                PLAN_RECOMMENDATION_SKILL_VERSION,
-            ),
-            after=(
-                _ARCHIVE_PROFILE_STEP,
-                _PREMIUM_BUDGET_STEP,
-                _ALLOCATION_STEP,
-            ),
-            description=(
-                "阶段4：生成并逐项展示中国平安具体产品及保费；修改时回到保额分配。"
-            ),
-            review_policy=ReviewPolicy(
-                revise_to_step_id=_ALLOCATION_STEP,
-                max_revisions=16,
+                "阶段3至4：把三份已确认上游输出原样交给独立 Subworkflow；其内部先"
+                "审核保额分配，再生成并审核中国平安具体产品及保费。"
             ),
         )
         .step(
@@ -2986,8 +3148,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
             ),
             after=(
                 _ARCHIVE_PROFILE_STEP,
-                _ALLOCATION_STEP,
-                _PREMIUM_CALCULATION_STEP,
+                _PRICING_SUBWORKFLOW_STEP,
             ),
             description="阶段5：生成可用的理赔说明、健康告知、核保风险及缺失警告。",
         )
@@ -3001,8 +3162,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                 _ARCHIVE_PROFILE_STEP,
                 _PREMIUM_BUDGET_STEP,
                 _EXISTING_COVERAGE_STEP,
-                _ALLOCATION_STEP,
-                _PREMIUM_CALCULATION_STEP,
+                _PRICING_SUBWORKFLOW_STEP,
                 _CLAIMS_VERIFICATION_STEP,
             ),
             description="汇总已确认的全部阶段结果，形成客户可直接阅读的完整方案。",
@@ -3011,13 +3171,134 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
     )
 
 
-def build_plan_recommendation_task_registration(
-    profiles: CustomerProfileMemoryModule,
-) -> TaskRegistration:
-    """返回可加入保险 ``WorkflowCatalog`` 的完整方案推荐注册项。"""
+def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
+    """编译“保额分配→保费试算”的可独立迭代 Subworkflow。
 
-    definition = build_plan_recommendation_task_definition()
-    return task_registration(
-        definition,
-        *build_plan_recommendation_skill_bindings(profiles),
+    `allocate-coverage` 使用 Node Convergence，让客户先把保额、成员和责任核对清楚；
+    `assemble-pricing-result` 是唯一终点，并通过 `CoveragePricingResult` 同时提交本 Run
+    的保额与保费。Workflow Convergence 在终点之后逐项展示产品，revise 时由
+    WorkflowSupervisor 创建全新 Workflow Run，因此无需声明任何跳转目标。
+    """
+
+    return (
+        workflow(
+            PLAN_RECOMMENDATION_PRICING_TASK_NAME,
+            workflow_namespace=INSURANCE_WORKFLOW_NAMESPACE,
+            version=PLAN_RECOMMENDATION_TASK_VERSION,
+            description=(
+                "根据已确认档案、预算和已有保障，反复收敛单平衡档保额分配与中国平安"
+                "产品保费方案。"
+            ),
+            agent=WorkflowAgentDefinition(
+                system_prompt=(
+                    "你负责保险方案推荐中的保额分配与保费试算。每次必须调用当前 DAG "
+                    "节点唯一绑定的 Tool，并严格遵守参数 Schema。input_data 中的已归档"
+                    "档案、预算快照和已有保障快照是本 Run 的固定事实，不得改写。"
+                    "iteration_feedback 是客户对上一版 Candidate 的明确修改意见，必须"
+                    "优先处理，但不得借此修改客户事实、DAG 或 Loop 范围。保额分配时，"
+                    "档案 coverage_needs.target_amount 只是比较基线而非固定总额；只生成"
+                    "一个 balanced 平衡档。请尽量生成实际有依据的八维、成员/家庭责任、"
+                    "planned_new_amount、adjustment_factors 和说明，不要为了形式完整编造"
+                    "信息。member_id 可选，填写时必须来自档案；不要提交可由 Handler "
+                    "计算的调整后目标合计、已有保障行级分摊或 allocation_scope。Handler "
+                    "会补齐缺失维度、汇总分配行目标、套用维度级已有保障，并把成员未"
+                    "覆盖、新增超过缺口、预算超限和说明缺失写入 validation_warnings。"
+                    "产品和保费阶段只能使用中国平安及具体产品名称，member_id 和 "
+                    "allocation_line_id 必须引用 dependency_outputs 中真实对象；覆盖不足、"
+                    "成员不匹配或预算偏差由 Handler 记录警告。产品、费率和条款使用既有"
+                    "知识生成，不联网、不查询产品库、费率库或条款库。"
+                ),
+                model_name=None,
+                prompt_version="8",
+            ),
+            input_model=CoveragePricingWorkflowInput,
+            convergence=_human_convergence(_PRICING_REVIEW_EVALUATOR),
+            result_step_id=_PRICING_RESULT_STEP,
+            result_model=CoveragePricingResult,
+        )
+        .step(
+            _ALLOCATION_STEP,
+            skill(
+                "insurance-plan-allocate-coverage",
+                PLAN_RECOMMENDATION_SKILL_VERSION,
+            ),
+            description=(
+                "阶段3：以已确认档案目标为基线，生成单平衡档逐维、成员和责任级分配。"
+            ),
+            convergence=_human_convergence(_ALLOCATION_REVIEW_EVALUATOR),
+        )
+        .step(
+            _PREMIUM_CALCULATION_STEP,
+            skill(
+                "insurance-plan-calculate-premiums",
+                PLAN_RECOMMENDATION_SKILL_VERSION,
+            ),
+            after=_ALLOCATION_STEP,
+            description="阶段4：根据本 Run 已接受的保额分配生成中国平安具体产品及保费。",
+        )
+        .step(
+            _PRICING_RESULT_STEP,
+            skill(
+                "insurance-plan-assemble-pricing-result",
+                PLAN_RECOMMENDATION_SKILL_VERSION,
+            ),
+            after=(_ALLOCATION_STEP, _PREMIUM_CALCULATION_STEP),
+            description="装配本 Run 的保额与保费，形成供 Workflow Convergence 审核的结果。",
+            agent_mode=StepAgentMode.DISABLED,
+        )
+        .build()
     )
+
+
+def build_plan_recommendation_task_registrations(
+    profiles: CustomerProfileMemoryModule,
+) -> tuple[TaskRegistration, TaskRegistration]:
+    """返回主 Workflow 与保额保费 Subworkflow 的两份独立注册项。
+
+    每张 `TaskRegistration` 只绑定自身 DAG 实际引用的 Skill 和 HumanEvaluator。若把全部
+    能力塞进同一注册项，Subworkflow 会看见档案写入 Handler，主 Workflow 也会看见只应
+    由 child 使用的生产工具，破坏 Catalog 的局部能力边界。调用方必须用 `extend` 同时
+    加入返回的两项；只注册主项会在 Catalog 装配期报告 Subworkflow 定义缺失。
+    """
+
+    bindings = _build_plan_recommendation_skill_bindings(profiles)
+    by_name = {binding.definition.name: binding for binding in bindings}
+    main_skill_names = (
+        "insurance-plan-load-profile",
+        "insurance-plan-profile-draft",
+        "insurance-plan-archive-profile",
+        "insurance-plan-confirm-budget",
+        "insurance-plan-confirm-existing-coverage",
+        "insurance-plan-verify-claims",
+        "insurance-plan-final-report",
+    )
+    pricing_skill_names = (
+        "insurance-plan-allocate-coverage",
+        "insurance-plan-calculate-premiums",
+        "insurance-plan-assemble-pricing-result",
+    )
+    main_registration = task_registration(
+        build_plan_recommendation_task_definition(),
+        *(by_name[name] for name in main_skill_names),
+        evaluators=(
+            bind_evaluator(
+                _PROFILE_REVIEW_EVALUATOR,
+                human_prompt_builder=_profile_review_request,
+            ),
+        ),
+    )
+    pricing_registration = task_registration(
+        build_plan_recommendation_pricing_task_definition(),
+        *(by_name[name] for name in pricing_skill_names),
+        evaluators=(
+            bind_evaluator(
+                _ALLOCATION_REVIEW_EVALUATOR,
+                human_prompt_builder=_allocation_review_request,
+            ),
+            bind_evaluator(
+                _PRICING_REVIEW_EVALUATOR,
+                human_prompt_builder=_pricing_review_request,
+            ),
+        ),
+    )
+    return (main_registration, pricing_registration)

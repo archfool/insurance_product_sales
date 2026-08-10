@@ -12,7 +12,7 @@
 - `business_platform.subject_memory`：按 owner/subject 隔离的版本化 JSON 文档，以及启动期
   可组合的 `SubjectMemoryModule` / `SubjectMemoryCatalog`；
 - `business_platform.verticals.insurance`：保险领域模型、可选客户档案模块、保障检视
-  和基于受控 Review 的方案推荐。
+  和基于 Convergence 质量循环的方案推荐。
 
 `business_platform.integrations.deerflow` 是唯一的 DeerFlow 适配层。安装
 `business-domain[deerflow]` 时，它通过 `deerflow.gateway_extensions` entry point
@@ -48,13 +48,21 @@ REQUIRED Skill 的模型准备/Tool 协议修复与 Python Handler 使用两个�
 `last_protocol_error`；实际 Handler 超时才使用 `SkillExecutionTimeoutError`。当前唯一
 Tool 已携带完整 input Schema，因此 request payload 不再复制 Schema；持久化 Agent
 消息保持完整审计内容，但发送给模型的旧请求会删除过期业务快照，旧 Tool args 只投影
-`action/reason`。当前请求中的最新输入、依赖输出和 revision feedback 始终是唯一事实源。
+`action/reason`。当前请求中的最新输入、依赖输出和 Policy 获准传递的 iteration feedback
+是唯一事实源。
 
-工作流的修改循环使用 `ReviewPolicy`，不把回边加入静态 DAG。用户提交当前
-`reviewed_revision` 后，Engine 可以接受候选，或保存修改意见并把固定祖先及受影响
-后代恢复为 `PENDING`。Catalog 会拒绝反馈重放区间中的真实写入和 Subworkflow。
+工作流的修改循环由 `ConvergencePolicy`、Evaluator、`LoopExecution` 和
+`IterationRecord` 共同完成，不在静态 DAG 中加入回边，也不清空旧节点。Policy 可配置
+在一个 `WorkflowStep` 或整个 `TaskDefinition`；Rule、AI、Human、External 和 Composite
+Evaluator 共用 ACCEPT/ITERATE/NEEDS_HUMAN/FAIL 协议。Human Review 使用当前
+`candidate_revision` 防止旧回答误投，Confirmation 固定在 Candidate 接受后执行。
+整个 Workflow 循环由 Supervisor 为每轮创建独立 `WORKFLOW_RUN`，根预算统一限制嵌套
+Loop 的总 iteration 和可选模型用量。`pass_feedback_to_producer` 默认让下一轮
+Handler/Agent 收到未接受原因和修改意见；关闭时反馈仍完整持久化，只是不投影给下一轮
+Producer。
+
 保险方案推荐使用这一能力完成档案、保额和保费的多轮确认；真实档案只在档案 Review
-接受后的独立写入步骤更新。方案推荐 V7 延续 V3 的单平衡档口径，把档案八维目标作为
+接受后的独立写入步骤更新。方案推荐 V8 延续 V3 的单平衡档口径，把档案八维目标作为
 调整前基线，当前只生成一套 `balanced` 平衡档。模型提交责任、计划新增和可选调整依据，
 Handler 计算调整后维度目标、已有保障、缺口、顺序、成员姓名及保费合计。档案与有效
 保单差异、成员或维度未覆盖、调整说明缺失、产品/理赔覆盖不足和预算偏差都进入
@@ -62,10 +70,12 @@ Handler 计算调整后维度目标、已有保障、缺口、顺序、成员姓
 调整后目标均不会被方案 Workflow 自动写回档案；不存在的成员/分配行等不安全引用仍会
 失败，产品公司仍硬性限定为“中国平安”。阶段 4 Review 从规范化产品结果按成员逐项
 展示产品名称、关联维度/责任、保额、保费和期限，并按产品实际引用的分配行计算覆盖
-状态。V2 的单次三档完整输出因 Provider 长度截断而停止使用；以后恢复多档必须分步
-生成。
+状态。V8 还把“保额分配 → 保费试算”提取为独立 Subworkflow：保额分配使用 Node
+Convergence，完整产品/保费 Review 使用 Workflow Convergence，正式结果由
+`CoveragePricingResult` 同时提交同一 Run 的保额表和保费方案。V2 的单次三档完整输出
+因 Provider 长度截断而停止使用；以后恢复多档必须分步生成。
 
-V7 保留 V4 的阶段 1 约束：只修改用户明确点名的档案字段；活动档案 Review 会阻断独立
+V8 保留 V4 的阶段 1 约束：只修改用户明确点名的档案字段；活动档案 Review 会阻断独立
 `insurance_update_customer_profile` 写库。归档时如检测到档案版本变化，系统保留
 乐观锁并展示顶层三方合并候选，用户针对最新版本再次确认后才写入，不再因可恢复的版本
 变化直接终止整项方案任务。
@@ -83,6 +93,10 @@ SQL 部署时，适配层会在 DeerFlow 核心数据库初始化后运行本包
 业务表以 `business_` 为前缀，版本记录保存于 `business_alembic_version`；因此它
 不会修改宿主的 `alembic_version` 或 DeerFlow 表。`database.backend=memory` 时不
 运行 SQL 迁移，而改用内存仓储。
+
+Convergence 改造采用数据库断代：任务树和外部操作表直接修改既有 Alembic 基线，没有
+提供旧业务数据库升级 migration，也不会恢复旧 Review payload。使用本版本时必须从空
+业务数据库按当前基线重建；仅保留旧库的相同 Alembic revision 号不能获得新列和索引。
 
 在本仓库中，`backend/pyproject.toml` 将该目录声明为 editable path dependency，
 所以以下既有入口保持不变：

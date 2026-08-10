@@ -38,7 +38,8 @@ from typing import Self, TypeVar
 from pydantic import BaseModel
 
 from business_platform.workflows.models import (
-    ReviewPolicy,
+    ConvergencePolicy,
+    LoopBudget,
     RouterCandidate,
     RouterDefinition,
     StepAgentMode,
@@ -79,10 +80,10 @@ class PipelineNode:
     """一个显式命名的流水线节点。
 
     ``target`` 可以是 ``SkillRef``、``SubworkflowRef`` 或 ``RouterDefinition``。
-    ``description``、``allow_skip``、``agent_mode`` 和 ``review_policy`` 会被
+    ``description``、``allow_skip``、``agent_mode`` 和 ``convergence`` 会被
     ``_workflow_step`` 原样编译为 ``WorkflowStep`` 的同名字段；它们分别声明节点
-    说明、显式跳过权限、当前 Skill 是否需要 LLM Agent，以及用户要求修改时允许走向
-    哪个固定反馈目标。
+    说明、显式跳过权限、当前 Skill 是否需要 LLM Agent，以及是否对当前 Node 的
+    Candidate 进行质量循环。
 
     ``PipelineNode`` 只存在于 Pipeline DSL 的构建期：``_append_stage`` 先为它解析
     ``after`` 和串行关系，再由 ``_workflow_step`` 将它编译为一个 ``WorkflowStep``。
@@ -100,9 +101,9 @@ class PipelineNode:
     allow_skip: bool = False
     # 普通 Skill 是否经过 WorkflowAgent；默认 REQUIRED 保留生成型节点的现有行为。
     agent_mode: StepAgentMode = StepAgentMode.REQUIRED
-    # 普通 Skill 的可选受控反馈策略。该字段只描述定义期固定边，不携带任何运行时
-    # 用户意见；实际 ReviewResponse 仍由 WorkflowEngine 校验和持久化。
-    review_policy: ReviewPolicy | None = None
+    # 可选 Node Convergence。Skill、Subworkflow 与 Router 都可以使用；运行时只重做
+    # 当前 Node，不会把多个 Node 隐式组成循环区域。
+    convergence: ConvergencePolicy | None = None
 
     def __post_init__(self) -> None:
         """校验节点 ID 可作为 DAG 中唯一且可持久化的步骤标识。
@@ -121,13 +122,6 @@ class PipelineNode:
         if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
             raise WorkflowPipelineError(
                 "direct pipeline nodes may not allow agent skip"
-            )
-        if self.review_policy is not None and not isinstance(self.target, SkillRef):
-            # Router 和 Subworkflow 拥有各自的选择与 child 生命周期，不能直接充当
-            # Review 屏障。允许它们声明策略会绕过 WorkflowStep 的同类限制，并使
-            # 运行时无法判断应当保留还是撤销已产生的候选或 child。
-            raise WorkflowPipelineError(
-                "only skill pipeline nodes may declare review_policy"
             )
 
 
@@ -237,7 +231,7 @@ def node(
     description: str = "",  # 当前节点任务说明；编译为 WorkflowStep.description，进入执行请求的 active_step 上下文，不进入 Tool schema。
     allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可设为 True；模型必须通过唯一 Tool 显式返回 SKIP。
     agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
-    review_policy: ReviewPolicy | None = None,  # 可选受控反馈策略；只能用于普通 Skill。
+    convergence: ConvergencePolicy | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Router。
 ) -> PipelineNode:
     """创建一个带稳定 ID 的显式流水线节点。
 
@@ -245,7 +239,7 @@ def node(
     本函数创建同类对象。``description`` 会沿 ``PipelineNode`` → ``WorkflowStep``
     保留；执行时它帮助 LLM 理解当前节点的业务目的，并供 UI/审计展示，但当前节点的
     唯一 Tool 仍由 ``target`` 固定。``allow_skip``、``agent_mode`` 和
-    ``review_policy`` 必须由 Workflow 作者主动声明，不能从 ``description`` 的
+    ``convergence`` 必须由 Workflow 作者主动声明，不能从 ``description`` 的
     自然语言推断。``_coerce_target`` 将字符串快捷写法标准化，随后
     ``_append_stage`` 和 ``_workflow_step`` 分别负责接图和编译。
     """
@@ -256,7 +250,7 @@ def node(
         description=description,
         allow_skip=allow_skip,
         agent_mode=agent_mode,
-        review_policy=review_policy,
+        convergence=convergence,
     )
 
 
@@ -279,6 +273,10 @@ class WorkflowPipeline:
         input_model: type[
             BaseModel
         ],  # 工作流输入的 Pydantic Model；同时服务于根任务、交互补丁和 subworkflow handoff。
+        convergence: ConvergencePolicy | None = None,  # 可选 Workflow Convergence；由 WorkflowSupervisor 管理独立 Run。
+        result_step_id: str | None = None,  # Workflow Convergence 的唯一正式结果节点。
+        result_model: type[BaseModel] | None = None,  # 正式结果的 Pydantic 校验契约。
+        loop_budget: LoopBudget | None = None,  # 根任务整棵嵌套 Loop 的共享预算；None 使用 LoopBudget 默认值。
     ) -> None:
         """初始化一个尚未编译的工作流 DAG 构建器。
 
@@ -304,6 +302,10 @@ class WorkflowPipeline:
         # 相同版本的 Prompt 契约和 Tool scope，而不是读取进程级可变默认值。
         self._agent = agent
         self._input_model = input_model
+        self._convergence = convergence
+        self._result_step_id = result_step_id
+        self._result_model = result_model
+        self._loop_budget = loop_budget or LoopBudget()
         self._steps: list[WorkflowStep] = []
         self._step_ids: set[str] = set()
         self._stages: dict[str, tuple[str, ...]] = {}
@@ -317,7 +319,7 @@ class WorkflowPipeline:
         description: str = "",  # 当前步骤任务说明；编译为 WorkflowStep.description，执行时进入 active_step 上下文，不影响 Tool 绑定或 Skill 选择。
         allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可开启；通过 Tool 显式返回 SKIP。
         agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
-        review_policy: ReviewPolicy | None = None,  # 可选受控反馈策略；Handler 返回 ReviewRequest 时由 Engine 执行。
+        convergence: ConvergencePolicy | None = None,  # 可选 Node Convergence；Candidate 接受前不会解锁下游。
     ) -> Self:
         """追加一个单节点阶段，可依赖已声明的节点或阶段。
 
@@ -325,9 +327,9 @@ class WorkflowPipeline:
         校验 ID 并编译步骤。``description`` 将进入该节点的 ``active_step`` 上下文，
         以帮助 LLM 构造当前固定 Tool 的参数或请求输入；它不会替代
         ``SkillDefinition.description``，也不会扩展 Tool scope。``allow_skip``、
-        ``agent_mode`` 与 ``review_policy`` 都属于版本化 DAG 契约：前者授权
+        ``agent_mode`` 与 ``convergence`` 都属于版本化 DAG 契约：前者授权
         REQUIRED Agent 显式跳过，中间字段决定当前 Skill 是否调用 LLM，最后一个字段
-        固定 Review 的回退目标与修订上限。``subworkflow`` 和 ``router`` 是它的专用
+        固定当前 Node 的 Evaluator、预算和耗尽处理。``subworkflow`` 和 ``router`` 是它的专用
         快捷封装，``build`` 会收集这里加入的步骤。
         """
 
@@ -340,7 +342,7 @@ class WorkflowPipeline:
                     description=description,
                     allow_skip=allow_skip,
                     agent_mode=agent_mode,
-                    review_policy=review_policy,
+                    convergence=convergence,
                 ),
             ),
             after=after,
@@ -356,6 +358,7 @@ class WorkflowPipeline:
         definition_version: str = "1",  # 被调用子工作流定义的精确版本号。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # 子工作流节点说明；编译为 WorkflowStep.description，进入父 Agent 的 handoff 准备上下文，不进入子任务的 Tool schema。
+        convergence: ConvergencePolicy | None = None,  # 对 child 的正式结果做父级 Node Convergence；ITERATE 时创建新 child。
     ) -> Self:
         """追加一个调用并等待独立子工作流的步骤。
 
@@ -375,6 +378,7 @@ class WorkflowPipeline:
             ),
             after=after,
             description=description,
+            convergence=convergence,
         )
 
     def router(
@@ -389,6 +393,7 @@ class WorkflowPipeline:
         prompt: str = "请选择下一步处理方式",  # 请求用户选择时展示的提示文案。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # Router 节点说明；编译为 WorkflowStep.description，进入 Router 建议/选择的 active_step 上下文，不描述候选 Skill Tool。
+        convergence: ConvergencePolicy | None = None,  # 对已选定分支的 Candidate 做 Node Convergence；后续轮次不重新选择。
     ) -> Self:
         """追加一个由规则、LLM 建议和用户选择共同决定目标的受控步骤。
 
@@ -409,6 +414,7 @@ class WorkflowPipeline:
             ),
             after=after,
             description=description,
+            convergence=convergence,
         )
 
     def parallel(
@@ -489,6 +495,7 @@ class WorkflowPipeline:
         | None = None,  # 从源项生成稳定步骤 ID 的可选函数。
         description: Callable[[FanOutItem], str]
         | None = None,  # 为每个展开节点生成任务说明；各值编译为 WorkflowStep.description，进入相应 active_step 上下文，不进入 Tool schema。
+        convergence: ConvergencePolicy | None = None,  # 本次展开的全部 Node 共享同一份 ConvergencePolicy。
     ) -> Self:
         """为固定集合展开同一阶段的并行节点。
 
@@ -501,6 +508,8 @@ class WorkflowPipeline:
         对应 ``WorkflowStep`` 的 ``active_step.description``，用于解释该次展开的具体
         业务目的，而非描述其 Skill Tool。最后调用 ``_append_stage`` 以并行方式接入 DAG。
         它与 ``parallel`` 都创建并行阶段，但仅本方法根据固定集合自动展开。
+        ``convergence`` 会作为同一份不可变 ``ConvergencePolicy`` 交给所有展开节点；
+        如果每项需要不同策略，应改用显式 ``node(...)`` 声明。
         """
 
         expanded: list[PipelineNode] = []
@@ -516,6 +525,7 @@ class WorkflowPipeline:
                     step_id,
                     target(item),
                     description=description(item) if description is not None else "",
+                    convergence=convergence,
                 )
             )
         return self._append_stage(
@@ -538,6 +548,10 @@ class WorkflowPipeline:
             agent=self._agent,
             input_model=self._input_model,
             steps=tuple(self._steps),
+            convergence=self._convergence,
+            result_step_id=self._result_step_id,
+            result_model=self._result_model,
+            loop_budget=self._loop_budget,
         )
 
     def _append_stage(
@@ -645,7 +659,7 @@ class WorkflowPipeline:
                 description=pipeline_node.description,
                 allow_skip=pipeline_node.allow_skip,
                 agent_mode=pipeline_node.agent_mode,
-                review_policy=pipeline_node.review_policy,
+                convergence=pipeline_node.convergence,
             )
         if isinstance(target, SubworkflowRef):
             return WorkflowStep(
@@ -656,7 +670,7 @@ class WorkflowPipeline:
                 description=pipeline_node.description,
                 allow_skip=pipeline_node.allow_skip,
                 agent_mode=pipeline_node.agent_mode,
-                review_policy=pipeline_node.review_policy,
+                convergence=pipeline_node.convergence,
             )
         return WorkflowStep(
             id=pipeline_node.id,
@@ -666,7 +680,7 @@ class WorkflowPipeline:
             description=pipeline_node.description,
             allow_skip=pipeline_node.allow_skip,
             agent_mode=pipeline_node.agent_mode,
-            review_policy=pipeline_node.review_policy,
+            convergence=pipeline_node.convergence,
         )
 
 
@@ -680,6 +694,10 @@ def workflow(
     input_model: type[
         BaseModel
     ],  # 工作流输入的 Pydantic Model；定义会保留类并在运行时校验。
+    convergence: ConvergencePolicy | None = None,  # 可选 Workflow Convergence；非空时必须同时声明 result_step_id/result_model。
+    result_step_id: str | None = None,  # 唯一正式结果来源，必须是终点 Node。
+    result_model: type[BaseModel] | None = None,  # 正式结果的 Pydantic Model。
+    loop_budget: LoopBudget | None = None,  # 根任务共享 Loop 预算；None 使用默认 64 iteration 上限。
 ) -> WorkflowPipeline:
     """创建声明式工作流流水线的便捷入口。
 
@@ -702,6 +720,10 @@ def workflow(
         description=description,
         agent=agent,
         input_model=input_model,
+        convergence=convergence,
+        result_step_id=result_step_id,
+        result_model=result_model,
+        loop_budget=loop_budget,
     )
 
 

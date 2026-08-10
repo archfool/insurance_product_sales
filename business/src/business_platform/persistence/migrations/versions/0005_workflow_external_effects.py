@@ -6,6 +6,10 @@
 
 工作流任务快照记录调度状态，而本表记录一个逻辑外部副作用面向服务商的幂等键与已
 观察结果。确定性主键使并发 worker 收敛到同一意图，而不是静默发出多次副作用。
+
+本文件与 ``0002_workflow_task_tree`` 一样属于当前空数据库断代基线。质量循环新增的
+``iteration_number`` 直接写进建表语句，不为已执行旧版 0005 的数据库补列，也不迁移
+旧 effect 身份；旧业务数据库必须清空后按当前迁移链重建。
 """
 
 from __future__ import annotations
@@ -36,6 +40,9 @@ def upgrade() -> None:
         sa.Column("owner_id", sa.String(length=64), nullable=False),
         sa.Column("task_id", sa.String(length=64), nullable=False),
         sa.Column("step_id", sa.String(length=128), nullable=False),
+        # 同一 Node 在质量循环的不同 iteration 中可以产生不同业务写入。该字段参与
+        # 逻辑唯一键和幂等键生成，使同一轮的重复投递收敛、不同轮次彼此隔离。
+        sa.Column("iteration_number", sa.Integer(), nullable=False),
         sa.Column("effect_name", sa.String(length=128), nullable=False),
         sa.Column("idempotency_key", sa.String(length=64), nullable=False),
         sa.Column("execution_id", sa.String(length=36), nullable=False),
@@ -74,8 +81,14 @@ def upgrade() -> None:
     op.create_index(
         "ix_business_workflow_effect_owner_task_step",
         "business_workflow_external_effects",
-        ["owner_id", "task_id", "step_id"],
+        ["owner_id", "task_id", "step_id", "iteration_number"],
         unique=False,
+    )
+    op.create_index(
+        "uq_business_workflow_effect_logical",
+        "business_workflow_external_effects",
+        ["owner_id", "task_id", "step_id", "iteration_number", "effect_name"],
+        unique=True,
     )
     op.create_index(
         "ix_business_workflow_effect_idempotency",
@@ -90,6 +103,10 @@ def downgrade() -> None:
 
     op.drop_index(
         "ix_business_workflow_effect_idempotency",
+        table_name="business_workflow_external_effects",
+    )
+    op.drop_index(
+        "uq_business_workflow_effect_logical",
         table_name="business_workflow_external_effects",
     )
     op.drop_index(

@@ -14,22 +14,26 @@
 
 ## 核心概念
 
-- `TaskDefinition`：由 `SKILL`、`SUBWORKFLOW` 和受控 `ROUTER` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。根任务、交互补丁和 child handoff 共用该 Pydantic 契约。
+- `TaskDefinition`：由 `SKILL`、`SUBWORKFLOW` 和受控 `ROUTER` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。配置 Workflow Convergence 时，还必须声明唯一的 `result_step_id` 与 `result_model`。
 - `WorkflowStep.agent_mode`：普通 `SKILL` 的节点级执行契约。`REQUIRED` 必须经当前 Workflow 的 LLM 返回唯一 Tool 决定；`DISABLED` 完全跳过模型并直接调用固定 Handler。Router 与 Subworkflow 当前只允许 `REQUIRED`。
 - `WorkflowAgent` / `WorkflowToolScope`：每个定义版本拥有独立 LangChain LLM、Prompt、任务消息历史和局部 Skill/Router 表；父子任务只传递显式业务输入和输出，绝不共享 Agent 消息或 Tool schema。
 - `SkillDefinition`：单个可复用能力的机器可读契约。它的 `input_model` 既生成 LLM Tool JSON Schema，也保留在服务端执行 Pydantic Validator；只有规范化参数才会进入 Handler。
-- `TaskInstance`：可持久化的运行状态，包括输入、各步骤结果、带稳定 ID 的交互记录、任务树谱系和乐观锁版本。
-- `WorkflowEngine`：并行执行已就绪的同级 Skill，并以任务树调度子流程；在追问、确认、选择或子任务屏障处停止，并持久化每次状态变化。
+- `SkillNeedsInput` / `SkillCandidate`：Handler 的两个正常返回分支。前者保存追问和可继续使用的 `continuation_state`；后者保存待评价的 Candidate，以及评价通过后才展示的可选 `ConfirmationRequest`。
+- `ConvergencePolicy` / `Evaluator`：把“结果够不够好”从 Handler 中拆出来。Policy 可以配置在 `WorkflowStep` 或 `TaskDefinition`；Evaluator 支持 Rule、AI、Human、External 和 Composite，统一返回 `ACCEPT`、`ITERATE`、`NEEDS_HUMAN` 或 `FAIL`。
+- `TaskInstance`：可持久化的运行状态，包括输入、各步骤结果、带稳定 ID 的交互记录、任务树谱系、循环预算和乐观锁版本。它可表示直接运行、Workflow 逻辑 Supervisor 或某一轮内部 Workflow Run。
+- `LoopExecution` / `IterationRecord`：分别保存当前循环游标和每轮不可覆盖的审计记录。Candidate 被接受前不会进入正式 `output_data`，旧 Candidate 或旧 Workflow Run 也不会被清空。
+- `WorkflowEngine`：并行执行已就绪的同级 Skill，并以任务树调度子流程；在追问、评价、外部等待、确认、选择或子任务屏障处停止，并持久化每次状态变化。
 - `ExecutionPolicy` / `WorkflowStepExecutor`：Engine 的可替换执行边界。默认 `AgentStepExecutor` 以每台 Engine 最多 8 个并发槽位执行 LLM 节点或直接节点；`REQUIRED` 使用独立的 `agent_timeout_seconds` 完成 `prepare_step()`，仅在 `EXECUTE` 后使用 `handler_timeout_seconds` 调用 `execute_prepared_step()`，`DISABLED` 则只在 Handler 预算内调用 `execute_step_directly()`。
 - `TaskRepository` / `TaskFocusRepository`：前者保存任务状态，后者保存宿主会话中的当前任务焦点；两者都有内存与 SQL 实现。
 - `TaskListCursor` / `TaskListPage`：稳定的 seek pagination 契约；避免列表展示在深页使用 OFFSET 或加载全部任务。
 - `WorkflowPipeline`：开发期的声明式 Builder；按串行、并行和扇出阶段编译为既有的 `TaskDefinition` / `WorkflowStep`，不是新的运行时状态机。
 - `WorkflowCatalog` / `TaskRegistration`：应用启动期将完整任务（定义 + Skill Handler）装配为可复用 `WorkflowEngine` 的静态目录。
 
-内部实现按职责协作：`engine.py` 保留稳定的公开 API 与跨任务推进队列；`control.py` 处理
-步骤状态、交互和汇总归约；`routing.py` 处理受控 Router；`orchestration.py` 处理受管任务树；
-`execution.py` 执行 Handler；`repository.py` 与 `persistence.py` 提供存储。领域代码仍只应依赖
-本包公开入口，不需要感知这些内部文件。
+内部实现按职责协作：`engine.py` 保留公开 API、Convergence 状态机与跨任务推进队列；
+`evaluation.py` 定义评价协议和用量归一化；`registry.py` 保存当前 Workflow 局部可见的
+Evaluator；`control.py` 处理步骤状态、交互和汇总归约；`routing.py` 处理受控 Router；
+`orchestration.py` 处理受管任务树；`execution.py` 执行 Handler；`repository.py` 与
+`persistence.py` 提供存储。领域代码仍只应依赖本包公开入口，不需要感知这些内部文件。
 
 ## 声明式定义新任务
 
@@ -200,8 +204,10 @@ SHA-256 指纹，而不复制回答正文。相同 `interaction_id` 携带完全
 
 ## 子流程与任务树
 
-每个 `SUBWORKFLOW` 步骤只会创建一个独立、可持久化的 child `TaskInstance`。创建与
-父步骤写入 child ID 使用同一原子提交；child 会继承 task_domain、owner、subject、
+每个 `SUBWORKFLOW` 步骤在每个 Node iteration 中至多创建一个独立、可持久化的 child
+`TaskInstance`。未配置 Node Convergence 时只有第一轮，因此仍只创建一个 child；配置后
+每轮会保留自己的 child，不能复用或覆盖上一轮。创建与父步骤写入 child ID 使用同一
+原子提交；child 会继承 task_domain、owner、subject、
 thread、根任务 ID、深度及由父 Workflow LLM 按 child `input_model` 生成的 Tool Schema 构造、再经
 原始 Pydantic Model 校验的显式 handoff，并在
 `input_data["__workflow_parent__"]` 中取得只读的父级元数据。父任务的完整输入和
@@ -212,7 +218,9 @@ thread、根任务 ID、深度及由父 Workflow LLM 按 child `input_model` 生
 
 - 父步骤进入 `WAITING_CHILD`，父任务不会复制 child 的问题或确认；通过树级
   `get_pending_interactions()` 取得的交互会携带 child `task_id`，答案必须精确投递给它。
-- child `COMPLETED` 时，其 `output_data` 深拷贝到父步骤输出，父 DAG 自动继续推进。
+- 直接 child `COMPLETED` 时使用其 `output_data`；配置 Workflow Convergence 的 child
+  由 `WorkflowSupervisor` 把已接受 Run 的 `result_data` 作为正式 child 结果。父步骤只
+  读取正式结果，随后父 DAG 自动继续推进。
 - child `FAILED` 或被直接取消时，父步骤失败，尚未结束的受管 sibling child 会被取消。
 - `get_task_tree(task_id, owner_id=..., task_domain=...)` 可从任意节点读取根任务及全部受管后代，供 Agent
   或 UI 选择当前交互焦点。
@@ -221,28 +229,116 @@ thread、根任务 ID、深度及由父 Workflow LLM 按 child `input_model` 生
 
 ## 中断语义
 
-`suspend()` 是可恢复的用户操作，会完整保留步骤输出和待回答问题；`cancel()` 是终态操作，且不会回滚已经发生的外部副作用。任务树不强制界面采用单一调用栈：同一时间可以存在多个活动任务实例，当前对话焦点仍由调用方决定。
+`suspend()` 是可恢复的用户操作，会完整保留步骤输出、循环游标和待回答问题；
+`cancel()` 是终态操作，且不会回滚已经发生的外部操作。等待用户或外部评价时，Engine
+会先持久化状态并结束当前调用，不会保留仍在运行的 Python 协程。后续回答或回调通过
+稳定的 interaction/evaluation ID 和当前 `candidate_revision` 精确恢复。
 
-引擎每次只推进到下一个稳定屏障。Skill 可以返回 `InputRequest`、
-`ConfirmationRequest` 或带静态 `ReviewPolicy` 的 `ReviewRequest`，当前 Agent Run
-随即结束，后续用户消息再调用 `advance()`。等待用户时不会保留仍在运行的 Python 协程。
+Handler 的正常返回只有两类：
 
-### 受控反馈边
+- `SkillNeedsInput`：本轮还不能形成 Candidate。Engine 进入 `WAITING_INPUT`，并把
+  `continuation_state` 保存到当前 `StepExecution.output`。用户补充资料后继续同一个
+  iteration；已经保存的资料不会自动撤回。若下一次仍缺资料，Handler 可以在原状态上只
+  追加新的 `InputRequest`，因此用户不需要重复提交已经保存的字段。
+- `SkillCandidate`：本轮已经形成一个待评价结果。它可以附带
+  `post_accept_confirmation_request`，但该确认只有在 Convergence 接受 Candidate 后才会
+  显示。
 
-基础 `depends_on` 图始终保持 DAG。需要“修改—重新生成—确认”的步骤在
-`WorkflowStep.review_policy` 中声明固定 `revise_to_step_id` 和默认 16 次的
-`max_revisions`。Handler 返回 `ReviewRequest` 后，Engine 分配单调递增的
-`reviewed_revision`：
+普通 `REQUIRED` Skill 从依赖满足到稳定边界的主流程如下：
 
-- `accept` 把当前暂存输出提交到 `output_data`；
-- `revise` 必须携带当前 revision 和非空修改意见；Engine 保存被替换输出，取消旧交互，
-  失效固定目标及其后代，并把修改意见、目标上一版输出和 Review 来源输出放进
-  `SkillExecutionContext.revision_feedback`；
-- 目标只能是 Review 步骤自身或其静态祖先，用户、LLM 和 Handler 均不能动态指定；
-- `WorkflowCatalog` 拒绝反馈重放区间中的 `WRITE`、`IRREVERSIBLE` 和
-  Subworkflow，确保修改循环不会重复真实写入或遗留 child；
-- 第 `max_revisions + 1` 次 revise 会使步骤和任务稳定失败，不会留下可无限回答的
-  待审交互。
+```text
+依赖满足
+  ↓
+WorkflowAgent 准备（REQUIRED 模式）
+  ├─ REQUEST_INPUT → WAITING_INPUT
+  ├─ SKIP          → SKIPPED
+  └─ EXECUTE
+       ↓
+     Handler 执行一次并返回
+       ├─ SkillNeedsInput → WAITING_INPUT
+       └─ SkillCandidate
+            ├─ 未配置 Convergence → 可选确认 → COMPLETED
+            └─ 已配置 Convergence → CANDIDATE_READY → EVALUATING
+```
+
+`DISABLED` 节点跳过 `WorkflowAgent`，直接从 Handler 分支开始。Handler 抛异常或超时会使
+步骤失败；质量不合格必须由 Evaluator 返回 `ITERATE`，不会把执行异常伪装成质量循环。
+完整状态分流见
+[技术指南：普通 SKILL 节点与 Convergence](TECHNICAL_GUIDE.md#53-普通-skill-节点与-convergence)。
+
+### Convergence 质量循环
+
+基础 `depends_on` 图始终保持 DAG。Convergence 不再把某个旧节点及其后代清空，也不
+接收动态跳转目标：
+
+- `WorkflowStep.convergence` 只重新执行当前 Node。若该 Node 是 `SUBWORKFLOW`，每轮
+  创建一个新的 child `TaskInstance`，旧 child 继续保留在任务树中。
+- `TaskDefinition.convergence` 重新执行整个 Workflow，但由逻辑
+  `WorkflowSupervisor` 为每轮创建独立 `WORKFLOW_RUN`。旧 Run 保留为 rejected、failed、
+  cancelled 或 accepted。
+- 需要同时重做多个 Node 时，先把这些 Node 提取成一个有明确输入和正式结果的
+  Subworkflow，再在它的 `TaskDefinition` 上配置 Convergence。本模块不提供 Region Loop
+  或运行时 `goto`。
+
+Node 和 Workflow 共用同一套评价结果：
+
+```text
+Candidate
+  ↓
+Evaluator
+  ├─ ACCEPT       → 可选 Confirmation → COMMIT / COMPLETED
+  ├─ ITERATE      → 保存反馈和本轮审计 → 创建下一 iteration
+  ├─ NEEDS_HUMAN → HumanEvaluator → WAITING_REVIEW
+  └─ FAIL         → FAILED
+```
+
+Rule、AI、Human、External 和 Composite Evaluator 通过同一
+`EvaluationDispatch` 协议接入。AI 可以直接 `ACCEPT`；Human 把用户的 `accept` 映射为
+`ACCEPT`，把带非空 `instructions` 的 `revise` 映射为 `ITERATE`，把 `reject` 映射为
+`FAIL`。External 返回前进入 `WAITING_EXTERNAL_EVALUATION`。Composite 按声明顺序执行，
+保存稳定的 component evaluation ID，并按 `FAIL > ITERATE > NEEDS_HUMAN > ACCEPT`
+归约；嵌套 Composite 在装配期被拒绝。
+
+非 Human 主 Evaluator 必须配置 `escalation_evaluator`，且该引用必须指向
+`HumanEvaluator`。主 Evaluator 动态返回 `NEEDS_HUMAN`、预算耗尽需要人工判断，或
+`on_evaluator_error` 选择转人工时，都使用这一入口。`ReviewRequest` 因此仍然存在，但
+只能由 HumanEvaluator 根据当前 Candidate 生成；Handler 不再创建它，也不存在
+`ReviewPolicy`、`revise_to_step_id` 或后代原地回退。
+
+`ConvergencePolicy.pass_feedback_to_producer` 控制 `ITERATE` 后是否把上一轮
+`IterationFeedback` 提供给下一轮 Producer，默认值为 `True`：
+
+```python
+ConvergencePolicy(
+    evaluator=quality_evaluator.ref,
+    escalation_evaluator=human_evaluator.ref,
+    max_iterations=5,
+    pass_feedback_to_producer=True,
+)
+```
+
+反馈包含未接受原因 `reason`、可执行修改要求 `instructions`、结构化 `issues` 和上一版
+`previous_candidate`。设置为 `False` 时，下一轮 WorkflowAgent、Router/Subworkflow
+Agent 和 Handler 都看不到本层反馈；但 `IterationRecord.feedback`、评价结果和
+`LoopExecution.latest_feedback` 仍完整持久化，Evaluator、停滞判断和审计不会失去依据。
+Node 与 Workflow 分别读取各自 Policy：关闭 Node 反馈不会屏蔽外层 Workflow 明确允许的
+反馈；关闭 Workflow 反馈则让新 `WORKFLOW_RUN` 不携带 `workflow_feedback`。
+
+### 循环预算与外部操作
+
+`ConvergencePolicy.max_iterations` 包含第一份 Candidate，不表示额外重试次数。局部
+Policy 还可以限制总时间、模型 token、模型成本和连续无进展次数；根
+`TaskDefinition.loop_budget` 对完整受管任务树限制总 iteration，并可选限制总时间、
+token 和成本。Producer、协议修复、Evaluator 和 child Workflow 的已知模型用量都会进入
+对应局部记录和根预算。达到上限时按照 `on_exhausted` 选择 `FAIL`、`NEEDS_HUMAN` 或
+显式 `ACCEPT_LAST`；耗尽后转人工只能接受或拒绝最后 Candidate，不能继续 `REVISE`
+绕过上限。
+
+`SkillDefinition.side_effect` 使用 `NONE < READ < WRITE < IRREVERSIBLE` 标记外部操作
+等级，`ConvergencePolicy.max_side_effect_level` 声明该循环愿意接受的最高等级，默认
+`READ`。Catalog 会递归检查 Router 候选和 Subworkflow。允许 `WRITE` 或
+`IRREVERSIBLE` 表示定义作者已经人工核对重复执行风险；框架提供 iteration 级 effect
+身份和审计，但不会自动回滚、补偿或推断业务幂等性。
 
 默认 `AgentStepExecutor` 以每台 Engine 最多 8 个槽位执行同波 Skill，并按
 `WorkflowStep.agent_mode` 分流：
@@ -265,10 +361,13 @@ Prompt/模型标识，并使用 `input_model` 执行 Pydantic Validator 和 JSON
 Handler 已开始执行后的异常也不会触发模型协议重试。
 
 成功的 assistant 历史将完整 `content` 与带非空 `id` 的原生 `tool_calls` 分开保存，
-作为持久化审计记录。发送给模型时不会原样回放：旧 user 请求只投影步骤身份、attempt
-和 revision 文字指令，删除旧 Schema、`input_data`、`dependency_outputs` 与候选输出；
+作为持久化审计记录。发送给模型时不会原样回放：旧 user 请求只投影步骤身份、attempt、
+iteration 和反馈摘要，删除旧 Schema、`input_data`、`dependency_outputs` 与候选输出；
 旧 Tool args 只投影 `action/reason`。当前 request payload 中的最新 `input_data`、
-`dependency_outputs` 和完整 `revision_feedback` 是唯一业务事实快照。模型回放先恢复
+`dependency_outputs` 和获准传递的 `iteration_feedback` 是唯一业务事实快照。Node
+iteration 在自己的 `pass_feedback_to_producer=True` 时优先使用局部反馈；新建 Workflow
+Run 也只在 Workflow Policy 开启该字段时收到 Supervisor 保存的上一轮反馈。
+模型回放先恢复
 紧凑的 `AIMessage(..., tool_calls=...)`，再为每个调用立即合成
 `ToolMessage(content='{"status":"accepted"}', tool_call_id=<原始 id>)`，保证发送给
 OpenAI 兼容 Provider 的每个 assistant Tool Call 都有对应结果，不能直接被下一条
@@ -295,12 +394,18 @@ Handler 仍须保持幂等，并为其 I/O 设置自身超时。宿主可在
 ## 安全性与确定性
 
 - 定义加载时会拒绝未知依赖、单定义循环、缺失的精确子流程引用和跨定义嵌套环。
-- Review 反馈边不加入静态依赖图；定义加载和 Catalog 装配会分别校验目标祖先关系与
-  重放区间副作用。
+- Convergence 范围由 `WorkflowStep` 或 `TaskDefinition` 静态决定；Evaluator 不能修改
+  DAG、指定跳转目标或直接操作 `LoopController`。
+- 配置 Workflow Convergence 时，Catalog 会校验 `result_step_id` 是唯一声明的正式
+  结果来源、没有后继且不可跳过，并用 `result_model` 在运行时验证每轮结果。
 - 任务读取与生命周期操作必须同时携带 `owner_id` 和 `task_domain`；仅知道任务 ID
   或仅属于同一 owner 都不代表可以跨垂直领域访问。
-- Repository 保存采用乐观锁版本，防止并发对话轮次静默覆盖状态。
-- 相互独立的步骤可以并行；默认执行器会限制每台 Engine 的实际 Handler 并发数。副作用等级必须在 `SkillDefinition` 中声明，并由应用 Guardrail 执行限制。
+- Repository 保存采用乐观锁版本；Producer execution lease、Evaluator lease、当前
+  `candidate_revision` 和稳定 external evaluation ID 共同防止过期结果静默覆盖新状态。
+- `WORKFLOW_RUN`、普通 child 和 Supervisor 的创建期谱系字段在普通保存中不可改写，
+  防止内部 Run 被改挂后从受管任务树消失。
+- 相互独立的步骤可以并行；默认执行器会限制每台 Engine 的实际 Handler 并发数。
+  副作用等级必须在 `SkillDefinition` 中声明，并由 Catalog 与应用 Guardrail 共同限制。
 - 确定性输入检查、格式转换和纯 Python 计算应优先使用 `StepAgentMode.DISABLED`；内容理解、生成和需要语义判断的节点使用 `REQUIRED`。
 - 不支持 Skill 隐式递归调用。复用关系必须表示为显式 DAG 或子任务，确保依赖、树谱系和审计事件保持可见。
 

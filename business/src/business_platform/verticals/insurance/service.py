@@ -41,7 +41,7 @@ from business_platform.verticals.insurance.profile import (
 )
 from business_platform.verticals.insurance.plan_recommendation import (
     PLAN_RECOMMENDATION_TASK_NAME,
-    build_plan_recommendation_task_registration,
+    build_plan_recommendation_task_registrations,
 )
 from business_platform.workflows import (
     ExternalEffectLedger,
@@ -139,8 +139,13 @@ class InsuranceService:
             # CustomerProfileMemoryModule 时才注册其 Workflow。零模块部署仍可运行
             # 保障检视，但启动方案推荐会通过 customer_profiles 明确报告模块不可用；
             # 绝不能为了让定义看似存在而临时创建内存 Repository 或使用 mock_data。
-            registrations.append(
-                build_plan_recommendation_task_registration(profile_module)
+            # V8 把“保额分配→保费试算”提取为独立 Workflow Convergence 子 Workflow。
+            # 两份 TaskRegistration 必须同时加入同一个 WorkflowCatalog：主定义需要解析
+            # 子定义，子定义又必须拥有自己隔离的 Skill/Evaluator Registry。这里使用
+            # extend 而不是保留旧的单注册包装，避免新代码看似只注册主 DAG、实际在
+            # Catalog 装配时才发现子 Workflow 缺失。
+            registrations.extend(
+                build_plan_recommendation_task_registrations(profile_module)
             )
         engine = WorkflowCatalog(
             registrations,

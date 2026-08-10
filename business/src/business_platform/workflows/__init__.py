@@ -11,7 +11,8 @@
 ``models.py``
     定义整个运行时共享的不可变数据契约和状态枚举，包括 ``TaskDefinition``、
     ``WorkflowStep``、``TaskInstance``、步骤执行状态、LLM Agent 决策、Router 决策、
-    人机交互、Skill 输入输出上下文以及父子工作流引用。这个模块描述“数据长什么样”，
+    Convergence/Evaluator/Loop、根预算、人机交互、Skill 输入输出上下文以及父子工作流
+    引用。这个模块描述“数据长什么样”，
     不负责调度、执行 Handler 或访问数据库；其它模块应尽量围绕这些显式模型协作，
     避免以松散字典传递关键状态。
 
@@ -24,9 +25,10 @@
 
 ``catalog.py``
     负责应用启动期的静态装配。它把一张 ``TaskDefinition``、该工作流局部可见的
-    ``SkillBinding`` / ``RouterBinding`` 以及模型工厂组合成独立
+    ``SkillBinding`` / ``RouterBinding`` / ``EvaluatorBinding`` 以及模型工厂组合成独立
     ``WorkflowAgent``、``WorkflowToolScope`` 和最终可复用的 ``WorkflowEngine``。
-    Catalog 同时验证 Skill、Router 和子工作流引用，并在首次创建 Engine 后冻结；
+    Catalog 同时验证 Skill、Router、Evaluator、Convergence 正式结果、SideEffect 上限
+    和子工作流引用，并在首次创建 Engine 后冻结；
     它不保存运行中的 ``TaskInstance``，也不允许用户或 LLM 动态注册能力。
 
 ``agent.py``
@@ -47,17 +49,24 @@
     超时语义。它不决定哪些 DAG 节点已经就绪，也不直接提交任务状态；这些仍由
     ``WorkflowEngine`` 负责。
 
+``evaluation.py``
+    定义 Rule、AI、Human、External 和 Composite Evaluator 共用的调用与等待协议，并
+    负责从模型响应中归一化可计量用量。Evaluator 只接收只读 ``EvaluationContext``，
+    不能自行保存任务、提交 Candidate 或改变 Loop；状态迁移仍由 ``WorkflowEngine``
+    完成。若缺少这一窄接口，AI、人工和外部评价会各自发明控制字段，无法共享
+    Candidate revision、lease 和恢复语义。
+
 ``engine.py``
     是运行时的主要应用服务与公开操作入口，负责 start、advance、交互响应、暂停、
     恢复、取消、任务树查询和焦点操作。它解析冻结定义、寻找就绪节点、认领执行 lease、
-    按波次调度 Skill / Router / Subworkflow、持久化中间状态，并在失败或取消时协调
-    后代任务。Engine 负责跨模块编排，但把具体状态归约、路由、子任务和 Handler 执行
-    分别委托给 ``control.py``、``routing.py``、``orchestration.py`` 和
-    ``execution.py``。
+    按波次调度 Skill / Router / Subworkflow、推进 Node/Workflow Convergence、创建独立
+    ``WORKFLOW_RUN``、持久化 Candidate、执行 External 回调围栏，并在失败或取消时协调
+    后代任务。Engine 负责跨模块编排，但把具体状态归约、路由、子任务、Handler 和
+    Evaluator 实现分别委托给其它协作者。
 
 ``control.py``
     集中实现单个任务内部的确定性状态操作，包括计算直接依赖输出、判断就绪步骤、
-    维护 Input/Confirmation/Selection 交互、取消过期交互，以及根据全部步骤状态归约
+    维护 Input/Confirmation/Review/Selection 交互、取消过期交互，以及根据全部步骤状态归约
     ``TaskStatus``。把这些纯状态规则从 Engine 中分离，可避免调度代码直接散落修改
     ``TaskInstance``，也便于不同入口复用一致的状态机语义。
 
@@ -74,18 +83,20 @@
     schema 校验的业务 handoff 和受控谱系元数据。
 
 ``registry.py``
-    提供进程内的定义、Skill Handler 和 Router Rule 查找表。``DefinitionRegistry``
+    提供进程内的定义、Skill Handler、Router Rule 和 Workflow 局部 Evaluator 查找表。``DefinitionRegistry``
     按 workflow_namespace、任务名和精确版本恢复静态 DAG，并验证命名空间依赖、
     跨定义子工作流引用与嵌套环；
     ``SkillRegistry`` 将版本化 ``SkillDefinition`` 绑定到同步或异步 Handler；
-    ``RouterRuleRegistry`` 保存只允许筛选既有候选的规则。Registry 是启动期/运行期
+    ``RouterRuleRegistry`` 保存只允许筛选既有候选的规则；``EvaluatorRegistry`` 绑定
+    Rule/AI/Human/External/Composite 的版本化实现。Registry 是启动期/运行期
     查找结构，不是任务状态数据库，也不应成为跨 Workflow 的隐式全局 Tool 表。
 
 ``repository.py``
     定义任务与任务焦点的存储协议、分页和乐观并发契约，并提供内存实现。Repository
     负责按 owner 与 task_domain 的交集隔离读取、CAS revision 更新、批量任务树提交、
-    execution lease 续约以及测试/本地运行所需的内存存储；它不解释 DAG、调用 LLM
-    或决定业务状态迁移。
+    execution/evaluation lease 续约与 fenced commit、Supervisor/Run 原子附着、创建期
+    谱系冻结以及测试/本地运行所需的内存存储；它不解释 DAG、调用 LLM 或决定业务
+    状态迁移。
 
 ``persistence.py``
     提供 Repository 协议的 SQL 实现以及工作流任务、事件和焦点对应的数据行模型。
@@ -95,8 +106,9 @@
 
 ``effects.py``
     定义外部副作用账本、幂等标识、执行意图、结果记录和补偿计划。写入外部系统的
-    Handler 可通过 ``SkillEffectLedger`` 将 effect 与 task、step、execution token
-    关联，防止恢复、重试或并发执行时静默重复提交。账本记录和补偿描述不会自动撤销
+    Handler 可通过 ``SkillEffectLedger`` 将 effect 与 task、step、iteration、execution
+    token 和请求指纹关联；同一 iteration effect 身份若改变外部操作等级或请求意图会
+    被拒绝复用。账本记录和补偿描述不会自动撤销
     已发生的业务操作；真正的补偿执行仍由受控应用逻辑完成。
 
 ``errors.py``
@@ -115,13 +127,14 @@
 
 首次了解代码时，可以按以下顺序阅读：
 
-1. ``models.py``：先理解定义、实例、步骤、状态和交互契约。
+1. ``models.py``：先理解定义、实例、步骤、Loop、状态和交互契约。
 2. ``pipeline.py``：理解领域代码如何把可读 DSL 编译为静态 DAG。
-3. ``catalog.py`` 与 ``registry.py``：理解定义、Handler、Router 和独立 Agent 如何装配。
+3. ``evaluation.py``、``catalog.py`` 与 ``registry.py``：理解 Evaluator、Handler、Router
+   和独立 Agent 如何装配。
 4. ``agent.py`` 与 ``execution.py``：理解 LLM Tool Call 如何转为受检参数并调用 Handler。
-5. ``engine.py`` 与 ``control.py``：理解 DAG 如何推进、等待交互、失败和恢复。
-6. ``routing.py`` 与 ``orchestration.py``：理解受控分支和父子任务树。
-7. ``repository.py``、``persistence.py`` 与 ``effects.py``：理解并发、存储和外部副作用。
+5. ``engine.py`` 与 ``control.py``：理解 DAG、Node/Workflow Loop、交互和恢复。
+6. ``routing.py`` 与 ``orchestration.py``：理解受控分支、父子任务树和正式结果回写。
+7. ``repository.py``、``persistence.py`` 与 ``effects.py``：理解 lease、CAS、存储和外部操作。
 
 更完整的状态机、持久化、安全边界和调用示例请阅读同目录 ``README.md`` 与
 ``TECHNICAL_GUIDE.md``；从一次用户 Query 追踪 Gateway、Lead Agent 和工作流协作时，
@@ -136,13 +149,20 @@ from business_platform.workflows.agent import (
     WorkflowToolScope,
 )
 from business_platform.workflows.catalog import (
+    EvaluatorBinding,
     RouterBinding,
     SkillBinding,
     TaskRegistration,
     WorkflowCatalog,
+    bind_evaluator,
     bind_router,
     bind_skill,
     task_registration,
+)
+from business_platform.workflows.evaluation import (
+    AIEvaluatorProtocolError,
+    EvaluationDispatch,
+    composite_component_evaluation_id,
 )
 from business_platform.workflows.effects import (
     CompensationPlan,
@@ -170,15 +190,34 @@ from business_platform.workflows.execution import (
     WorkflowStepExecutor,
 )
 from business_platform.workflows.models import (
+    ConvergencePolicy,
     ConfirmationRequest,
+    EvaluationContext,
+    EvaluationIssue,
+    EvaluationIssueSeverity,
+    EvaluationOutcome,
+    EvaluationVerdict,
+    EvaluatorDefinition,
+    EvaluatorErrorAction,
+    EvaluatorKind,
+    EvaluatorRef,
+    ExecutionUsage,
+    ExhaustedAction,
+    ExternalEvaluationRequest,
     InputRequest,
     InteractionKind,
     InteractionStatus,
+    IterationFeedback,
+    IterationRecord,
+    IterationStatus,
+    LoopBudget,
+    LoopBudgetState,
+    LoopExecution,
+    LoopScope,
+    LoopStatus,
     ReviewDecision,
-    ReviewPolicy,
     ReviewRequest,
     ReviewResponse,
-    RevisionFeedback,
     RouterAgentDecision,
     RouterCandidate,
     RouterDecision,
@@ -188,9 +227,11 @@ from business_platform.workflows.models import (
     RouterRuleResult,
     RouterSelectionRequest,
     SideEffectLevel,
+    SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SkillNeedsInput,
     StepAgentAction,
     StepAgentDecision,
     StepAgentMode,
@@ -199,13 +240,13 @@ from business_platform.workflows.models import (
     SubworkflowAgentDecision,
     SubworkflowRef,
     TaskDefinition,
+    TaskExecutionKind,
     TaskInstance,
     TaskStatus,
     WorkflowAgentDefinition,
     WorkflowAgentMessage,
     WorkflowInteraction,
     WorkflowInteractionResponse,
-    WorkflowRevisionRecord,
     WorkflowStep,
     WorkflowStepKind,
     WorkflowTaskFocus,
@@ -231,10 +272,15 @@ from business_platform.workflows.pipeline import (
 )
 from business_platform.workflows.registry import (
     DefinitionRegistry,
+    EvaluatorRegistry,
+    EvaluatorRegistryCollection,
     RouterRuleRegistry,
     SkillRegistry,
 )
 from business_platform.workflows.repository import (
+    EvaluationLease,
+    EvaluationLeaseHeartbeat,
+    EvaluationLeaseRenewal,
     ExecutionLease,
     ExecutionLeaseHeartbeat,
     ExecutionLeaseRenewal,
@@ -253,17 +299,40 @@ from business_platform.workflows.service import (
 
 # 该列表保留既有顺序，同时定义星号导入的公开边界。
 __all__ = [
+    "AIEvaluatorProtocolError",
+    "bind_evaluator",
     "bind_skill",
     "bind_router",
     "AgentStepExecutor",
     "ConfirmationRequest",
     "CompensationPlan",
     "CompensationStatus",
+    "composite_component_evaluation_id",
+    "ConvergencePolicy",
     "DefinitionRegistry",
+    "EvaluationContext",
+    "EvaluationDispatch",
+    "EvaluationIssue",
+    "EvaluationIssueSeverity",
+    "EvaluationLease",
+    "EvaluationLeaseHeartbeat",
+    "EvaluationLeaseRenewal",
+    "EvaluationOutcome",
+    "EvaluationVerdict",
+    "EvaluatorBinding",
+    "EvaluatorDefinition",
+    "EvaluatorErrorAction",
+    "EvaluatorKind",
+    "EvaluatorRef",
+    "EvaluatorRegistry",
+    "EvaluatorRegistryCollection",
     "ExecutionLease",
     "ExecutionLeaseHeartbeat",
     "ExecutionLeaseRenewal",
     "ExecutionPolicy",
+    "ExecutionUsage",
+    "ExhaustedAction",
+    "ExternalEvaluationRequest",
     "ExternalEffectLedger",
     "ExternalEffectRecord",
     "ExternalEffectStatus",
@@ -273,11 +342,17 @@ __all__ = [
     "InputRequest",
     "InteractionKind",
     "InteractionStatus",
+    "IterationFeedback",
+    "IterationRecord",
+    "IterationStatus",
+    "LoopBudget",
+    "LoopBudgetState",
+    "LoopExecution",
+    "LoopScope",
+    "LoopStatus",
     "ReviewDecision",
-    "ReviewPolicy",
     "ReviewRequest",
     "ReviewResponse",
-    "RevisionFeedback",
     "node",
     "PipelineNode",
     "SideEffectLevel",
@@ -295,10 +370,12 @@ __all__ = [
     "RouterSelectionRequest",
     "skill",
     "subworkflow",
+    "SkillCandidate",
     "SkillDefinition",
     "SkillBinding",
     "SkillExecutionContext",
     "SkillExecutionResult",
+    "SkillNeedsInput",
     "SkillExecutionTimeoutError",
     "SkillEffectLedger",
     "SkillRef",
@@ -318,6 +395,7 @@ __all__ = [
     "TaskListCursor",
     "TaskListPage",
     "TaskDefinition",
+    "TaskExecutionKind",
     "TaskInstance",
     "TaskRegistration",
     "TaskRepository",
@@ -335,7 +413,6 @@ __all__ = [
     "WorkflowExternalEffectRow",
     "WorkflowInteraction",
     "WorkflowInteractionResponse",
-    "WorkflowRevisionRecord",
     "WorkflowPipeline",
     "WorkflowPipelineError",
     "WorkflowStateError",

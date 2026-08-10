@@ -20,6 +20,8 @@ from typing import Any, Protocol
 
 from business_platform.workflows.engine import WorkflowEngine
 from business_platform.workflows.models import (
+    EvaluationOutcome,
+    ExternalEvaluationRequest,
     TaskInstance,
     WorkflowInteraction,
     WorkflowInteractionResponse,
@@ -36,6 +38,18 @@ class WorkflowTaskOperations(Protocol):
     async def get_pending_interactions(
         self, task_id: str, *, owner_id: str
     ) -> tuple[WorkflowInteraction, ...]: ...
+
+    async def get_pending_external_evaluations(
+        self, task_id: str, *, owner_id: str
+    ) -> tuple[ExternalEvaluationRequest, ...]: ...
+
+    async def submit_external_evaluation(
+        self,
+        *,
+        owner_id: str,
+        task_id: str,
+        outcome: EvaluationOutcome,
+    ) -> TaskInstance: ...
 
     async def respond_to_interaction(
         self,
@@ -185,6 +199,43 @@ class WorkflowTaskService:
             owner_id=owner_id,
             task_domain=self._task_domain,
             include_task_tree=include_task_tree,
+        )
+
+    async def get_pending_external_evaluations(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        include_task_tree: bool = True,
+    ) -> tuple[ExternalEvaluationRequest, ...]:
+        """读取固定领域任务树中尚未回调的 ExternalEvaluator 请求。
+
+        返回对象已经携带实际等待任务 ID、Evaluator、Candidate revision 和哈希围栏。
+        本服务不开放 HTTP endpoint，也不替宿主发送消息；宿主完成自己的认证与传输后，
+        再调用 ``submit_external_evaluation`` 提交结构化结果。
+        """
+
+        return await self._engine.get_pending_external_evaluations(
+            task_id,
+            owner_id=owner_id,
+            task_domain=self._task_domain,
+            include_task_tree=include_task_tree,
+        )
+
+    async def submit_external_evaluation(
+        self,
+        *,
+        owner_id: str,
+        task_id: str,
+        outcome: EvaluationOutcome,
+    ) -> TaskInstance:
+        """在固定领域提交 ExternalEvaluator 结果，并继续推进实际等待任务。"""
+
+        return await self._engine.submit_external_evaluation(
+            task_id,
+            owner_id=owner_id,
+            task_domain=self._task_domain,
+            outcome=outcome,
         )
 
     async def respond_to_interaction(

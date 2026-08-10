@@ -9,6 +9,11 @@
 第三方写入或 API 请求记录。本模块为具备写入能力的 Handler 提供小而确定的台账：
 必须先持久化意图，再把返回的稳定幂等键交给服务商调用，最后记录实际观察到的结果。
 
+质量循环会让同一个 Node 在不同 iteration 中再次执行，所以副作用身份必须包含
+``iteration_number``：同一轮的技术重投继续共用一把幂等键，下一轮则使用新键。缺少这
+一层身份后，明确允许 WRITE/IRREVERSIBLE 的新一轮可能被服务商误判为上一轮的重复请求，
+或者本地台账错误复用旧结果，最终令 Candidate 与真实外部状态不一致。
+
 台账刻意不执行补偿。超时、租约丢失或取消都可能令副作用停留在 ``UNKNOWN``；调用方
 必须使用已持久化的幂等键与服务商对账，并显式开始和完成每一项补偿操作。
 """
@@ -87,16 +92,22 @@ class CompensationPlan(BaseModel):
 class ExternalEffectRecord(BaseModel):
     """一个按所有者隔离、可持久化的逻辑外部副作用记录。
 
-    同一任务步骤的同名副作用在重试间复用记录 ID 和服务商幂等键。记录保存意图、
-    观察到的执行结果及可选补偿状态，使进程崩溃后的人工对账不依赖易失的日志。
+    同一任务步骤、同一 iteration 的同名副作用在技术重投间复用记录 ID 和服务商
+    幂等键；进入下一 iteration 后会获得新的身份。记录保存意图、观察到的执行结果及
+    可选补偿状态，使进程崩溃后的人工对账不依赖易失的日志。
     """
 
-    # id 仅由 task / step / effect_name 推导，确保同一逻辑副作用在重试时定位到同一条记录。
+    # id 由 task / step / iteration / effect_name 推导，确保技术重投定位到同一条记录，
+    # 同时防止质量循环的新一轮误用上一轮已经成功的外部操作。
     id: str = Field(min_length=1)
     # 所有读取和更新均须携带所有者，防止跨租户或跨用户看到同一任务的副作用。
     owner_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
     step_id: str = Field(min_length=1)
+    # 质量循环中的每一轮都可能生成不同的业务写入。把 iteration_number 纳入逻辑
+    # 身份后，同一轮因超时或重复投递产生的调用仍会复用一条记录，而下一轮不会错误
+    # 复用上一轮的服务商幂等结果。
+    iteration_number: int = Field(ge=1)
     effect_name: str = Field(min_length=1)
     # 传给服务商的稳定幂等键；它与本地记录 ID 分开，以便协议演进时保持语义清晰。
     idempotency_key: str = Field(min_length=1)
@@ -123,51 +134,100 @@ class ExternalEffectRecord(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
-def workflow_external_effect_id(*, task_id: str, step_id: str, effect_name: str) -> str:
+def workflow_external_effect_id(
+    *, task_id: str, step_id: str, iteration_number: int, effect_name: str
+) -> str:
     """为持久化工作流步骤中的逻辑副作用生成稳定记录 ID。"""
 
+    if iteration_number < 1:
+        raise ValueError("external effect iteration_number must be at least 1")
     # UUIDv5 对相同命名空间和输入恒定输出相同值；因此重试不会新建另一条逻辑副作用。
     return str(
         uuid5(
             NAMESPACE_URL,
-            f"business-workflow-effect:{task_id}:{step_id}:{effect_name}",
+            "business-workflow-effect:"
+            f"{task_id}:{step_id}:{iteration_number}:{effect_name}",
         )
     )
 
 
 def workflow_external_effect_idempotency_key(
-    *, task_id: str, step_id: str, effect_name: str
+    *, task_id: str, step_id: str, iteration_number: int, effect_name: str
 ) -> str:
     """为具名副作用推导可安全传给服务商的稳定幂等键。"""
 
+    if iteration_number < 1:
+        raise ValueError("external effect iteration_number must be at least 1")
     # 使用独立前缀隔离“记录主键”和“提供商幂等键”两个命名空间。
     return str(
         uuid5(
             NAMESPACE_URL,
-            f"business-workflow-effect-idempotency:{task_id}:{step_id}:{effect_name}",
+            "business-workflow-effect-idempotency:"
+            f"{task_id}:{step_id}:{iteration_number}:{effect_name}",
         )
     )
 
 
 def workflow_compensation_idempotency_key(
-    *, task_id: str, step_id: str, effect_name: str
+    *, task_id: str, step_id: str, iteration_number: int, effect_name: str
 ) -> str:
     """为对应补偿调用推导独立的稳定幂等键。"""
 
+    if iteration_number < 1:
+        raise ValueError("external effect iteration_number must be at least 1")
     # 补偿可能与原操作指向同一服务商，但必须是另一种业务命令，故使用独立命名空间。
     return str(
         uuid5(
             NAMESPACE_URL,
-            f"business-workflow-compensation:{task_id}:{step_id}:{effect_name}",
+            "business-workflow-compensation:"
+            f"{task_id}:{step_id}:{iteration_number}:{effect_name}",
         )
     )
+
+
+def _validate_reused_effect_intent(
+    existing: ExternalEffectRecord,
+    *,
+    side_effect: SideEffectLevel,
+    request_fingerprint: str,
+    compensation: CompensationPlan | None,
+) -> None:
+    """保证同一幂等身份只表示同一份外部请求。
+
+    ``task_id + step_id + iteration_number + effect_name`` 相同表示技术重投，不能表示
+    另一份业务写入。若重投时 ``request_fingerprint`` 或 ``side_effect`` 已变化，复用旧
+    成功结果会让 Candidate 与外部真实状态不一致；创建新记录又会破坏同一 iteration 的
+    幂等语义。因此这里直接拒绝，要求 Handler 修复同轮参数不稳定的问题。
+
+    已持久化的 ``compensation`` 也不能被另一份计划静默替换。首次没有计划时仍允许补充，
+    这是现有 Ledger 明确支持的操作；一旦存在，后续只能提交完全相同的计划。
+    """
+
+    mismatched: list[str] = []
+    if existing.side_effect is not side_effect:
+        mismatched.append("side_effect")
+    if existing.request_fingerprint != request_fingerprint:
+        mismatched.append("request_fingerprint")
+    if (
+        existing.compensation is not None
+        and compensation is not None
+        and existing.compensation != compensation
+    ):
+        mismatched.append("compensation")
+    if mismatched:
+        raise ValueError(
+            "external effect retry changed immutable intent fields: "
+            + ", ".join(mismatched)
+        )
 
 
 class ExternalEffectLedger(ABC):
     """副作用意图、服务商结果和人工补偿状态的存储边界。
 
-    实现必须按 ``owner_id`` 隔离读取与修改，并以确定性副作用 ID 合并并发重试。
-    它只持久化事实和状态，绝不在调用这些方法时直接发起外部服务请求。
+    实现必须按 ``owner_id`` 隔离读取与修改，并以包含 ``iteration_number`` 的确定性
+    副作用 ID 合并同一轮的并发技术重投。它只持久化事实和状态，绝不在调用这些方法时
+    直接发起外部服务请求；若把调用动作放进 Repository，数据库事务重试反而可能重复
+    触发外部操作。
     """
 
     # 该抽象使运行时不依赖具体存储实现：测试可使用内存台账，生产可使用 SQL 台账。
@@ -179,6 +239,7 @@ class ExternalEffectLedger(ABC):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         effect_name: str,
         side_effect: SideEffectLevel,
@@ -187,7 +248,8 @@ class ExternalEffectLedger(ABC):
     ) -> ExternalEffectRecord:
         """在调用服务商前创建或获取确定性副作用意图。"""
 
-        # 实现必须保证：相同 task、step、effect_name 返回相同逻辑记录和同一幂等键。
+        # 实现必须保证：相同 task、step、iteration、effect_name 返回同一逻辑记录；
+        # 不同 iteration 则必须得到不同记录和服务商幂等键。
         ...
 
     @abstractmethod
@@ -197,6 +259,7 @@ class ExternalEffectLedger(ABC):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         external_reference: str | None = None,
         result: dict[str, Any] | None = None,
@@ -213,6 +276,7 @@ class ExternalEffectLedger(ABC):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         reason: str,
     ) -> None:
@@ -241,6 +305,7 @@ class ExternalEffectLedger(ABC):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
     ) -> ExternalEffectRecord:
         """记录显式补偿意图，并返回其稳定的服务商幂等键。"""
@@ -254,6 +319,7 @@ class ExternalEffectLedger(ABC):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         succeeded: bool,
         external_reference: str | None = None,
@@ -295,14 +361,18 @@ class SkillEffectLedger:
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         side_effect: SideEffectLevel,
     ) -> None:
         # 门面绑定到一次已租约的 Skill 调用：调用者无需每次重复传入任务、步骤和执行上下文。
+        if iteration_number < 1:
+            raise ValueError("effect ledger iteration_number must be at least 1")
         self._ledger = ledger
         self._owner_id = owner_id
         self._task_id = task_id
         self._step_id = step_id
+        self._iteration_number = iteration_number
         self._execution_id = execution_id
         self._side_effect = side_effect
 
@@ -314,6 +384,7 @@ class SkillEffectLedger:
         return workflow_external_effect_idempotency_key(
             task_id=self._task_id,
             step_id=self._step_id,
+            iteration_number=self._iteration_number,
             effect_name=effect_name,
         )
 
@@ -332,6 +403,7 @@ class SkillEffectLedger:
             owner_id=self._owner_id,
             task_id=self._task_id,
             step_id=self._step_id,
+            iteration_number=self._iteration_number,
             execution_id=self._execution_id,
             effect_name=effect_name,
             side_effect=self._side_effect,
@@ -354,6 +426,7 @@ class SkillEffectLedger:
             owner_id=self._owner_id,
             task_id=self._task_id,
             step_id=self._step_id,
+            iteration_number=self._iteration_number,
             effect_name=effect_name,
             external_reference=external_reference,
             result=result,
@@ -369,6 +442,7 @@ class SkillEffectLedger:
             owner_id=self._owner_id,
             task_id=self._task_id,
             step_id=self._step_id,
+            iteration_number=self._iteration_number,
             execution_id=self._execution_id,
             reason=reason,
         )
@@ -405,6 +479,7 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         effect_name: str,
         side_effect: SideEffectLevel,
@@ -413,7 +488,10 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
     ) -> ExternalEffectRecord:
         # 确定性 ID 既是字典键，也是“创建或复用”操作的并发归并键。
         effect_id = workflow_external_effect_id(
-            task_id=task_id, step_id=step_id, effect_name=effect_name
+            task_id=task_id,
+            step_id=step_id,
+            iteration_number=iteration_number,
+            effect_name=effect_name,
         )
         async with self._lock:
             existing = self._records.get(effect_id)
@@ -421,6 +499,12 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                 # 同一逻辑效果已存在时不覆盖原请求摘要或所有者；仅更新仍未成功记录的执行归属。
                 if existing.owner_id != owner_id:
                     raise KeyError("external effect is unavailable for owner")
+                _validate_reused_effect_intent(
+                    existing,
+                    side_effect=side_effect,
+                    request_fingerprint=request_fingerprint,
+                    compensation=compensation,
+                )
                 updated = existing.model_copy(deep=True)
                 if updated.status is not ExternalEffectStatus.SUCCEEDED:
                     updated.execution_id = execution_id
@@ -432,6 +516,7 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                         workflow_compensation_idempotency_key(
                             task_id=task_id,
                             step_id=step_id,
+                            iteration_number=iteration_number,
                             effect_name=effect_name,
                         )
                     )
@@ -445,10 +530,12 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                 owner_id=owner_id,
                 task_id=task_id,
                 step_id=step_id,
+                iteration_number=iteration_number,
                 effect_name=effect_name,
                 idempotency_key=workflow_external_effect_idempotency_key(
                     task_id=task_id,
                     step_id=step_id,
+                    iteration_number=iteration_number,
                     effect_name=effect_name,
                 ),
                 execution_id=execution_id,
@@ -459,6 +546,7 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                     workflow_compensation_idempotency_key(
                         task_id=task_id,
                         step_id=step_id,
+                        iteration_number=iteration_number,
                         effect_name=effect_name,
                     )
                     if compensation is not None
@@ -476,13 +564,16 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         external_reference: str | None = None,
         result: dict[str, Any] | None = None,
     ) -> ExternalEffectRecord:
         async with self._lock:
             # _require 返回拷贝，修改后必须重新写回字典，才不会泄漏可变内部对象。
-            record = self._require(owner_id, task_id, step_id, effect_name)
+            record = self._require(
+                owner_id, task_id, step_id, iteration_number, effect_name
+            )
             record.status = ExternalEffectStatus.SUCCEEDED
             record.external_reference = external_reference
             record.result = dict(result or {})
@@ -497,9 +588,14 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         reason: str,
     ) -> None:
+        if iteration_number < 1:
+            # mark_execution_unknown 不通过确定性 ID 查找，所以需要在这里单独校验；
+            # 否则非法轮次只会静默匹配不到记录，掩盖调用方没有传当前 iteration 的错误。
+            raise ValueError("external effect iteration_number must be at least 1")
         async with self._lock:
             for record in self._records.values():
                 # 执行中断只能把未确认的 INTENT 标成 UNKNOWN，不能回退已成功的记录。
@@ -507,6 +603,7 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                     record.owner_id == owner_id
                     and record.task_id == task_id
                     and record.step_id == step_id
+                    and record.iteration_number == iteration_number
                     and record.execution_id == execution_id
                     and record.status is ExternalEffectStatus.INTENT
                 ):
@@ -541,10 +638,13 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
     ) -> ExternalEffectRecord:
         async with self._lock:
-            record = self._require(owner_id, task_id, step_id, effect_name)
+            record = self._require(
+                owner_id, task_id, step_id, iteration_number, effect_name
+            )
             # 不存在计划时无法安全推断如何撤销，必须由上层显式处理。
             if record.compensation is None:
                 raise ValueError("external effect has no declared compensation")
@@ -565,13 +665,16 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         succeeded: bool,
         external_reference: str | None = None,
         error: str = "",
     ) -> ExternalEffectRecord:
         async with self._lock:
-            record = self._require(owner_id, task_id, step_id, effect_name)
+            record = self._require(
+                owner_id, task_id, step_id, iteration_number, effect_name
+            )
             # 防止调用方跳过 begin_compensation 而直接伪造补偿完成结果。
             if record.compensation_status is not CompensationStatus.IN_PROGRESS:
                 raise ValueError("external effect compensation has not been started")
@@ -597,16 +700,24 @@ class InMemoryExternalEffectLedger(ExternalEffectLedger):
                         for item in self._records.values()
                         if item.owner_id == owner_id and item.task_id == task_id
                     ),
-                    key=lambda item: (item.created_at, item.id),
+                    key=lambda item: (item.iteration_number, item.created_at, item.id),
                 )
             )
 
     def _require(
-        self, owner_id: str, task_id: str, step_id: str, effect_name: str
+        self,
+        owner_id: str,
+        task_id: str,
+        step_id: str,
+        iteration_number: int,
+        effect_name: str,
     ) -> ExternalEffectRecord:
         # 所有者是访问控制的一部分，而非仅用于筛选；未知记录与无权记录统一不透露详情。
         effect_id = workflow_external_effect_id(
-            task_id=task_id, step_id=step_id, effect_name=effect_name
+            task_id=task_id,
+            step_id=step_id,
+            iteration_number=iteration_number,
+            effect_name=effect_name,
         )
         record = self._records.get(effect_id)
         if record is None or record.owner_id != owner_id:
@@ -637,6 +748,18 @@ class WorkflowExternalEffectRow(Base):
             "owner_id",
             "task_id",
             "step_id",
+            "iteration_number",
+        ),
+        # 除确定性 UUID 主键外，再用可读业务字段约束同一轮的逻辑副作用。这样即使
+        # 日后 ID 生成函数演进，数据库仍不会允许同一轮出现两条同名意图。
+        Index(
+            "uq_business_workflow_effect_logical",
+            "owner_id",
+            "task_id",
+            "step_id",
+            "iteration_number",
+            "effect_name",
+            unique=True,
         ),
         # 服务商幂等键全局唯一，避免不同逻辑记录向同一提供商重复使用同一请求键。
         Index(
@@ -649,6 +772,7 @@ class WorkflowExternalEffectRow(Base):
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False)
     task_id: Mapped[str] = mapped_column(String(64), nullable=False)
     step_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    iteration_number: Mapped[int] = mapped_column(nullable=False)
     effect_name: Mapped[str] = mapped_column(String(128), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
     execution_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -691,6 +815,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
             owner_id=row.owner_id,
             task_id=row.task_id,
             step_id=row.step_id,
+            iteration_number=row.iteration_number,
             effect_name=row.effect_name,
             idempotency_key=row.idempotency_key,
             execution_id=row.execution_id,
@@ -719,6 +844,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         effect_name: str,
         side_effect: SideEffectLevel,
@@ -727,7 +853,10 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
     ) -> ExternalEffectRecord:
         # 由确定性 ID 充当跨进程“创建或复用”的自然键，而不是依赖单进程锁。
         effect_id = workflow_external_effect_id(
-            task_id=task_id, step_id=step_id, effect_name=effect_name
+            task_id=task_id,
+            step_id=step_id,
+            iteration_number=iteration_number,
+            effect_name=effect_name,
         )
         async with self._sf() as session:
             row = await session.get(WorkflowExternalEffectRow, effect_id)
@@ -739,10 +868,12 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                     owner_id=owner_id,
                     task_id=task_id,
                     step_id=step_id,
+                    iteration_number=iteration_number,
                     effect_name=effect_name,
                     idempotency_key=workflow_external_effect_idempotency_key(
                         task_id=task_id,
                         step_id=step_id,
+                        iteration_number=iteration_number,
                         effect_name=effect_name,
                     ),
                     execution_id=execution_id,
@@ -760,6 +891,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                         workflow_compensation_idempotency_key(
                             task_id=task_id,
                             step_id=step_id,
+                            iteration_number=iteration_number,
                             effect_name=effect_name,
                         )
                         if compensation is not None
@@ -787,6 +919,14 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                     return record
             if row.owner_id != owner_id:
                 raise KeyError("external effect is unavailable for owner")
+            # 并发插入冲突和普通技术重投都会走到这里。两种情况都必须核对获胜记录，
+            # 不能仅因为确定性 ID 相同就假定实际外部请求也相同。
+            _validate_reused_effect_intent(
+                self._record(row),
+                side_effect=side_effect,
+                request_fingerprint=request_fingerprint,
+                compensation=compensation,
+            )
             changed = False
             if row.status != ExternalEffectStatus.SUCCEEDED.value:
                 # 已成功记录保持最初成功对应的执行信息，避免后续重试掩盖审计轨迹。
@@ -799,6 +939,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                     workflow_compensation_idempotency_key(
                         task_id=task_id,
                         step_id=step_id,
+                        iteration_number=iteration_number,
                         effect_name=effect_name,
                     )
                 )
@@ -817,6 +958,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         external_reference: str | None = None,
         result: dict[str, Any] | None = None,
@@ -825,6 +967,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
             owner_id=owner_id,
             task_id=task_id,
             step_id=step_id,
+            iteration_number=iteration_number,
             effect_name=effect_name,
             values={
                 "status": ExternalEffectStatus.SUCCEEDED.value,
@@ -841,9 +984,13 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         execution_id: str,
         reason: str,
     ) -> None:
+        if iteration_number < 1:
+            # 与内存后端保持同一失败语义，避免 SQL 条件更新把非法轮次当作“没有遗留意图”。
+            raise ValueError("external effect iteration_number must be at least 1")
         async with self._sf() as session:
             # 使用条件 UPDATE 原子迁移整批残留意图，避免先查询后逐条更新造成竞争窗口。
             await session.execute(
@@ -852,6 +999,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                     WorkflowExternalEffectRow.owner_id == owner_id,
                     WorkflowExternalEffectRow.task_id == task_id,
                     WorkflowExternalEffectRow.step_id == step_id,
+                    WorkflowExternalEffectRow.iteration_number == iteration_number,
                     WorkflowExternalEffectRow.execution_id == execution_id,
                     WorkflowExternalEffectRow.status
                     == ExternalEffectStatus.INTENT.value,
@@ -898,6 +1046,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
     ) -> ExternalEffectRecord:
         # 通过统一的受控更新路径校验补偿前置条件，再将状态推进到 IN_PROGRESS。
@@ -905,6 +1054,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
             owner_id=owner_id,
             task_id=task_id,
             step_id=step_id,
+            iteration_number=iteration_number,
             effect_name=effect_name,
             values={
                 "compensation_status": CompensationStatus.IN_PROGRESS.value,
@@ -925,6 +1075,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         succeeded: bool,
         external_reference: str | None = None,
@@ -935,6 +1086,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
             owner_id=owner_id,
             task_id=task_id,
             step_id=step_id,
+            iteration_number=iteration_number,
             effect_name=effect_name,
             values={
                 "compensation_status": (
@@ -962,6 +1114,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
                         WorkflowExternalEffectRow.task_id == task_id,
                     )
                     .order_by(
+                        WorkflowExternalEffectRow.iteration_number.asc(),
                         WorkflowExternalEffectRow.created_at.asc(),
                         WorkflowExternalEffectRow.id.asc(),
                     )
@@ -975,6 +1128,7 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         owner_id: str,
         task_id: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         values: dict[str, Any],
         allowed_compensation_statuses: set[CompensationStatus] | None = None,
@@ -983,7 +1137,10 @@ class SqlExternalEffectLedger(ExternalEffectLedger):
         # 该帮助方法集中所有“单条记录状态推进”的访问控制与状态机校验，
         # 使 mark_succeeded、开始补偿和结束补偿共享同一套安全边界。
         effect_id = workflow_external_effect_id(
-            task_id=task_id, step_id=step_id, effect_name=effect_name
+            task_id=task_id,
+            step_id=step_id,
+            iteration_number=iteration_number,
+            effect_name=effect_name,
         )
         async with self._sf() as session:
             row = await session.get(WorkflowExternalEffectRow, effect_id)

@@ -2,10 +2,11 @@
 
 本模块把“定义一个任务”和“让任务可以运行”分成明确的几层：
 
-* ``bind_skill`` / ``bind_router``：把声明信息和对应的 Python 可调用对象配对；
+* ``bind_skill`` / ``bind_router`` / ``bind_evaluator``：把声明信息和对应实现配对；
 * ``task_registration``：把一张 ``TaskDefinition`` 与它专属的绑定打包为静态注册项；
 * ``WorkflowCatalog``：校验多个注册项，为每个工作流分别创建 ``WorkflowAgent``、
-  ``WorkflowToolScope`` 和 Router Rule 表，最后创建 ``WorkflowEngine``。
+  ``WorkflowToolScope``、Router Rule 表和 Evaluator Registry，最后创建
+  ``WorkflowEngine``。
 
 目录不是持久化注册中心，也不允许用户或模型在运行中临时加入任务或替换 Handler。
 ``TaskRepository`` 保存任务实例状态，``WorkflowEngine`` 负责 DAG 调度，``WorkflowAgent``
@@ -30,13 +31,23 @@ from business_platform.workflows.execution import (
     ExecutionPolicy,
     WorkflowStepExecutor,
 )
+from business_platform.workflows.evaluation import (
+    ExternalRequestBuilder,
+    HumanPromptBuilder,
+    RuleEvaluatorHandler,
+)
 from business_platform.workflows.models import (
+    EvaluatorDefinition,
+    EvaluatorKind,
     SideEffectLevel,
     SkillDefinition,
     TaskDefinition,
+    WorkflowAgentDefinition,
     WorkflowStepKind,
 )
 from business_platform.workflows.registry import (
+    EvaluatorRegistry,
+    EvaluatorRegistryCollection,
     RouterRule,
     RouterRuleRegistry,
     SkillHandler,
@@ -82,21 +93,70 @@ class RouterBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class EvaluatorBinding:
+    """一个 Workflow 局部可见的 Evaluator Definition 与实现绑定。
+
+    Rule、Human 和 External 分别绑定自己的 Python callable；AI 的模型由 Catalog 使用
+    宿主 ``WorkflowModelFactory`` 创建；Composite 只保存静态子引用，不绑定 callable。
+    ``EvaluatorBinding`` 的作用是让领域模块明确声明当前 Workflow 可以使用哪些评价
+    能力。若省略这层而直接使用全局 Registry，同名 Evaluator 可能跨 Workflow 被误用，
+    Human Prompt、规则和外部请求边界也无法在启动期审查。
+    """
+
+    definition: EvaluatorDefinition
+    rule_handler: RuleEvaluatorHandler | None = None
+    human_prompt_builder: HumanPromptBuilder | None = None
+    external_request_builder: ExternalRequestBuilder | None = None
+
+    def __post_init__(self) -> None:
+        """保证 Definition 的 ``kind`` 与唯一实现槽严格一致。"""
+
+        rule = self.rule_handler is not None
+        human = self.human_prompt_builder is not None
+        external = self.external_request_builder is not None
+        if self.definition.kind is EvaluatorKind.RULE and (
+            not rule or human or external
+        ):
+            raise ValueError("rule evaluator binding requires only rule_handler")
+        if self.definition.kind is EvaluatorKind.HUMAN and (
+            rule or not human or external
+        ):
+            raise ValueError(
+                "human evaluator binding requires only human_prompt_builder"
+            )
+        if self.definition.kind is EvaluatorKind.EXTERNAL and (
+            rule or human or not external
+        ):
+            raise ValueError(
+                "external evaluator binding requires only external_request_builder"
+            )
+        if self.definition.kind in {EvaluatorKind.AI, EvaluatorKind.COMPOSITE} and (
+            rule or human or external
+        ):
+            raise ValueError(
+                "ai and composite evaluator bindings must not bind Python callables"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class TaskRegistration:
     """一个工作流模块交给应用装配层的完整、局部能力声明。
 
-    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills`` 和 ``routers`` 则声明该 DAG
-    唯一可见的 Python 能力。创建注册项不会执行、持久化或注册任何内容；只有交给
-    ``WorkflowCatalog`` 后，它们才会组成一个独立 ``WorkflowToolScope``。
+    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills``、``routers`` 和
+    ``evaluators`` 则声明该 DAG 唯一可见的 Python/AI 能力。创建注册项不会执行、持久化
+    或注册任何内容；只有交给 ``WorkflowCatalog`` 后，它们才会组成独立 Tool scope 和
+    Evaluator Registry。
 
-    同名 Skill 即使版本相同，也不能借由其它 ``TaskRegistration`` 隐式共享。需要复用时，
-    调用方必须在两个注册项中显式绑定各自认可的实现。这是父子 workflow 和并列
-    workflow 的 Tool 隔离边界；若省略这一限制，任何定义都可能意外解析全局 Handler。
+    同名 Skill 或 Evaluator 即使版本相同，也不能借由其它 ``TaskRegistration`` 隐式
+    共享。需要复用时，调用方必须在两个注册项中显式绑定各自认可的实现。这是父子
+    Workflow 和并列 Workflow 的能力隔离边界；若省略这一限制，任何定义都可能意外
+    解析全局 Handler、规则或 Human Prompt。
     """
 
     definition: TaskDefinition
     skills: tuple[SkillBinding, ...]
     routers: tuple[RouterBinding, ...] = ()
+    evaluators: tuple[EvaluatorBinding, ...] = ()
 
     def __post_init__(self) -> None:
         skill_keys = [binding.definition.key for binding in self.skills]
@@ -108,6 +168,12 @@ class TaskRegistration:
         if len(router_names) != len(set(router_names)):
             raise ValueError(
                 f"task registration has duplicate router bindings: {self.definition.key}"
+            )
+        evaluator_keys = [binding.definition.key for binding in self.evaluators]
+        if len(evaluator_keys) != len(set(evaluator_keys)):
+            raise ValueError(
+                "task registration has duplicate evaluator bindings: "
+                f"{self.definition.key}"
             )
 
 
@@ -129,10 +195,33 @@ def bind_router(name: str, rule: RouterRule) -> RouterBinding:
     return RouterBinding(name=name, rule=rule)
 
 
+def bind_evaluator(
+    definition: EvaluatorDefinition,
+    *,
+    rule_handler: RuleEvaluatorHandler | None = None,
+    human_prompt_builder: HumanPromptBuilder | None = None,
+    external_request_builder: ExternalRequestBuilder | None = None,
+) -> EvaluatorBinding:
+    """创建一个 Workflow 局部 Evaluator 绑定。
+
+    调用方只填写与 ``EvaluatorDefinition.kind`` 对应的实现参数。AI 不在这里直接接收
+    ``BaseChatModel``，否则领域模块会依赖宿主模型配置；Catalog 稍后把 Definition 映射成
+    ``WorkflowAgentDefinition`` 并通过同一个 ``WorkflowModelFactory`` 创建模型。
+    """
+
+    return EvaluatorBinding(
+        definition=definition,
+        rule_handler=rule_handler,
+        human_prompt_builder=human_prompt_builder,
+        external_request_builder=external_request_builder,
+    )
+
+
 def task_registration(
     definition: TaskDefinition,
     *skills: SkillBinding,
     routers: Iterable[RouterBinding] = (),
+    evaluators: Iterable[EvaluatorBinding] = (),
 ) -> TaskRegistration:
     """用紧凑的声明式写法创建一个工作流注册项。
 
@@ -141,7 +230,10 @@ def task_registration(
     """
 
     return TaskRegistration(
-        definition=definition, skills=skills, routers=tuple(routers)
+        definition=definition,
+        skills=skills,
+        routers=tuple(routers),
+        evaluators=tuple(evaluators),
     )
 
 
@@ -150,7 +242,8 @@ class WorkflowCatalog:
 
     Catalog 收集多个 ``TaskRegistration``，但不会把它们的 Skills 合并进一张全局表。
     ``create_engine`` 会为每个注册项创建独立的 ``SkillRegistry``、``RouterRuleRegistry``、
-    ``WorkflowToolScope`` 和 ``WorkflowAgent``，再以定义键交给同一个 Engine 调度。
+    ``EvaluatorRegistry``、``WorkflowToolScope`` 和 ``WorkflowAgent``，再以定义键交给
+    同一个 Engine 调度。
     因此子任务能在同一任务树和同一 Repository 中被推进，却不会看到父任务的 Tools。
 
     首次创建引擎后目录会冻结。冻结保证同一 Catalog 创建的 Engine 都采用一致的定义、
@@ -210,9 +303,10 @@ class WorkflowCatalog:
     ) -> WorkflowEngine:
         """校验局部引用、创建每个工作流自己的 Agent，并返回可复用 Engine。
 
-        ``model_factory`` 会为每张 ``TaskDefinition`` 创建一个独立的逻辑 LLM 实例。物理
-        provider 连接可以由宿主复用，但每个 ``WorkflowAgent`` 都绑定自己的 Prompt、任务
-        消息历史和局部 Tool schema。``namespace_dependencies`` 会随定义一起交给
+        ``model_factory`` 会为每张 ``TaskDefinition`` 的 ``WorkflowAgent`` 和每个 AI
+        Evaluator 创建独立的逻辑 LLM 实例。物理 provider 连接可以由宿主复用，但
+        ``WorkflowAgent`` 只绑定步骤 Tool，``AIEvaluator`` 只绑定一个评价 Tool，两者不会
+        互相看到能力。``namespace_dependencies`` 会随定义一起交给
         ``DefinitionRegistry``，使跨命名空间 Subworkflow 在 Engine 可处理请求前完成
         存在性、调用方向和环校验。若调用方只创建共享模型/注册表而不经过本方法，父子
         workflow 的能力隔离将无法得到保证。
@@ -226,6 +320,7 @@ class WorkflowCatalog:
 
         self._validate_references()
         agents = WorkflowAgentRegistry()
+        evaluator_registries = EvaluatorRegistryCollection()
         for registration in self._registrations:
             skills = SkillRegistry()
             for binding in registration.skills:
@@ -245,6 +340,34 @@ class WorkflowCatalog:
                     scope=scope,
                 )
             )
+            # Evaluator 与 Skill 一样按 Workflow 隔离。AI Definition 使用现有宿主
+            # model_factory 创建独立逻辑模型，但不获得 Workflow Skill Tool scope；
+            # AIEvaluator 随后只绑定自己的一个结构化评价 Tool。
+            evaluators = EvaluatorRegistry(registration.definition.key)
+            for binding in registration.evaluators:
+                evaluator_model = None
+                if binding.definition.kind is EvaluatorKind.AI:
+                    assert binding.definition.system_prompt is not None
+                    evaluator_model = model_factory(
+                        WorkflowAgentDefinition(
+                            model_name=binding.definition.model_name,
+                            system_prompt=binding.definition.system_prompt,
+                            prompt_version=binding.definition.prompt_version,
+                            max_history_messages=0,
+                            max_protocol_attempts=(
+                                binding.definition.max_protocol_attempts
+                            ),
+                        )
+                    )
+                evaluators.register(
+                    binding.definition,
+                    rule_handler=binding.rule_handler,
+                    human_prompt_builder=binding.human_prompt_builder,
+                    external_request_builder=binding.external_request_builder,
+                    model=evaluator_model,
+                )
+            evaluators.validate_references()
+            evaluator_registries.register(evaluators)
 
         self._sealed = True
         return WorkflowEngine(
@@ -252,6 +375,7 @@ class WorkflowCatalog:
                 registration.definition for registration in self._registrations
             ],
             agents=agents,
+            evaluators=evaluator_registries,
             repository=repository,
             focus_repository=focus_repository,
             effect_ledger=effect_ledger,
@@ -261,23 +385,28 @@ class WorkflowCatalog:
         )
 
     def _validate_references(self) -> None:
-        """验证每张 DAG 只引用自身注册项中声明的 Skill 和 Router Rule。
+        """验证局部 Skill、Router、Evaluator 引用和 Convergence 外部操作上限。
 
         跨定义的子工作流存在性和循环由 ``WorkflowEngine`` 的 ``DefinitionRegistry`` 校验；
-        这里刻意只检查当前注册项的局部 Tool scope，防止“其它 workflow 恰好注册过”成为
-        当前步骤可执行的理由。
+        这里刻意只允许当前注册项中的 Tool/Evaluator，防止“其它 Workflow 恰好注册过”
+        成为当前步骤可执行或可评价的理由。SideEffectLevel 则需要递归查看 Subworkflow，
+        因为外层 Loop 会重新执行它的整个内部流程。
         """
 
         missing: list[str] = []
-        unsafe_feedback_regions: list[str] = []
+        invalid_evaluator_references: list[str] = []
+        registrations_by_key = {
+            registration.definition.key: registration
+            for registration in self._registrations
+        }
         for registration in self._registrations:
             definition = registration.definition
             skill_keys = {binding.definition.key for binding in registration.skills}
-            skills_by_key = {
-                binding.definition.key: binding.definition
-                for binding in registration.skills
-            }
             router_names = {binding.name for binding in registration.routers}
+            evaluators_by_key = {
+                binding.definition.key: binding.definition
+                for binding in registration.evaluators
+            }
             for step in definition.steps:
                 if step.kind is WorkflowStepKind.SKILL:
                     if (step.skill, step.skill_version) not in skill_keys:
@@ -304,72 +433,212 @@ class WorkflowCatalog:
                             missing.append(
                                 f"{definition.name}@{definition.version}:{step.id}:{candidate.id} -> {candidate.skill}@{candidate.skill_version}"
                             )
-            # Review revise 会把反馈区间恢复为 PENDING 并重新执行。该区间只能包含
-            # 纯计算或只读 Skill；WRITE/IRREVERSIBLE Skill 即使有幂等键，也可能已经
-            # 改变真实业务状态，不能通过清空 StepExecution 假装从未发生。Subworkflow
-            # 还拥有独立持久化生命周期，也不能被父任务的反馈边回收。
-            for source_step in definition.steps:
-                if source_step.review_policy is None:
+            policies = [
+                ("workflow", definition.convergence),
+                *[
+                    (f"step:{step.id}", step.convergence)
+                    for step in definition.steps
+                    if step.convergence is not None
+                ],
+            ]
+            for location, policy in policies:
+                if policy is None:
                     continue
-                for replay_step_id in definition.feedback_region_step_ids(
-                    source_step.id
-                ):
-                    replay_step = next(
-                        step
-                        for step in definition.steps
-                        if step.id == replay_step_id
+                main = evaluators_by_key.get(policy.evaluator.key)
+                if main is None:
+                    invalid_evaluator_references.append(
+                        f"{definition.name}@{definition.version}:{location} -> "
+                        f"{policy.evaluator.name}@{policy.evaluator.version}"
                     )
-                    if replay_step.kind is WorkflowStepKind.SUBWORKFLOW:
-                        unsafe_feedback_regions.append(
-                            f"{definition.name}@{definition.version}:"
-                            f"{source_step.id} replays subworkflow {replay_step.id}"
+                escalation = policy.escalation_evaluator
+                # Rule、AI、External 和 Composite 都可以按统一协议返回 NEEDS_HUMAN。
+                # 即使 on_exhausted/on_evaluator_error 都没有选择转人工，主 Evaluator
+                # 仍然可能动态要求人工裁决；若这里不强制升级入口，任务会执行到一半才
+                # 因缺少 HumanEvaluator 失败。HumanEvaluator 自己就是人工入口，因此
+                # 只有它可以在没有 escalation_evaluator 时独立使用。
+                if (
+                    main is not None
+                    and main.kind is not EvaluatorKind.HUMAN
+                    and escalation is None
+                ):
+                    invalid_evaluator_references.append(
+                        f"{definition.name}@{definition.version}:{location} -> "
+                        "non-human evaluator requires escalation_evaluator for "
+                        "NEEDS_HUMAN"
+                    )
+                if escalation is not None:
+                    escalation_definition = evaluators_by_key.get(escalation.key)
+                    if escalation_definition is None:
+                        invalid_evaluator_references.append(
+                            f"{definition.name}@{definition.version}:{location} -> "
+                            f"escalation:{escalation.name}@{escalation.version}"
                         )
-                        continue
-                    replay_skill_keys: list[tuple[str, str]] = []
-                    if replay_step.kind is WorkflowStepKind.SKILL:
-                        replay_skill_keys.append(
-                            (
-                                replay_step.skill or "",
-                                replay_step.skill_version,
-                            )
+                    elif escalation_definition.kind is not EvaluatorKind.HUMAN:
+                        invalid_evaluator_references.append(
+                            f"{definition.name}@{definition.version}:{location} -> "
+                            f"escalation evaluator {escalation.name}@"
+                            f"{escalation.version} is "
+                            f"{escalation_definition.kind.value}, expected human"
                         )
-                    elif replay_step.router is not None:
-                        for candidate in replay_step.router.candidates:
-                            if candidate.subworkflow is not None:
-                                unsafe_feedback_regions.append(
-                                    f"{definition.name}@{definition.version}:"
-                                    f"{source_step.id} replays router "
-                                    f"{replay_step.id} with subworkflow candidate "
-                                    f"{candidate.id}"
-                                )
-                            elif candidate.skill is not None:
-                                replay_skill_keys.append(
-                                    (candidate.skill, candidate.skill_version)
-                                )
-                    for skill_key in replay_skill_keys:
-                        skill_definition = skills_by_key.get(skill_key)
-                        # 缺失绑定会在下面使用现有 missing 错误统一报告；这里不能因为
-                        # 查不到元数据就猜测其副作用等级。
-                        if skill_definition is None:
-                            continue
-                        if skill_definition.side_effect in {
-                            SideEffectLevel.WRITE,
-                            SideEffectLevel.IRREVERSIBLE,
-                        }:
-                            unsafe_feedback_regions.append(
-                                f"{definition.name}@{definition.version}:"
-                                f"{source_step.id} replays {replay_step.id} -> "
-                                f"{skill_definition.name}@"
-                                f"{skill_definition.version} "
-                                f"({skill_definition.side_effect.value})"
-                            )
+            for binding in registration.evaluators:
+                if binding.definition.kind is not EvaluatorKind.COMPOSITE:
+                    continue
+                for child in binding.definition.evaluators:
+                    child_definition = evaluators_by_key.get(child.key)
+                    if child_definition is None:
+                        invalid_evaluator_references.append(
+                            f"{definition.name}@{definition.version}:evaluator:"
+                            f"{binding.definition.name}@{binding.definition.version} -> "
+                            f"{child.name}@{child.version}"
+                        )
+                    elif child_definition.kind is EvaluatorKind.COMPOSITE:
+                        # 第一版已明确禁止 Composite 直接嵌套 Composite。LoopExecution
+                        # 只有一个整数 evaluator_cursor，若放开嵌套就必须另行设计游标
+                        # 路径；这里在装配期拒绝，避免运行到内层 Human/External 等待时
+                        # 才发现状态无法完整保存。
+                        invalid_evaluator_references.append(
+                            f"{definition.name}@{definition.version}:evaluator:"
+                            f"{binding.definition.name}@{binding.definition.version} -> "
+                            f"nested composite {child.name}@{child.version}"
+                        )
         if missing:
             raise ValueError(
                 "workflow registration has unresolved local references: "
                 + ", ".join(missing)
             )
-        if unsafe_feedback_regions:
+        if invalid_evaluator_references:
             raise ValueError(
-                "workflow review feedback region contains a non-replayable step: "
-                + ", ".join(unsafe_feedback_regions)
+                "workflow registration has invalid evaluator references: "
+                + ", ".join(invalid_evaluator_references)
+            )
+        self._validate_convergence_side_effects(registrations_by_key)
+
+    @staticmethod
+    def _validate_convergence_side_effects(
+        registrations_by_key: Mapping[tuple[str, str, str], TaskRegistration],
+    ) -> None:
+        """递归检查每个 Loop 可能重复执行的最高 ``SideEffectLevel``。
+
+        Workflow Loop 会重复整张 DAG，Node Loop 会重复当前 Skill、Router 已选目标或整个
+        Subworkflow。因此检查不能只看声明 Convergence 的那个表面节点：Router 的全部静态
+        候选和 Subworkflow 内部步骤也必须展开。嵌套 Loop 使用外层与内层中更严格的上限。
+
+        该检查只执行用户确认的简单策略：Definition 作者可以通过
+        ``max_side_effect_level`` 明确允许 WRITE/IRREVERSIBLE，并自行核对重复风险；框架不
+        推断补偿、回滚或业务幂等性。
+        """
+
+        rank = {
+            SideEffectLevel.NONE: 0,
+            SideEffectLevel.READ: 1,
+            SideEffectLevel.WRITE: 2,
+            SideEffectLevel.IRREVERSIBLE: 3,
+        }
+
+        def stricter(
+            left: SideEffectLevel | None,
+            right: SideEffectLevel | None,
+        ) -> SideEffectLevel | None:
+            if left is None:
+                return right
+            if right is None:
+                return left
+            return left if rank[left] <= rank[right] else right
+
+        violations: set[str] = set()
+
+        def walk_definition(
+            definition_key: tuple[str, str, str],
+            *,
+            inherited_limit: SideEffectLevel | None,
+            path: tuple[str, ...],
+            active_definitions: tuple[tuple[str, str, str], ...] = (),
+        ) -> None:
+            # Subworkflow 定义环由 DefinitionRegistry 提供专门错误。这里先截断同一路径
+            # 中的重复 Definition，避免副作用检查在专门校验运行前无限递归。
+            if definition_key in active_definitions:
+                return
+            registration = registrations_by_key.get(definition_key)
+            # Subworkflow 引用不存在的错误由 DefinitionRegistry 给出完整调用路径。此处
+            # 没有目标 Skill 元数据，不能猜测副作用等级。
+            if registration is None:
+                return
+            next_active_definitions = (*active_definitions, definition_key)
+            definition = registration.definition
+            workflow_limit = stricter(
+                inherited_limit,
+                (
+                    definition.convergence.max_side_effect_level
+                    if definition.convergence is not None
+                    else None
+                ),
+            )
+            skills = {
+                binding.definition.key: binding.definition
+                for binding in registration.skills
+            }
+            for step in definition.steps:
+                step_limit = stricter(
+                    workflow_limit,
+                    (
+                        step.convergence.max_side_effect_level
+                        if step.convergence is not None
+                        else None
+                    ),
+                )
+                step_path = (
+                    *path,
+                    f"{definition.workflow_namespace}:{definition.name}"
+                    f"@{definition.version}:{step.id}",
+                )
+
+                def check_skill(skill_key: tuple[str, str], suffix: str = "") -> None:
+                    if step_limit is None:
+                        return
+                    skill = skills.get(skill_key)
+                    if skill is None:
+                        return
+                    if rank[skill.side_effect] > rank[step_limit]:
+                        readable_path = (
+                            " -> ".join((*step_path, suffix))
+                            if suffix
+                            else " -> ".join(step_path)
+                        )
+                        violations.add(
+                            f"{readable_path} uses {skill.name}@{skill.version} "
+                            f"({skill.side_effect.value}) above allowed "
+                            f"{step_limit.value}"
+                        )
+
+                if step.kind is WorkflowStepKind.SKILL:
+                    check_skill((step.skill or "", step.skill_version))
+                elif step.kind is WorkflowStepKind.SUBWORKFLOW:
+                    assert step.subworkflow is not None
+                    walk_definition(
+                        step.subworkflow.key,
+                        inherited_limit=step_limit,
+                        path=step_path,
+                        active_definitions=next_active_definitions,
+                    )
+                elif step.router is not None:
+                    for candidate in step.router.candidates:
+                        if candidate.skill is not None:
+                            check_skill(
+                                (candidate.skill, candidate.skill_version),
+                                f"candidate:{candidate.id}",
+                            )
+                        elif candidate.subworkflow is not None:
+                            walk_definition(
+                                candidate.subworkflow.key,
+                                inherited_limit=step_limit,
+                                path=(*step_path, f"candidate:{candidate.id}"),
+                                active_definitions=next_active_definitions,
+                            )
+
+        for definition_key in registrations_by_key:
+            walk_definition(definition_key, inherited_limit=None, path=())
+        if violations:
+            raise ValueError(
+                "workflow convergence exceeds max_side_effect_level: "
+                + ", ".join(sorted(violations))
             )

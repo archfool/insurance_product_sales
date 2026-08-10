@@ -36,13 +36,21 @@ from business_platform.workflows.errors import (
     WorkflowAgentPreparationTimeoutError,
     WorkflowAgentProtocolError,
 )
+from business_platform.workflows.evaluation import (
+    execution_usage_from_ai_message,
+    sum_execution_usages,
+)
 from business_platform.workflows.models import (
+    ExecutionUsage,
     InputRequest,
+    IterationFeedback,
     RouterAgentDecision,
     RouterSuggestion,
+    SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SkillNeedsInput,
     StepAgentAction,
     StepAgentDecision,
     StepAgentMode,
@@ -111,6 +119,25 @@ class _ProtocolPreparationState:
     protocol_attempt: int = 0
     last_protocol_error: WorkflowAgentProtocolError | None = None
     consecutive_tool_json_errors: int = 0
+    # 只累计已经完整返回的 Provider 响应；正在等待时被 timeout 取消的调用没有可信
+    # metadata，不能猜测。该值随类型化异常交给 Engine，不进入可执行消息历史。
+    usage: ExecutionUsage | None = None
+
+
+class _WorkflowAgentInvocationError(RuntimeError):
+    """保留协议修复期间已经发生的模型用量，同时暴露最后一次 Provider 异常。
+
+    ``WorkflowAgent`` 可能先收到一个可解析但不符合 Tool 协议的响应，随后在修复调用中
+    遇到 Provider 网络错误。第一份响应已经真实消耗模型资源；如果直接抛出第二个异常，
+    ``WorkflowEngine`` 就无法把这部分用量加入 ``StepExecution``、局部 ``LoopExecution``
+    和根 ``LoopBudgetState``。本异常只在这种“已有可信用量，随后调用失败”的场景使用，
+    原始 Provider 异常仍保留在异常链中；第一次调用直接失败时继续抛出原异常，避免改变
+    不涉及计量的错误边界。
+    """
+
+    def __init__(self, message: str, *, usage: ExecutionUsage) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 class WorkflowToolScope:
@@ -320,14 +347,19 @@ class WorkflowAgent:
             dependency_outputs=deepcopy(context.dependency_outputs),
             prepared_input=deepcopy(prepared_input),
             agent_decision=handler_decision,
-            # ``revision_feedback`` 是 Engine 根据静态 ``ReviewPolicy`` 产生的可信控制
-            # 上下文。复制后交给 Handler，既避免业务代码原地修改持久化快照，也让
-            # 直接节点和 LLM 节点采用完全相同的反馈输入边界。
-            revision_feedback=(
-                context.revision_feedback.model_copy(deep=True)
-                if context.revision_feedback is not None
+            # ``iteration_feedback`` 是 ``LoopController`` 根据上一版 Candidate 和
+            # ``EvaluationOutcome`` 生成的可信改进依据。它不属于客户业务输入，也不能
+            # 让 Handler 自行改写后反向污染持久化 Loop，因此这里单独深拷贝。直接节点
+            # 与 LLM 节点都通过同一上下文构造方法，收到完全相同的反馈边界。
+            iteration_feedback=(
+                context.iteration_feedback.model_copy(deep=True)
+                if context.iteration_feedback is not None
                 else None
             ),
+            # ``iteration_number`` 是质量循环轮次，不是 Handler 的技术尝试次数。Input
+            # 补充后重新调用当前 Handler 时仍保持该值，只有 Evaluator 明确返回 ITERATE
+            # 后才由 Engine 增加；外部 effect 和幂等键也依赖它区分不同质量版本。
+            iteration_number=context.iteration_number,
             # 两个执行标识都是不可变字符串，直接复用不会产生共享可变状态。
             execution_id=context.execution_id,
             idempotency_key=context.idempotency_key,
@@ -377,15 +409,25 @@ class WorkflowAgent:
             return WorkflowStepExecution(
                 decision=decision,
                 messages=messages,
-                result=SkillExecutionResult(),
+                result=SkillCandidate(output={}),
             )
         if decision.action is StepAgentAction.REQUEST_INPUT:
             return WorkflowStepExecution(
                 decision=decision,
                 messages=messages,
-                result=SkillExecutionResult(
-                    output={"agent_reason": decision.reason},
-                    input_requests=decision.input_requests,
+                # Agent 的原因已经完整保存在 ``StepAgentDecision.reason`` 中，不再伪造
+                # 一份业务 Candidate。``SkillNeedsInput`` 的明确分支让 Engine 无需按多个
+                # 可空字段猜测优先级，用户回答后仍继续当前 iteration。
+                result=SkillNeedsInput(
+                    requests=decision.input_requests,
+                    # 当前步骤可能先由 Handler 保存过 continuation_state，随后在同一
+                    # iteration 的下一次准备中又由 WorkflowAgent 发现还缺资料。此时
+                    # Agent 只负责提出新问题，并没有产生一份新的中间状态；若使用默认
+                    # 空对象覆盖，Handler 前一轮已经完成的局部工作会无故丢失。这里从
+                    # Engine 交给 Agent 的只读任务快照中原样继承，用户回答后仍可继续。
+                    continuation_state=deepcopy(
+                        context.task.steps[context.step.id].output
+                    ),
                 ),
             )
 
@@ -520,7 +562,7 @@ class WorkflowAgent:
         preparation_timeout = asyncio.timeout(timeout_seconds)
         try:
             async with preparation_timeout:
-                decision, response = await self._invoke_step_protocol(
+                decision, response, usage = await self._invoke_step_protocol(
                     context=context,
                     step=step,
                     skill_definition=skill_definition,
@@ -548,7 +590,12 @@ class WorkflowAgent:
             # `asyncio.timeout()` 产生的 TimeoutError。
             raise timeout_error from (preparation_state.last_protocol_error or exc)
 
-        response_message = self._response_message(context.task, step, response)
+        response_message = self._response_message(
+            context.task,
+            step,
+            response,
+            usage=usage,
+        )
         return decision, (request_message, response_message)
 
     async def _invoke_step_protocol(
@@ -562,7 +609,7 @@ class WorkflowAgent:
         messages: list[BaseMessage],
         maximum_attempts: int,
         state: _ProtocolPreparationState,
-    ) -> tuple[StepAgentDecision, AIMessage]:
+    ) -> tuple[StepAgentDecision, AIMessage, ExecutionUsage]:
         """执行有界 Tool 协议循环，并把超时诊断写入 ``state``。
 
         本方法只生成和验证决定，不调用 Handler，也不捕获总预算
@@ -573,11 +620,30 @@ class WorkflowAgent:
         """
 
         attempt_messages = messages
+        # 一次 ``prepare_step()`` 可能为了修复无效 Tool 协议调用模型多次。每一次调用
+        # 都已经真实消耗 token，不能只记录最后那次合法响应；否则循环预算会系统性低估
+        # 质量迭代的成本。列表只在本次内存调用存在，最终合并值随 assistant 审计消息
+        # 持久化。
+        usages: list[ExecutionUsage] = []
         for protocol_attempt in range(1, maximum_attempts + 1):
             # 必须在 await 之前写入当前序号；总预算最常在 Provider 流式返回正文期间
             # 到期，若等响应完成后再更新，错误文案会错误显示为上一轮尝试。
             state.protocol_attempt = protocol_attempt
-            response = await bound_model.ainvoke(attempt_messages)
+            try:
+                response = await bound_model.ainvoke(attempt_messages)
+            except Exception as exc:
+                # 当前调用没有完整响应，不能猜测它的 token 或 cost；但更早已完整返回的
+                # 协议尝试必须保留。用内部异常携带可信累计值，Engine 的统一失败计量路径
+                # 会读取 ``usage``，而 ``raise ... from exc`` 仍让日志定位真实 Provider 首因。
+                if state.usage is None:
+                    raise
+                raise _WorkflowAgentInvocationError(
+                    "workflow agent provider invocation failed after one or more "
+                    "completed protocol attempt(s)",
+                    usage=state.usage,
+                ) from exc
+            usages.append(execution_usage_from_ai_message(response))
+            state.usage = sum_execution_usages(usages)
             try:
                 if not isinstance(response, AIMessage):
                     raise WorkflowAgentProtocolError(
@@ -627,7 +693,8 @@ class WorkflowAgent:
                 if protocol_attempt >= maximum_attempts:
                     raise WorkflowAgentProtocolError(
                         f"workflow agent step {step.id!r} failed Tool protocol "
-                        f"after {protocol_attempt} attempt(s): {exc}"
+                        f"after {protocol_attempt} attempt(s): {exc}",
+                        usage=state.usage,
                     ) from exc
                 # 协议修复不把被拒绝响应写入持久化历史，也不尝试从普通文本中提取
                 # Tool Call。下一次调用只复用原始可信上下文，并附加服务端校验错误；
@@ -644,7 +711,7 @@ class WorkflowAgent:
                     ),
                 ]
                 continue
-            return decision, response
+            return decision, response, sum_execution_usages(usages)
         else:
             # range 至少执行一次，且成功会 return、失败会抛错；这里只防御以后修改循环
             # 时产生未赋值的 response/decision，不承担正常业务分支。
@@ -709,6 +776,7 @@ class WorkflowAgent:
             maximum_protocol_attempts=maximum_attempts,
             timeout_seconds=timeout_seconds,
             consecutive_tool_json_errors=state.consecutive_tool_json_errors,
+            usage=state.usage,
         )
 
     def _log_protocol_rejection(
@@ -932,6 +1000,7 @@ class WorkflowAgent:
         """
 
         assert step.router is not None
+        iteration_feedback = self._iteration_feedback_for_step(task, step)
         tool_name = self._control_tool_name("route", step.id)
         candidates = step.router.candidates
         request_payload = {
@@ -953,6 +1022,15 @@ class WorkflowAgent:
                     dependency: task.steps[dependency].status.value
                     for dependency in step.depends_on
                 },
+                # 新的 WORKFLOW_RUN 没有上一轮的 RouterDecision，但必须看见外层
+                # Workflow Convergence 的修改意见，才能在新的完整 Run 中重新选择。
+                # Node Convergence 的 RouterDecision 一旦冻结便不会再次调用本方法，
+                # 因而这里不会破坏“同一 Node Loop 内不重新选路”的既定规则。
+                "iteration_feedback": (
+                    iteration_feedback.model_dump(mode="json")
+                    if iteration_feedback is not None
+                    else None
+                ),
             },
         }
         request_message, response = await self._invoke_control_tool(
@@ -982,18 +1060,33 @@ class WorkflowAgent:
         tool_call = self._single_tool_call(response, tool_name)
         arguments = tool_call.get("args", {})
         if not isinstance(arguments, dict):
-            raise ValueError("workflow router tool arguments must be an object")
+            raise WorkflowAgentProtocolError(
+                "workflow router tool arguments must be an object",
+                usage=execution_usage_from_ai_message(response),
+            )
         candidate_id = arguments.get("candidate_id")
         if not isinstance(candidate_id, str) or not candidate_id:
-            raise ValueError("workflow router tool requires candidate_id")
+            raise WorkflowAgentProtocolError(
+                "workflow router tool requires candidate_id",
+                usage=execution_usage_from_ai_message(response),
+            )
         if candidate_id not in {candidate.id for candidate in candidates}:
-            raise ValueError("workflow router tool selected an undeclared candidate")
-        decision = RouterAgentDecision(
-            candidate_id=candidate_id,
-            reason=str(arguments.get("reason", "")),
-            model_name=self._definition.agent.model_name,
-            prompt_version=self._definition.agent.prompt_version,
-        )
+            raise WorkflowAgentProtocolError(
+                "workflow router tool selected an undeclared candidate",
+                usage=execution_usage_from_ai_message(response),
+            )
+        try:
+            decision = RouterAgentDecision(
+                candidate_id=candidate_id,
+                reason=str(arguments.get("reason", "")),
+                model_name=self._definition.agent.model_name,
+                prompt_version=self._definition.agent.prompt_version,
+            )
+        except PydanticValidationError as exc:
+            raise WorkflowAgentProtocolError(
+                f"workflow router decision is invalid: {exc}",
+                usage=execution_usage_from_ai_message(response),
+            ) from exc
         response_message = self._response_message(task, step, response)
         return (
             RouterSuggestion(
@@ -1024,6 +1117,7 @@ class WorkflowAgent:
         """
 
         assert step.subworkflow is not None
+        iteration_feedback = self._iteration_feedback_for_step(task, step)
         tool_name = self._control_tool_name("start_subworkflow", step.id)
         child_schema = child_definition.input_json_schema()
         child_property_schema, child_schema_definitions = _schema_for_tool_property(
@@ -1052,6 +1146,15 @@ class WorkflowAgent:
                     dependency: task.steps[dependency].status.value
                     for dependency in step.depends_on
                 },
+                # Subworkflow handoff 仍只能提交 child input_model 允许的业务字段；本字段
+                # 只是让父 WorkflowAgent 理解当前轮为什么要重新创建 child。若不提供，
+                # Node/Workflow Loop 虽然会创建新 child，handoff 却仍可能机械复制上一轮
+                # 输入，用户的修改意见实际上无法影响新的 Producer。
+                "iteration_feedback": (
+                    iteration_feedback.model_dump(mode="json")
+                    if iteration_feedback is not None
+                    else None
+                ),
             },
         }
         tool_parameters: dict[str, Any] = {
@@ -1105,11 +1208,17 @@ class WorkflowAgent:
         tool_call = self._single_tool_call(response, tool_name)
         arguments = tool_call.get("args", {})
         if not isinstance(arguments, dict):
-            raise ValueError("subworkflow tool arguments must be an object")
+            raise WorkflowAgentProtocolError(
+                "subworkflow tool arguments must be an object",
+                usage=execution_usage_from_ai_message(response),
+            )
         try:
             action = StepAgentAction(arguments.get("action"))
         except ValueError as exc:
-            raise ValueError("subworkflow tool returned an invalid action") from exc
+            raise WorkflowAgentProtocolError(
+                "subworkflow tool returned an invalid action",
+                usage=execution_usage_from_ai_message(response),
+            ) from exc
         if action not in {
             StepAgentAction.EXECUTE,
             StepAgentAction.REQUEST_INPUT,
@@ -1118,45 +1227,100 @@ class WorkflowAgent:
             # allow_skip=True 的普通 Skill 使用；Subworkflow 若接受它，会绕过 child
             # 生命周期并产生无法回答的空 WAITING_INPUT。
             raise WorkflowAgentProtocolError(
-                "subworkflow tool only supports execute or request_input"
+                "subworkflow tool only supports execute or request_input",
+                usage=execution_usage_from_ai_message(response),
             )
         input_data = arguments.get("input_data", {})
         if not isinstance(input_data, dict):
-            raise ValueError("subworkflow tool input_data must be an object")
+            raise WorkflowAgentProtocolError(
+                "subworkflow tool input_data must be an object",
+                usage=execution_usage_from_ai_message(response),
+            )
         raw_requests = arguments.get("input_requests", ())
         if not isinstance(raw_requests, (list, tuple)):
-            raise ValueError("subworkflow tool input_requests must be an array")
+            raise WorkflowAgentProtocolError(
+                "subworkflow tool input_requests must be an array",
+                usage=execution_usage_from_ai_message(response),
+            )
         if action is StepAgentAction.EXECUTE:
             try:
                 input_data = child_definition.normalize_input(input_data)
             except PydanticValidationError as exc:
-                raise ValueError(
+                raise WorkflowAgentProtocolError(
                     f"child workflow input violates "
                     f"{child_definition.name}@{child_definition.version} "
-                    f"input_model: {exc}"
+                    f"input_model: {exc}",
+                    usage=execution_usage_from_ai_message(response),
                 ) from exc
         else:
             # ``REQUEST_INPUT`` 只持久化缺失事实请求，不保存模型顺手生成的半成品 handoff。
             # 下一次恢复会基于新的 Task 输入重新生成并完整校验 child 参数。
             input_data = {}
-        decision = SubworkflowAgentDecision(
-            action=action,
-            # ``workflow_namespace`` 来自已经过 ``WorkflowCatalog`` 校验的 child
-            # ``TaskDefinition``，不能让 LLM 在 Tool 参数中改写。否则模型可能把一次
-            # 获准的公共 Workflow 调用重定向到同名垂直领域定义。
-            workflow_namespace=child_definition.workflow_namespace,
-            task_name=child_definition.name,
-            definition_version=child_definition.version,
-            input_data=input_data,
-            input_requests=tuple(
-                InputRequest.model_validate(request) for request in raw_requests
-            ),
-            reason=str(arguments.get("reason", "")),
-            model_name=self._definition.agent.model_name,
-            prompt_version=self._definition.agent.prompt_version,
-        )
+        try:
+            decision = SubworkflowAgentDecision(
+                action=action,
+                # ``workflow_namespace`` 来自已经过 ``WorkflowCatalog`` 校验的 child
+                # ``TaskDefinition``，不能让 LLM 在 Tool 参数中改写。否则模型可能把一次
+                # 获准的公共 Workflow 调用重定向到同名垂直领域定义。
+                workflow_namespace=child_definition.workflow_namespace,
+                task_name=child_definition.name,
+                definition_version=child_definition.version,
+                input_data=input_data,
+                input_requests=tuple(
+                    InputRequest.model_validate(request) for request in raw_requests
+                ),
+                reason=str(arguments.get("reason", "")),
+                model_name=self._definition.agent.model_name,
+                prompt_version=self._definition.agent.prompt_version,
+            )
+        except PydanticValidationError as exc:
+            raise WorkflowAgentProtocolError(
+                f"subworkflow decision is invalid: {exc}",
+                usage=execution_usage_from_ai_message(response),
+            ) from exc
         response_message = self._response_message(task, step, response)
         return decision, (request_message, response_message)
+
+    def _iteration_feedback_for_step(
+        self,
+        task: TaskInstance,
+        step: WorkflowStep,
+    ) -> IterationFeedback | None:
+        """为 Router/Subworkflow 选择当前最贴近 Producer 的改进意见。
+
+        Node Loop 已经收到自己的评价，且它的 ``ConvergencePolicy`` 开启
+        ``pass_feedback_to_producer`` 时，``LoopExecution.latest_feedback`` 比外层
+        Workflow 反馈更具体，应优先使用。Node 开关关闭或第一轮还没有局部反馈时，则
+        继续使用 ``WORKFLOW_RUN.workflow_feedback``；该字段已经由外层 Workflow
+        Convergence 的开关过滤，所以这种回退不会绕过任何一层策略。
+
+        Router 选中 Skill/Subworkflow 后会生成一个临时 ``WorkflowStep`` 投影，该投影只
+        描述实际执行目标，不携带原 Router 的 ``convergence``。因此这里必须按稳定
+        ``step.id`` 回到 ``TaskDefinition.steps`` 读取真实策略；若直接查看入参 step，
+        Router Node 第二轮会错误地把局部反馈当成没有配置开关而继续发送。
+
+        返回对象只用于构造模型请求，不会由 Agent 写回任务快照。类型保持为内部只读
+        Model，避免为这段小型选择逻辑再增加一条新的公开协议。
+        """
+
+        configured_step = next(
+            (item for item in self._definition.steps if item.id == step.id),
+            None,
+        )
+        if configured_step is None:
+            raise WorkflowAgentProtocolError(
+                f"workflow agent step {step.id!r} is absent from its TaskDefinition"
+            )
+        state = task.steps[step.id]
+        policy = configured_step.convergence
+        if (
+            policy is not None
+            and policy.pass_feedback_to_producer
+            and state.loop is not None
+            and state.loop.latest_feedback is not None
+        ):
+            return state.loop.latest_feedback
+        return task.workflow_feedback
 
     def _system_prompt(self) -> str:
         """生成每次调用都重建的固定系统约束，避免历史消息覆盖 Tool 边界。"""
@@ -1188,11 +1352,11 @@ class WorkflowAgent:
 
         持久化 ``WorkflowAgentMessage`` 保留当时完整请求和合法 Tool arguments，供任务
         审计与问题重放；模型请求不应原样复制这些正文。当前调用已经携带最新
-        ``input_data``、``dependency_outputs`` 和完整 ``revision_feedback``，旧请求中
+        ``input_data``、``dependency_outputs`` 和完整 ``iteration_feedback``，旧请求中
         的 schema 与业务快照已经过期，旧 Tool arguments 也已经由依赖输出或
-        ``RevisionFeedback.previous_output`` 取代。模型侧只看步骤元数据、revision 文字
-        指令及历史决定的 ``action/reason``，可以显著缩短上下文，同时避免两个不同时间
-        的业务快照竞争事实权威。
+        ``IterationFeedback.previous_candidate`` 取代。模型侧只看步骤元数据、
+        iteration 文字指令及历史决定的 ``action/reason``，可以显著缩短上下文，同时
+        避免两个不同时间的业务快照竞争事实权威。
 
         `WorkflowAgentMessage` 有意不持久化 `ToolMessage`：持久化记录只审计 Workflow
         请求与模型决定，步骤结果由 `StepExecution.output` 和 `TaskInstance.output_data`
@@ -1249,16 +1413,16 @@ class WorkflowAgent:
 
     @staticmethod
     def _history_request_projection(message: WorkflowAgentMessage) -> str:
-        """从历史请求中只保留步骤身份和 revision 文字指令。
+        """从历史请求中只保留步骤身份和 iteration 文字指令。
 
         请求正文由本服务自己的 ``_json()`` 生成，因此读取失败表示持久化审计记录已经
         违反当前协议，必须以 ``WorkflowAgentProtocolError`` 停止，而不能回退为原文
         发送。回退原文会重新带入完整 schema 和旧业务快照，既违背压缩契约，也可能让
         模型把过期收入、预算或依赖输出当成当前事实。
 
-        ``RevisionFeedback.previous_output`` 和 ``source_output`` 可能包含整张保额表或
-        产品方案，历史投影只保留来源、目标、revision 序号和 ``instructions``。当前
-        `_request_payload()` 仍发送最新完整 ``revision_feedback``，所以多轮 revise 不会
+        ``IterationFeedback.previous_candidate`` 可能包含整张保额表或产品方案，历史
+        投影只保留 Loop 身份、轮次、Candidate revision、原因和 ``instructions``。当前
+        `_request_payload()` 仍发送最新完整 ``iteration_feedback``，所以多轮 iterate 不会
         因历史压缩丢失上一版候选。
         """
 
@@ -1281,25 +1445,25 @@ class WorkflowAgent:
         )
         task = payload.get("task")
         task_mapping = task if isinstance(task, Mapping) else {}
-        revision_feedback = task_mapping.get("revision_feedback")
-        revision_mapping = (
-            revision_feedback
-            if isinstance(revision_feedback, Mapping)
+        iteration_feedback = task_mapping.get("iteration_feedback")
+        feedback_mapping = (
+            iteration_feedback
+            if isinstance(iteration_feedback, Mapping)
             else None
         )
-        compact_revision = (
+        compact_feedback = (
             {
-                key: revision_mapping[key]
+                key: feedback_mapping[key]
                 for key in (
-                    "source_step_id",
-                    "target_step_id",
-                    "reviewed_revision",
-                    "revision_number",
+                    "loop_id",
+                    "iteration_number",
+                    "candidate_revision",
+                    "reason",
                     "instructions",
                 )
-                if key in revision_mapping
+                if key in feedback_mapping
             }
-            if revision_mapping is not None
+            if feedback_mapping is not None
             else None
         )
         return _json(
@@ -1316,7 +1480,7 @@ class WorkflowAgent:
                         if key in active_step_mapping
                     },
                     "step_attempt": message.attempt,
-                    "revision_feedback": compact_revision,
+                    "iteration_feedback": compact_feedback,
                 }
             }
         )
@@ -1386,9 +1550,14 @@ class WorkflowAgent:
         )
         response = await bound_model.ainvoke(messages)
         if not isinstance(response, AIMessage):
+            # Provider 已经完整返回，因此即使对象类型不符合 Workflow 控制 Tool 协议，
+            # 其中可读取的标准 usage 仍是真实消耗。把它随异常交给 WorkflowEngine，才能
+            # 同时写入 StepExecution、当前 Loop 和根 LoopBudgetState；若只抛普通协议
+            # 错误，Router/Subworkflow 的这类失败会从 token/cost 预算中消失。
             raise WorkflowAgentProtocolError(
                 "workflow agent model must return AIMessage, got "
-                f"{type(response).__name__}"
+                f"{type(response).__name__}",
+                usage=execution_usage_from_ai_message(response),
             )
         self._log_model_response(
             model=bound_model,
@@ -1423,23 +1592,30 @@ class WorkflowAgent:
         if invalid_tool_calls:
             raise WorkflowAgentProtocolError(
                 "workflow agent returned invalid control tool call(s): "
-                f"{_collection_log_summary(invalid_tool_calls, _invalid_tool_call_log_summary)}"
+                f"{_collection_log_summary(invalid_tool_calls, _invalid_tool_call_log_summary)}",
+                usage=execution_usage_from_ai_message(response),
             )
         tool_calls = tuple(getattr(response, "tool_calls", ()) or ())
         if len(tool_calls) != 1:
             raise WorkflowAgentProtocolError(
-                f"workflow agent must return exactly one tool call, got {len(tool_calls)}"
+                f"workflow agent must return exactly one tool call, got {len(tool_calls)}",
+                usage=execution_usage_from_ai_message(response),
             )
         tool_call = tool_calls[0]
         if tool_call.get("name") != expected_tool_name:
             raise WorkflowAgentProtocolError(
-                f"workflow agent selected an out-of-scope tool: {tool_call.get('name')}"
+                f"workflow agent selected an out-of-scope tool: {tool_call.get('name')}",
+                usage=execution_usage_from_ai_message(response),
             )
         return tool_call
 
     @staticmethod
     def _response_message(
-        task: TaskInstance, step: WorkflowStep, response: AIMessage
+        task: TaskInstance,
+        step: WorkflowStep,
+        response: AIMessage,
+        *,
+        usage: ExecutionUsage | None = None,
     ) -> WorkflowAgentMessage:
         """把已校验响应转换为可原生恢复的持久化 Agent 消息。
 
@@ -1458,6 +1634,10 @@ class WorkflowAgent:
             ),
             step_id=step.id,
             attempt=task.steps[step.id].attempts,
+            # 使用与 ``AIEvaluator`` 相同的 LangChain 标准解析规则。Provider 没有报告
+            # token 或费用时会保留“未知”标记，而不是把未知消耗伪装成已知的零；配置
+            # ``LoopBudget`` token/cost 上限后，Engine 会据此执行契约检查。
+            usage=usage or execution_usage_from_ai_message(response),
         )
 
     def _request_payload(
@@ -1501,14 +1681,16 @@ class WorkflowAgent:
                     dependency: context.task.steps[dependency].status.value
                     for dependency in context.step.depends_on
                 },
-                # 用户修改意见由 Engine 从已校验的 ReviewResponse 构造，不属于
-                # TaskDefinition.input_model 中的客户事实。显式放在独立字段可避免模型
-                # 依赖可能被裁剪的历史消息，也不会让反馈绕过业务输入 Schema。
-                "revision_feedback": (
-                    context.revision_feedback.model_dump(mode="json")
-                    if context.revision_feedback is not None
+                # 改进意见由 ``LoopController`` 从已校验的 ``EvaluationOutcome`` 或
+                # ``ReviewResponse`` 构造，不属于 ``TaskDefinition.input_model`` 中的客户
+                # 事实。显式放在独立字段可避免模型依赖可能被裁剪的历史消息，也不会让
+                # 反馈绕过业务输入 Schema 或选择任意回退节点。
+                "iteration_feedback": (
+                    context.iteration_feedback.model_dump(mode="json")
+                    if context.iteration_feedback is not None
                     else None
                 ),
+                "iteration_number": context.iteration_number,
             },
         }
 

@@ -8,16 +8,20 @@
 
 from business_platform.verticals.insurance.plan_recommendation.workflow import (
     AnnualPremiumBudget,
+    CoveragePricingResult,
     PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID,
+    PLAN_RECOMMENDATION_PRICING_TASK_NAME,
     PLAN_RECOMMENDATION_TASK_NAME,
     PLAN_RECOMMENDATION_TASK_VERSION,
-    build_plan_recommendation_task_registration,
+    build_plan_recommendation_task_registrations,
 )
 
 __all__ = [
     "AnnualPremiumBudget",
+    "CoveragePricingResult",
     "PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID",
+    "PLAN_RECOMMENDATION_PRICING_TASK_NAME",
     "PLAN_RECOMMENDATION_TASK_NAME",
     "PLAN_RECOMMENDATION_TASK_VERSION",
-    "build_plan_recommendation_task_registration",
+    "build_plan_recommendation_task_registrations",
 ]

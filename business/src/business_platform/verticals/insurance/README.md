@@ -30,7 +30,7 @@ DRAFT/演示口径。方案推荐是单独的当前演示任务：按业务要�
 
 ## 方案推荐的目标与分配口径
 
-方案推荐 V7 延续 V3 的单平衡档和可调整目标口径，不把档案
+方案推荐 V8 延续 V3 的单平衡档和可调整目标口径，不把档案
 `coverage_needs.target_amount` 当作不可改变的推荐结果。档案金额是本次咨询开始时的
 基线；当前只生成一个 `balanced` 平衡档，根据客户偏好、家庭收入负债、年龄、健康、
 职业、已有保障和保费预算形成建议。模型不重复填写可计算的维度合计、成员姓名、已有
@@ -51,12 +51,12 @@ V2 曾尝试在一次 Tool Call 中生成基础、平衡、充分三套完整八
 `insurance_update_customer_profile`，Tool 会先检查焦点，再回退查询同 thread、同客户
 方案任务并阻止正式写库；多个候选时必须先显式选择焦点。
 
-用户接受档案后，`archive-profile` 仍执行乐观锁。V7 保留 V4 的冲突恢复：正式档案
+用户接受档案后，`archive-profile` 仍执行乐观锁。V8 保留 V4 的冲突恢复：正式档案
 版本发生变化时不再直接让任务失败，也不会忽略版本继续覆盖，而是按原始快照、已接受
 草稿和最新档案形成顶层三方合并候选，完整展示并再次取得用户确认。确认期间再次发生
 并发变化时会基于新版本重复上述确认过程。
 
-V6 起将“数据安全”和“方案质量”分开处理，V7 原样保留这些边界：
+V6 起将“数据安全”和“方案质量”分开处理，V8 原样保留这些边界：
 
 - 未知客户、成员或分配行 ID、重复的核心引用、负数金额、预算上下界颠倒、受保护档案
   字段写入和并发覆盖仍会终止，因为系统无法安全解释或保存这些数据；
@@ -70,12 +70,21 @@ V6 起将“数据安全”和“方案质量”分开处理，V7 原样保留�
   理赔说明没有覆盖全部产品，也只形成警告并继续；
 - Review 和最终报告保留上述警告，让客户决定接受还是修改。
 
-V7 进一步完善阶段 4 的用户展示。`_premium_calculation_handler` 使用规范化后的
+V8 继续保留阶段 4 的完整用户展示。`_premium_calculation_handler` 使用规范化后的
 `PremiumPlanOption.products` 按档案成员顺序逐项生成具体产品表，展示中国平安产品名称、
 类别、关联保障维度/责任、保额或领取目标、首年/续期保费、缴费/保障期限和配置作用。
 八维覆盖状态由产品真实 `allocation_line_ids` 与计划新增分配行比较得出，不再根据
 阶段 3 存在某个维度就直接显示为产品已覆盖。等待 Review 的适配层仍只投影
 `interaction.prompt`，不会重新暴露完整任务快照。
+
+V8 把“保额分配 → 保费试算”从主 DAG 提取为独立
+`insurance-plan-coverage-pricing` Subworkflow。Subworkflow 的输入是已经归档的档案、
+已确认预算和已有保障三份强类型快照，正式结果固定为 `CoveragePricingResult`，同时
+包含 `allocation_table` 与 `premium_calculation`。内部 `allocate-coverage` 使用 Node
+Convergence，只修改当前保额分配；整个 Subworkflow 使用 Workflow Convergence，保费
+Review 提出修改时由 `WorkflowSupervisor` 创建新的完整 Workflow Run，旧分配和试算
+继续作为审计记录保留。主 Workflow 只读取通过 `result_model` 校验并被接受的正式结果，
+不再依靠回退步骤 ID 清空旧节点。
 
 档案已有保障与有效保单不一致、保单责任可能跨多个维度、保额缺失或保单列表未知时，
 `confirm-existing-coverage` 默认采用已经过档案 Review 的维度级金额并记录警告，不再
@@ -90,8 +99,8 @@ V7 进一步完善阶段 4 的用户展示。`_premium_calculation_handler` 使�
 - `adapters.py`：外部客户数据端口和确定性 Mock。
 - `mock_data.py`：仅用于开发和测试的合成数据。
 - `coverage_review/`：任务定义、LLM Tool Schema、确定性六维公式和报告生成契约。
-- `plan_recommendation/`：真实档案读写、受控 Review、保额/保费/理赔 Schema 和方案
-  推荐静态 DAG。
+- `plan_recommendation/`：真实档案读写、Convergence 评价、保额/保费 Subworkflow、
+  理赔 Schema 和方案推荐静态 DAG。
 - `service.py`：聚合全部已关联记忆模块并连接 Adapter 和工作流的应用服务。
 
 DeerFlow 的 HTTP 路由、模型工具和进程级服务装配位于
@@ -136,7 +145,8 @@ Python 集合迭代顺序，也不能通过放宽 `WorkflowAgent` 对普通 JSON
   等待的 child `task_id`。
 - `POST /api/insurance/tasks/{task_id}/interactions/{interaction_id}`：以四选一的
   `input_patch`、`approved`、`review` 或 `selected_candidate_id` 精确回答。`review`
-  必须携带当前 `reviewed_revision`，并选择 `accept` 或带修改意见的 `revise`。
+  必须携带当前 `candidate_revision`，并选择 `accept`、带修改意见的 `revise` 或
+  `reject`。
 - `POST /api/insurance/tasks/{task_id}/focus`：按请求中的 `scope_id` 切换会话导航焦点。
 - `GET /api/insurance/task-focus/{scope_id}` 和
   `GET /api/insurance/task-focus/{scope_id}/interactions`：读取焦点和焦点任务树的待答项。
@@ -149,19 +159,21 @@ Python 集合迭代顺序，也不能通过放宽 `WorkflowAgent` 对普通 JSON
 `insurance_plan_recommendation` Tool 启动。客户编码可以为空或错误，阶段 1 会继续追问，
 但不会创建客户。年度预算缺失、已有保障资料冲突或责任有歧义时，任务通过结构化 INPUT
 交互补齐；预算包含已有保费且已有保费本身已超过最高预算时，也会先暂停而不是伪造预算
-内方案。档案、保额和保费 Review 默认分别最多接受 16 次 `revise`；保费修改固定回到
-保额分配并使旧试算失效。
+内方案。档案、保额和保费三个质量 Loop 的 `max_iterations` 都是 17，包含第一份
+Candidate，因此最多可以在预算内进入 16 次下一轮；Input 补充不会增加 iteration。
+档案 Review 的 `revise` 只重做档案草稿 Node，保额 Review 只重做分配 Node，保费 Review
+的 `revise` 则创建新的 pricing Workflow Run。
 
 `insurance_plan_recommendation` 是方案推荐 Workflow 面向 `Lead Agent` 的结果预算边界。
 等待 INPUT、CONFIRMATION、REVIEW 或 SELECTION 时，它不会序列化完整 `TaskInstance`，而是
 只返回当前 `pending_interactions` 中展示问题和精确回答所需的字段。每项结果先放真实
 `task_id`、`step_id`、`interaction_id` 和 `kind`，Review 还会在长 prompt 前放
-`reviewed_revision`；`interactions` 与 `focused_interactions` 操作也使用相同最小投影。
+`candidate_revision`；`interactions` 与 `focused_interactions` 操作也使用相同最小投影。
 完整步骤输出、Agent 消息和已解决交互继续留在持久化快照中，不重复注入模型上下文。最终完成
 状态仍返回完整结果，因此最终方案正文不受等待投影影响。
 
 Engine 对 `interaction_id` 保持精确、fail-closed 校验。若 `respond` 使用了不存在、已解决或
-已被新 revision 替换的 ID，Tool 只把 `WorkflowStateError` 转换为结构化恢复信息，并要求
+已被新 Candidate 替换的 ID，Tool 只把 `WorkflowStateError` 转换为结构化恢复信息，并要求
 重新调用 `interactions` 读取当前持久化 ID；它不会根据 `step_id`、prompt、数组下标或旧格式
 别名匹配交互。数据库、网络及未知编程异常不属于该恢复协议，仍由 DeerFlow 的通用 Tool 错误
 中间件处理。

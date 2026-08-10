@@ -50,9 +50,11 @@ from business_platform.workflows import (
     InputRequest,
     SideEffectLevel,
     SkillBinding,
+    SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SkillNeedsInput,
     TaskDefinition,
     TaskRegistration,
     WorkflowAgentDefinition,
@@ -335,7 +337,7 @@ def _store_llm_output(context: SkillExecutionContext) -> SkillExecutionResult:
     输出协议，后续依赖步骤也就读不到本步骤的结果。
     """
 
-    return SkillExecutionResult(output=context.prepared_input)
+    return SkillCandidate(output=context.prepared_input)
 
 
 def _question_for_path(path: str, label: str) -> str:
@@ -384,7 +386,7 @@ def _dimension_handler(
                     "未执行确定性保障金额计算，现有其它记忆只用于资料边界说明。",
                 ),
             )
-            return SkillExecutionResult(
+            return SkillCandidate(
                 output={"assessment": assessment.model_dump(mode="json")}
             )
 
@@ -405,11 +407,17 @@ def _dimension_handler(
                 )
                 for path in assessment.missing_facts
             )
-            return SkillExecutionResult(
-                output={"assessment": assessment.model_dump(mode="json")},
-                input_requests=requests,
+            return SkillNeedsInput(
+                requests=requests,
+                # 当前 assessment 只解释为什么暂停，并不是已经完成的正式维度结果。
+                # Engine 会把 continuation_state 暂存在 StepExecution.output，绝不会
+                # 投影到 TaskInstance.output_data；用户补齐事实后仍在同一 iteration
+                # 重新计算，避免下游把 UNAVAILABLE 当成已接受结果。
+                continuation_state={
+                    "assessment": assessment.model_dump(mode="json")
+                },
             )
-        return SkillExecutionResult(
+        return SkillCandidate(
             output={"assessment": assessment.model_dump(mode="json")}
         )
 

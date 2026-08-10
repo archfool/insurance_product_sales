@@ -1,8 +1,9 @@
-"""任务定义与可执行 Skill Handler 的进程内注册表。
+"""任务定义、Skill Handler、Router Rule 和 Evaluator 的进程内注册表。
 
 定义注册表负责按名称和版本恢复同一张 DAG；Skill 注册表则把同样版本化的契约绑定
-到实际 Python Handler。二者都是运行时装配对象，不承担任务实例的持久化或并发控制，
-这些职责由 ``TaskRepository`` 和 ``WorkflowEngine`` 完成。
+到实际 Python Handler；Evaluator 注册表为每个 Workflow 隔离质量评价能力。这些都是
+运行时装配对象，不承担任务实例的持久化或并发控制，相关职责由 ``TaskRepository`` 和
+``WorkflowEngine`` 完成。
 """
 
 from __future__ import annotations
@@ -10,8 +11,32 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+
+from langchain_core.language_models.chat_models import BaseChatModel
+
+from business_platform.workflows.evaluation import (
+    AIEvaluator,
+    CompositeEvaluatorExecutionError,
+    EvaluationDispatch,
+    ExternalRequestBuilder,
+    HumanPromptBuilder,
+    RuleEvaluatorHandler,
+    aggregate_composite_outcomes,
+    composite_component_evaluation_id,
+    invoke_external_request_builder,
+    invoke_human_prompt_builder,
+    invoke_rule_handler,
+    validate_outcome_identity,
+)
 
 from business_platform.workflows.models import (
+    EvaluationContext,
+    EvaluationOutcome,
+    EvaluationVerdict,
+    EvaluatorDefinition,
+    EvaluatorKind,
+    EvaluatorRef,
     RouterRuleContext,
     RouterRuleResult,
     SkillDefinition,
@@ -291,3 +316,442 @@ class RouterRuleRegistry:
                 f"router rule {name} returned {type(value).__name__}, expected RouterRuleResult"
             )
         return value
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluatorEntry:
+    """``EvaluatorRegistry`` 内部保存的一项已装配实现。
+
+    Definition 与 Python callable/模型客户端必须放在同一条记录中，才能保证
+    ``EvaluatorRef`` 解析到的实现与审计版本一致。本类型不对外公开；领域模块使用
+    ``EvaluatorBinding`` 声明能力，Catalog 再调用 Registry 完成装配。
+    """
+
+    definition: EvaluatorDefinition
+    rule_handler: RuleEvaluatorHandler | None = None
+    human_prompt_builder: HumanPromptBuilder | None = None
+    external_request_builder: ExternalRequestBuilder | None = None
+    ai_evaluator: AIEvaluator | None = None
+
+
+class EvaluatorRegistry:
+    """一个 ``TaskDefinition`` 独享的 Evaluator 注册表。
+
+    Registry 同时承担三项职责：按精确 ``name + version`` 解析实现、统一五种 Evaluator
+    的调用协议，以及在 Composite 等待后按游标继续执行。它绝不是进程级共享能力表；
+    ``WorkflowCatalog`` 会为每个 Workflow 新建一个实例。若改成全局表，一个 Workflow
+    可能在没有显式绑定的情况下借用另一个 Workflow 的 Rule、Prompt 或外部请求构造器，
+    从而破坏能力隔离和版本审计。
+
+    Registry 不修改 ``TaskInstance``。它把 ``EvaluationDispatch`` 返回给
+    ``WorkflowEngine``，由 Engine 在 lease/CAS 保护下持久化结果、等待请求、Composite
+    游标和部分结论。
+    """
+
+    def __init__(self, definition_key: tuple[str, str, str]) -> None:
+        self._definition_key = definition_key
+        self._entries: dict[tuple[str, str], _EvaluatorEntry] = {}
+
+    @property
+    def definition_key(self) -> tuple[str, str, str]:
+        """返回当前 Registry 所属的 Workflow 定义精确键。"""
+
+        return self._definition_key
+
+    def register(
+        self,
+        definition: EvaluatorDefinition,
+        *,
+        rule_handler: RuleEvaluatorHandler | None = None,
+        human_prompt_builder: HumanPromptBuilder | None = None,
+        external_request_builder: ExternalRequestBuilder | None = None,
+        model: BaseChatModel | None = None,
+    ) -> None:
+        """绑定一个唯一版本的 Evaluator，并严格检查实现与 ``kind`` 一致。
+
+        AI 只接收由宿主 ``WorkflowModelFactory`` 创建的模型；Composite 没有额外 callable，
+        只引用本 Registry 中的其它 Definition。其它类别恰好需要自己的一个 callable。
+        这里拒绝多余实现，避免装配作者以为某个 Handler 会执行，实际却被 ``kind`` 分支
+        忽略。
+        """
+
+        if definition.key in self._entries:
+            raise ValueError(
+                f"evaluator already registered in {self._definition_key}: "
+                f"{definition.name}@{definition.version}"
+            )
+        implementations = (
+            rule_handler,
+            human_prompt_builder,
+            external_request_builder,
+        )
+        ai_evaluator: AIEvaluator | None = None
+        if definition.kind is EvaluatorKind.RULE:
+            if rule_handler is None or any(implementations[1:]) or model is not None:
+                raise ValueError("rule evaluator requires only rule_handler")
+        elif definition.kind is EvaluatorKind.HUMAN:
+            if (
+                human_prompt_builder is None
+                or rule_handler is not None
+                or external_request_builder is not None
+                or model is not None
+            ):
+                raise ValueError(
+                    "human evaluator requires only human_prompt_builder"
+                )
+        elif definition.kind is EvaluatorKind.EXTERNAL:
+            if (
+                external_request_builder is None
+                or rule_handler is not None
+                or human_prompt_builder is not None
+                or model is not None
+            ):
+                raise ValueError(
+                    "external evaluator requires only external_request_builder"
+                )
+        elif definition.kind is EvaluatorKind.AI:
+            if model is None or any(implementations):
+                raise ValueError("ai evaluator requires only a model")
+            ai_evaluator = AIEvaluator(definition=definition, model=model)
+        elif model is not None or any(implementations):
+            raise ValueError("composite evaluator must not bind an implementation")
+        self._entries[definition.key] = _EvaluatorEntry(
+            definition=definition,
+            rule_handler=rule_handler,
+            human_prompt_builder=human_prompt_builder,
+            external_request_builder=external_request_builder,
+            ai_evaluator=ai_evaluator,
+        )
+
+    def get(self, reference: EvaluatorRef) -> EvaluatorDefinition:
+        """解析当前 Workflow 内的精确 Evaluator Definition。"""
+
+        try:
+            return self._entries[reference.key].definition
+        except KeyError as exc:
+            raise KeyError(
+                "unknown evaluator in workflow "
+                f"{self._definition_key}: {reference.name}@{reference.version}"
+            ) from exc
+
+    def validate_references(self) -> None:
+        """在启动期检查 Composite 子引用存在且没有引用环。
+
+        ``EvaluatorDefinition`` 能排除直接自引用；本方法继续发现 A→B→A 等间接环。
+        若把检查推迟到运行期，Composite 可能在已经调用多个 AI/External Evaluator 后才
+        递归溢出，既浪费用量又留下无法解释的半完成评价。
+        """
+
+        missing: list[str] = []
+        for entry in self._entries.values():
+            for reference in entry.definition.evaluators:
+                if reference.key not in self._entries:
+                    missing.append(
+                        f"{entry.definition.name}@{entry.definition.version} -> "
+                        f"{reference.name}@{reference.version}"
+                    )
+                elif (
+                    self._entries[reference.key].definition.kind
+                    is EvaluatorKind.COMPOSITE
+                ):
+                    # 第一版已明确禁止 Composite 直接嵌套 Composite。LoopExecution 只有
+                    # 一层整数 evaluator_cursor，内层 Human/External 等待需要另一条游标
+                    # 路径；Registry 本身也要拒绝，不能只依赖 Catalog 的外层检查。
+                    raise ValueError(
+                        "nested composite evaluators are not supported: "
+                        f"{entry.definition.name}@{entry.definition.version} -> "
+                        f"{reference.name}@{reference.version}"
+                    )
+        if missing:
+            raise ValueError(
+                "composite evaluator has unresolved local references: "
+                + ", ".join(missing)
+            )
+
+        visiting: list[tuple[str, str]] = []
+        visited: set[tuple[str, str]] = set()
+
+        def visit(key: tuple[str, str]) -> None:
+            if key in visiting:
+                cycle = visiting[visiting.index(key) :] + [key]
+                readable = " -> ".join(f"{name}@{version}" for name, version in cycle)
+                raise ValueError(f"composite evaluator cycle detected: {readable}")
+            if key in visited:
+                return
+            visiting.append(key)
+            for reference in self._entries[key].definition.evaluators:
+                visit(reference.key)
+            visiting.pop()
+            visited.add(key)
+
+        for key in self._entries:
+            visit(key)
+
+    async def evaluate(
+        self,
+        reference: EvaluatorRef,
+        context: EvaluationContext,
+        *,
+        cursor: int = 0,
+        partial_outcomes: tuple[EvaluationOutcome, ...] = (),
+    ) -> EvaluationDispatch:
+        """执行一个 Evaluator，或从 Composite 的持久化游标继续。
+
+        Engine 在 Human/External 回答到达后，应先把该回答转换成当前子 Evaluator 的
+        ``EvaluationOutcome``，追加到 ``partial_outcomes``，再把上次返回的
+        ``next_cursor`` 作为 ``cursor`` 调用本方法。Registry 会核对前缀顺序、Evaluator
+        身份、``evaluation_id`` 和 ``candidate_revision``，因此旧回答不能混入新 Candidate。
+        """
+
+        entry = self._entry(reference)
+        if entry.definition.kind is not EvaluatorKind.COMPOSITE:
+            if cursor != 0 or partial_outcomes:
+                raise ValueError(
+                    "cursor and partial_outcomes are only valid for composite evaluators"
+                )
+            return await self._evaluate_single(entry, context)
+        return await self._evaluate_composite(
+            entry,
+            context,
+            cursor=cursor,
+            partial_outcomes=partial_outcomes,
+        )
+
+    async def _evaluate_single(
+        self,
+        entry: _EvaluatorEntry,
+        context: EvaluationContext,
+    ) -> EvaluationDispatch:
+        """执行一个非 Composite Evaluator，并统一校验可信关联字段。"""
+
+        definition = entry.definition
+        if definition.kind is EvaluatorKind.RULE:
+            assert entry.rule_handler is not None
+            outcome = await invoke_rule_handler(entry.rule_handler, context)
+            validate_outcome_identity(
+                outcome=outcome,
+                context=context,
+                evaluator=definition.ref,
+            )
+            return EvaluationDispatch(outcome=outcome)
+        if definition.kind is EvaluatorKind.AI:
+            assert entry.ai_evaluator is not None
+            outcome = await entry.ai_evaluator.evaluate(context)
+            validate_outcome_identity(
+                outcome=outcome,
+                context=context,
+                evaluator=definition.ref,
+            )
+            return EvaluationDispatch(outcome=outcome)
+        if definition.kind is EvaluatorKind.HUMAN:
+            assert entry.human_prompt_builder is not None
+            request = await invoke_human_prompt_builder(
+                entry.human_prompt_builder,
+                context,
+            )
+            return EvaluationDispatch(review_request=request)
+        if definition.kind is EvaluatorKind.EXTERNAL:
+            assert entry.external_request_builder is not None
+            request = await invoke_external_request_builder(
+                entry.external_request_builder,
+                context,
+            )
+            self._validate_external_request(
+                request=request,
+                context=context,
+                evaluator=definition.ref,
+            )
+            return EvaluationDispatch(external_request=request)
+        raise AssertionError("_evaluate_single received a composite evaluator")
+
+    async def _evaluate_composite(
+        self,
+        entry: _EvaluatorEntry,
+        context: EvaluationContext,
+        *,
+        cursor: int,
+        partial_outcomes: tuple[EvaluationOutcome, ...],
+    ) -> EvaluationDispatch:
+        """顺序执行 Composite，并在 Human/External 边界返回可持久化恢复点。"""
+
+        children = entry.definition.evaluators
+        if cursor > len(children):
+            raise ValueError("composite evaluator cursor exceeds child count")
+        if len(partial_outcomes) != cursor:
+            raise ValueError(
+                "composite evaluator partial_outcomes must match the completed cursor"
+            )
+        outcomes = list(partial_outcomes)
+        for index, outcome in enumerate(outcomes):
+            expected = children[index]
+            component_context = self._component_context(context, index)
+            validate_outcome_identity(
+                outcome=outcome,
+                context=component_context,
+                evaluator=expected,
+            )
+        # FAIL 已经是固定优先级中的最高结论。恢复时如果待答 Human/External 子项刚刚
+        # 返回 FAIL，继续调用后面的 AI 或外部系统既不会改变最终结论，也会产生无意义
+        # 消耗；因此直接使用已经完成的明细聚合并结束。
+        if any(item.verdict is EvaluationVerdict.FAIL for item in outcomes):
+            return self._aggregate_composite(entry, context, outcomes)
+        for index in range(cursor, len(children)):
+            child_ref = children[index]
+            child_entry = self._entry(child_ref)
+            component_context = self._component_context(context, index)
+            # 第一版使用单个整数 cursor 持久化顺序 Composite。Catalog 会拒绝嵌套
+            # Composite；这里保留防御性检查，避免绕过 Catalog 手工调用 Registry 时丢失
+            # 内层等待游标。
+            if child_entry.definition.kind is EvaluatorKind.COMPOSITE:
+                raise ValueError("nested composite evaluators are not supported")
+            try:
+                dispatch = await self._evaluate_single(
+                    child_entry,
+                    component_context,
+                )
+            except Exception as exc:
+                # 同一次 Composite 调用中已经完成的前缀尚未经过 Engine 的持久化边界。
+                # 类型化异常把它交回 Engine 先计量，再按静态 evaluator-error 策略处理
+                # 当前失败；不能只抛最后一个异常，让之前的 AI 用量和结果一起消失。
+                raise CompositeEvaluatorExecutionError(
+                    (
+                        f"composite evaluator {entry.definition.name}@"
+                        f"{entry.definition.version} failed at component {index} "
+                        f"{child_ref.name}@{child_ref.version}: {type(exc).__name__}"
+                    ),
+                    cause=exc,
+                    partial_outcomes=tuple(outcomes),
+                ) from exc
+            if dispatch.outcome is not None:
+                outcomes.append(dispatch.outcome)
+                # 同样在新执行的子项返回 FAIL 时立即短路；已经完成的全部子结果仍会写进
+                # aggregate.component_outcomes，审计信息不会因短路丢失。
+                if dispatch.outcome.verdict is EvaluationVerdict.FAIL:
+                    break
+                continue
+            return EvaluationDispatch(
+                review_request=dispatch.review_request,
+                external_request=dispatch.external_request,
+                next_cursor=index + 1,
+                partial_outcomes=tuple(outcomes),
+            )
+        return self._aggregate_composite(entry, context, outcomes)
+
+    def _aggregate_composite(
+        self,
+        entry: _EvaluatorEntry,
+        context: EvaluationContext,
+        outcomes: list[EvaluationOutcome],
+    ) -> EvaluationDispatch:
+        """把已完成的 Composite 子结果聚合成最终 Dispatch。"""
+
+        usage_kinds = {
+            outcome.evaluator.key: self.get(outcome.evaluator).kind.value
+            for outcome in outcomes
+        }
+        aggregate = aggregate_composite_outcomes(
+            definition=entry.definition,
+            context=context,
+            outcomes=tuple(outcomes),
+            usage_kinds=usage_kinds,
+        )
+        return EvaluationDispatch(outcome=aggregate)
+
+    @staticmethod
+    def _component_context(
+        context: EvaluationContext,
+        index: int,
+    ) -> EvaluationContext:
+        """为一个 Composite 子项复制上下文并写入可恢复的派生评价 ID。"""
+
+        return context.model_copy(
+            update={
+                "evaluation_id": composite_component_evaluation_id(
+                    context.evaluation_id,
+                    index,
+                )
+            }
+        )
+
+    def _entry(self, reference: EvaluatorRef) -> _EvaluatorEntry:
+        """返回包含 Definition 与实现的内部注册项。"""
+
+        try:
+            return self._entries[reference.key]
+        except KeyError as exc:
+            raise KeyError(
+                "unknown evaluator in workflow "
+                f"{self._definition_key}: {reference.name}@{reference.version}"
+            ) from exc
+
+    @staticmethod
+    def _validate_external_request(
+        *,
+        request: object,
+        context: EvaluationContext,
+        evaluator: EvaluatorRef,
+    ) -> None:
+        """逐项核对 External 请求围栏，Builder 不能改写 Engine 选择的身份。"""
+
+        # invoke_external_request_builder 已确认具体类型，这里保留 object 入参是为了避免
+        # Registry 再导入仅用于注解的 Model 别名；属性访问仍由上游类型检查保证。
+        expected_step_id = context.step.id if context.step is not None else None
+        expected = {
+            "evaluation_id": context.evaluation_id,
+            "evaluator": evaluator,
+            "task_id": context.task.id,
+            "loop_id": context.loop.loop_id,
+            "scope": context.loop.scope,
+            "step_id": expected_step_id,
+            "iteration_number": context.loop.current_iteration,
+            "candidate_revision": context.candidate_revision,
+            "candidate": context.candidate,
+            "candidate_hash": context.loop.candidate_hash,
+        }
+        mismatched = [
+            name for name, value in expected.items() if getattr(request, name) != value
+        ]
+        if mismatched:
+            raise ValueError(
+                "external evaluation request does not match current context fields: "
+                + ", ".join(mismatched)
+            )
+
+
+class EvaluatorRegistryCollection:
+    """按 ``TaskDefinition.key`` 保存各 Workflow 独立的 ``EvaluatorRegistry``。
+
+    ``WorkflowEngine`` 与 ``WorkflowAgentRegistry`` 一样使用任务快照中的 namespace、name
+    和 version 精确查找。Collection 只负责定位，不合并任何 Evaluator；没有它时 Engine
+    要么持有一张全局实现表，要么让领域 Handler 自己查找能力，都会绕开 Catalog 的局部
+    引用检查。
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str, str], EvaluatorRegistry] = {}
+
+    def register(self, registry: EvaluatorRegistry) -> None:
+        """登记一个 Workflow Registry，并拒绝覆盖同一精确定义版本。"""
+
+        if registry.definition_key in self._entries:
+            raise ValueError(
+                "evaluator registry already registered: "
+                f"{registry.definition_key}"
+            )
+        self._entries[registry.definition_key] = registry
+
+    def get(
+        self,
+        workflow_namespace: str,
+        name: str,
+        version: str,
+    ) -> EvaluatorRegistry:
+        """按任务实例保存的精确 Workflow 键取得局部 Registry。"""
+
+        key = (workflow_namespace, name, version)
+        try:
+            return self._entries[key]
+        except KeyError as exc:
+            raise KeyError(
+                f"unknown evaluator registry: {workflow_namespace}:{name}@{version}"
+            ) from exc

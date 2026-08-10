@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Iterable, Mapping
 from collections import deque
@@ -16,6 +17,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
@@ -31,6 +33,14 @@ from business_platform.workflows.effects import (
     InMemoryExternalEffectLedger,
     SkillEffectLedger,
 )
+from business_platform.workflows.evaluation import (
+    AIEvaluatorInvocationError,
+    AIEvaluatorProtocolError,
+    CompositeEvaluatorExecutionError,
+    EvaluationDispatch,
+    composite_component_evaluation_id,
+    sum_execution_usages,
+)
 from business_platform.workflows.agent import (
     WorkflowAgent,
     WorkflowAgentRegistry,
@@ -44,16 +54,38 @@ from business_platform.workflows.execution import (
 from business_platform.workflows.orchestration import TaskTreeOrchestrator
 from business_platform.workflows.routing import RouterCoordinator
 from business_platform.workflows.models import (
+    ConvergencePolicy,
+    EvaluationContext,
+    EvaluationOutcome,
+    EvaluationVerdict,
+    EvaluatorErrorAction,
+    EvaluatorKind,
+    ExecutionUsage,
+    ExternalEvaluationRequest,
+    ExhaustedAction,
     InteractionStatus,
+    IterationFeedback,
+    IterationRecord,
+    IterationStatus,
+    LoopExecution,
+    LoopScope,
+    LoopStatus,
+    ReviewDecision,
+    SkillCandidate,
     SkillExecutionContext,
+    SkillNeedsInput,
     StepAgentAction,
+    StepAgentDecision,
     StepAgentMode,
     StepStatus,
     SubworkflowRef,
+    TaskDefinition,
+    TaskExecutionKind,
     TaskInstance,
     TaskStatus,
     WorkflowInteraction,
     WorkflowInteractionResponse,
+    WorkflowAgentMessage,
     WorkflowStep,
     WorkflowStepKind,
     WorkflowTaskFocus,
@@ -61,7 +93,10 @@ from business_platform.workflows.models import (
     workflow_step_idempotency_key,
 )
 from business_platform.workflows.registry import DefinitionRegistry
+from business_platform.workflows.registry import EvaluatorRegistryCollection
 from business_platform.workflows.repository import (
+    EvaluationLease,
+    EvaluationLeaseHeartbeat,
     ExecutionLease,
     ExecutionLeaseHeartbeat,
     InMemoryTaskFocusRepository,
@@ -182,6 +217,24 @@ class _LeaseHeartbeatState:
     lost: bool = False
 
 
+@dataclass(slots=True)
+class _EvaluationHeartbeatState:
+    """Evaluator 调用与后台续租共享的最新任务快照。
+
+    Handler 和 Evaluator 使用两套独立 lease。若把二者共用一个结构，恢复代码很容易
+    拿 ``execution_id`` 去围栏评价，或让 AI 评价的长调用错误续约某个已经结束的
+    Handler。本对象只在一次内存调用中存在；真正可恢复的身份保存在
+    ``LoopExecution.evaluation_id`` 和 Repository 中。
+    """
+
+    task: TaskInstance
+    lost: bool = False
+
+
+class _LoopBudgetExhausted(RuntimeError):
+    """开始下一轮前发现局部或根 Loop 预算已经用尽。"""
+
+
 class WorkflowEngine:
     """以有界、持久化波次推进版本固定的任务 DAG 与其子任务树。
 
@@ -196,6 +249,7 @@ class WorkflowEngine:
         *,
         definitions: list,
         agents: WorkflowAgentRegistry,
+        evaluators: EvaluatorRegistryCollection,
         repository: TaskRepository,
         focus_repository: TaskFocusRepository | None = None,
         effect_ledger: ExternalEffectLedger | None = None,
@@ -219,8 +273,17 @@ class WorkflowEngine:
         # AgentRegistry 是 Skill/Router 可见范围的唯一入口。Engine 不能保存一张全局
         # SkillRegistry，否则同一进程中的父、子或并列工作流又会相互解析 Handler。
         self._agents = agents
+        # Evaluator 与 WorkflowAgent 一样按 TaskDefinition 的精确三元组隔离。Engine
+        # 只保存 Collection，不保存进程级 Rule/Prompt 表；否则一个 Workflow 可能在
+        # 没有声明能力的情况下调用另一个 Workflow 的人工审核或外部评价器。
+        self._evaluators = evaluators
         for definition in definitions:
             self._agents.get(
+                definition.workflow_namespace,
+                definition.name,
+                definition.version,
+            )
+            self._evaluators.get(
                 definition.workflow_namespace,
                 definition.name,
                 definition.version,
@@ -357,6 +420,232 @@ class WorkflowEngine:
             task_id=task_id,
         )
 
+    async def get_pending_external_evaluations(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        include_task_tree: bool = True,
+    ) -> tuple[ExternalEvaluationRequest, ...]:
+        """读取当前任务或受管任务树中等待外部回调的评价请求。
+
+        ExternalEvaluator 的网络、队列、认证和签名由宿主 Adapter 负责；Engine 只提供
+        已经持久化且带 ``evaluation_id + candidate_revision`` 围栏的请求。默认遍历整棵
+        业务任务树，是因为真正等待的对象可能是 Subworkflow Supervisor 或它的内部
+        WORKFLOW_RUN。返回的每个 ``ExternalEvaluationRequest.task_id`` 都是提交结果时
+        应使用的实际任务 ID，调用方不能用根 ID 替代。
+
+        本方法只读，不会重新发送请求，也不会刷新 lease。已结束、已经回调或状态与请求
+        不一致的 Loop 不会被当成 Pending 返回。
+        """
+
+        selected = await self._repository.get(
+            task_id,
+            owner_id=owner_id,
+            task_domain=task_domain,
+        )
+        if selected is None:
+            return ()
+        tasks = (
+            await self.get_task_tree(
+                task_id,
+                owner_id=owner_id,
+                task_domain=task_domain,
+            )
+            if include_task_tree
+            else (selected,)
+        )
+        pending: list[ExternalEvaluationRequest] = []
+        for task in tasks:
+            loops = [
+                *(state.loop for state in task.steps.values() if state.loop is not None),
+                *([task.workflow_loop] if task.workflow_loop is not None else []),
+            ]
+            for loop in loops:
+                request = loop.pending_external_request
+                if (
+                    loop.status is LoopStatus.WAITING_EXTERNAL_EVALUATION
+                    and request is not None
+                ):
+                    pending.append(request)
+        return tuple(
+            sorted(
+                pending,
+                key=lambda item: (
+                    item.created_at,
+                    item.task_id,
+                    item.loop_id,
+                    item.evaluation_id,
+                ),
+            )
+        )
+
+    async def submit_external_evaluation(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        outcome: EvaluationOutcome,
+        max_waves: int = 32,
+        max_task_transitions: int | None = None,
+    ) -> TaskInstance:
+        """提交 ExternalEvaluator 的结构化结果并继续推进任务。
+
+        这是核心服务接口，不假设 HTTP、签名或某一种消息队列。宿主 Adapter 在完成自己
+        的认证后调用它；Engine 再核对 ``evaluation_id``、Evaluator 引用和
+        ``candidate_revision``。迟到的旧 Candidate、错误 Composite 子项和不同内容的
+        重复回调都会被拒绝；完全相同且已经持久化的回调则幂等返回当前快照。
+        """
+
+        task = await self._load_required(task_id, owner_id, task_domain)
+        match: tuple[WorkflowStep | None, LoopExecution] | None = None
+        if (
+            task.workflow_loop is not None
+            and task.workflow_loop.pending_external_request is not None
+            and task.workflow_loop.pending_external_request.evaluation_id
+            == outcome.evaluation_id
+        ):
+            match = (None, task.workflow_loop)
+        if match is None:
+            definition = self._definitions.get(
+                task.workflow_namespace,
+                task.task_name,
+                task.definition_version,
+            )
+            by_id = {step.id: step for step in definition.steps}
+            for step_id, state in task.steps.items():
+                if (
+                    state.loop is not None
+                    and state.loop.pending_external_request is not None
+                    and state.loop.pending_external_request.evaluation_id
+                    == outcome.evaluation_id
+                ):
+                    match = (by_id[step_id], state.loop)
+                    break
+        if match is None:
+            if self._contains_evaluation_outcome(task, outcome):
+                return task
+            raise WorkflowStateError(
+                "external evaluation does not match a pending request: "
+                f"{outcome.evaluation_id}"
+            )
+        step, loop = match
+        request = loop.pending_external_request
+        assert request is not None
+        if loop.status is not LoopStatus.WAITING_EXTERNAL_EVALUATION:
+            raise WorkflowStateError("loop is not waiting for external evaluation")
+        mismatched = []
+        if outcome.evaluator != request.evaluator:
+            mismatched.append("evaluator")
+        if outcome.candidate_revision != request.candidate_revision:
+            mismatched.append("candidate_revision")
+        if loop.candidate_hash != request.candidate_hash:
+            mismatched.append("candidate_hash")
+        if mismatched:
+            raise WorkflowStateError(
+                "external evaluation does not match pending request fields: "
+                + ", ".join(mismatched)
+            )
+        _definition, _resolved_step, policy = self._loop_policy(task, loop)
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        main = registry.get(policy.evaluator)
+        composite_component = (
+            main.kind is EvaluatorKind.COMPOSITE and loop.evaluator_cursor > 0
+        )
+        if composite_component:
+            index = loop.evaluator_cursor - 1
+            if index >= len(main.evaluators) or main.evaluators[index] != outcome.evaluator:
+                raise WorkflowStateError(
+                    "external evaluation does not match the active composite component"
+                )
+            expected_id = composite_component_evaluation_id(
+                loop.evaluation_id or "",
+                index,
+            )
+            if outcome.evaluation_id != expected_id:
+                raise WorkflowStateError(
+                    "external evaluation has an invalid composite component id"
+                )
+            task = await self._account_evaluation_outcomes(
+                task,
+                step=step,
+                loop=loop,
+                outcomes=(outcome,),
+                source="external evaluator callback",
+            )
+            loop.partial_evaluations = (*loop.partial_evaluations, outcome)
+            loop.pending_external_request = None
+            loop.status = LoopStatus.CANDIDATE_READY
+            loop.updated_at = utc_now()
+            self._current_iteration_record(loop).status = IterationStatus.CANDIDATE_READY
+            if step is not None:
+                task.steps[step.id].status = StepStatus.EVALUATING
+            self._control.refresh_summary_status(task)
+        else:
+            if outcome.evaluation_id != request.evaluation_id:
+                raise WorkflowStateError(
+                    "external evaluation_id does not match pending request"
+                )
+            task = await self._account_evaluation_outcomes(
+                task,
+                step=step,
+                loop=loop,
+                outcomes=(outcome,),
+                source="external evaluator callback",
+            )
+            loop.pending_external_request = None
+            await self._apply_evaluation_dispatch(
+                task,
+                step=step,
+                policy=policy,
+                loop=loop,
+                dispatch=EvaluationDispatch(outcome=outcome),
+            )
+        task = await self._save(task)
+        if task.status.terminal:
+            if task.status is TaskStatus.FAILED:
+                return await self._fail_and_cancel_descendants(task)
+            return task
+        return await self.advance(
+            task.id,
+            owner_id=owner_id,
+            task_domain=task_domain,
+            max_waves=max_waves,
+            max_task_transitions=max_task_transitions,
+        )
+
+    @classmethod
+    def _contains_evaluation_outcome(
+        cls,
+        task: TaskInstance,
+        expected: EvaluationOutcome,
+    ) -> bool:
+        """判断完全相同的 External 回调是否已经进入持久化审计。"""
+
+        def contains(outcome: EvaluationOutcome | None) -> bool:
+            if outcome is None:
+                return False
+            return outcome == expected or any(
+                contains(component) for component in outcome.component_outcomes
+            )
+
+        loops = [
+            *(state.loop for state in task.steps.values() if state.loop is not None),
+            *([task.workflow_loop] if task.workflow_loop is not None else []),
+        ]
+        return any(
+            contains(record.evaluation)
+            or any(partial == expected for partial in loop.partial_evaluations)
+            for loop in loops
+            for record in loop.iterations
+        )
+
     async def begin_effect_compensation(
         self,
         task_id: str,
@@ -364,6 +653,7 @@ class WorkflowEngine:
         owner_id: str,
         task_domain: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
     ) -> ExternalEffectRecord:
         """显式记录补偿 intent；调用方随后自行使用返回的稳定 key 调用提供方。"""
@@ -373,6 +663,7 @@ class WorkflowEngine:
             owner_id=owner_id,
             task_id=task_id,
             step_id=step_id,
+            iteration_number=iteration_number,
             effect_name=effect_name,
         )
 
@@ -383,6 +674,7 @@ class WorkflowEngine:
         owner_id: str,
         task_domain: str,
         step_id: str,
+        iteration_number: int,
         effect_name: str,
         succeeded: bool,
         external_reference: str | None = None,
@@ -395,6 +687,7 @@ class WorkflowEngine:
             owner_id=owner_id,
             task_id=task_id,
             step_id=step_id,
+            iteration_number=iteration_number,
             effect_name=effect_name,
             succeeded=succeeded,
             external_reference=external_reference,
@@ -406,9 +699,10 @@ class WorkflowEngine:
     ) -> tuple[TaskInstance, ...]:
         """返回包含指定任务的受管任务树，根任务排在第一位。
 
-        任务树只由 ``SUBWORKFLOW`` 创建的调用边组成。传入任意子任务 ID 时会先
-        定位根任务，再按父子关系返回该根下的全部受管任务；不存在或无权访问时
-        返回空元组。该查询结果可直接用于展示树状进度和诊断父子状态传播。
+        任务树包含 ``SUBWORKFLOW`` 创建的业务调用边，也包含 Workflow Convergence 的
+        Supervisor/Run 血缘。传入任意普通 child、Supervisor 或 ``WORKFLOW_RUN`` ID
+        时都会先定位根任务，再返回该根下的全部受管记录；不存在或无权访问时返回空
+        元组。该查询结果可直接用于展示树状进度、每轮 Run 和父级状态传播。
         """
 
         selected = await self._repository.get(
@@ -531,7 +825,14 @@ class WorkflowEngine:
         return tuple(
             sorted(
                 interactions,
-                key=lambda item: (item.created_at, item.task_id, item.step_id, item.id),
+                # Workflow Review/Confirmation 没有普通 step_id。排序键统一投影为空串，
+                # 避免同一时间的 Node 与 Workflow 交互比较 ``str`` 和 ``None``。
+                key=lambda item: (
+                    item.created_at,
+                    item.task_id,
+                    item.step_id or "",
+                    item.id,
+                ),
             )
         )
 
@@ -614,6 +915,1066 @@ class WorkflowEngine:
             # Router 的选择校验和决策写入由协调器统一负责；控制器只处理交互
             # 生命周期，避免两处代码分别修改同一 Router 步骤状态。
             apply_router_selections=router.apply_selections,
+            # Human Review 和 Convergence 接受后的 Confirmation 会改变
+            # LoopExecution、IterationRecord 与正式结果。Controller 只验证交互身份并
+            # 保存回答指纹，真正的 Loop 归约必须回到 Engine，避免旧的物理节点回退
+            # 逻辑重新混入通用交互层。
+            apply_loop_interaction=self._apply_loop_interaction_response,
+        )
+
+    @staticmethod
+    def _current_iteration_record(loop: LoopExecution) -> IterationRecord:
+        """取得当前轮次的审计记录，并拒绝损坏的持久化快照。
+
+        ``LoopExecution.current_iteration`` 与 ``iterations`` 必须同步增加。Engine 不会
+        在恢复时猜测缺失记录并静默补齐，因为那会掩盖 Candidate 究竟属于哪一轮，
+        也会让根预算预留无法与审计记录对齐。
+        """
+
+        if loop.current_iteration < 1 or not loop.iterations:
+            raise WorkflowStateError(
+                f"loop {loop.loop_id} has no active iteration record"
+            )
+        record = loop.iterations[-1]
+        if record.iteration_number != loop.current_iteration:
+            raise WorkflowStateError(
+                f"loop {loop.loop_id} iteration record does not match current iteration"
+            )
+        return record
+
+    @staticmethod
+    def _candidate_hash(candidate: dict[str, Any]) -> str:
+        """用规范 JSON 计算 Candidate 围栏哈希，不受字典插入顺序影响。"""
+
+        payload = json.dumps(
+            candidate,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _add_usage(left: ExecutionUsage, right: ExecutionUsage) -> ExecutionUsage:
+        """累计两段用量，并保留“是否完整报告”的严格含义。"""
+
+        def neutral(value: ExecutionUsage) -> bool:
+            # 默认零值表示当前聚合器尚未收到任何需计量的模型调用。把它直接交给
+            # `sum_execution_usages()` 会因 reported=False 污染后续真实 AI 用量。
+            return (
+                value.input_tokens == 0
+                and value.output_tokens == 0
+                and value.total_tokens == 0
+                and value.cost == 0
+                and not value.tokens_reported
+                and not value.cost_reported
+            )
+
+        if neutral(left):
+            return right.model_copy(deep=True)
+        if neutral(right):
+            return left.model_copy(deep=True)
+        return sum_execution_usages((left, right))
+
+    @classmethod
+    def _workflow_step_usage(
+        cls,
+        execution: WorkflowStepExecution,
+    ) -> ExecutionUsage:
+        """合并 WorkflowAgent 响应和 Handler 主动报告的模型用量。"""
+
+        usage = ExecutionUsage()
+        for message in execution.messages:
+            if message.role == "assistant":
+                usage = cls._add_usage(usage, message.usage)
+        usage = cls._add_usage(usage, execution.result.usage)
+        return usage
+
+    @classmethod
+    def _record_agent_message_usage(
+        cls,
+        state: Any,
+        messages: tuple[Any, ...],
+    ) -> ExecutionUsage:
+        """把 Router/Subworkflow Agent 的响应用量写入步骤及当前 Node iteration。
+
+        返回同一份聚合值，是为了让调用方继续把它计入根 ``LoopBudgetState``。局部
+        ``StepExecution``、``LoopExecution`` 和根预算必须使用同一份值；若各自重新
+        遍历消息，后续修改消息投影时很容易出现局部有记录、根预算却漏记的情况。
+        """
+
+        usage = ExecutionUsage()
+        for message in messages:
+            if message.role == "assistant":
+                usage = cls._add_usage(usage, message.usage)
+        state.usage = cls._add_usage(state.usage, usage)
+        if state.loop is None:
+            return usage
+        record = cls._current_iteration_record(state.loop)
+        record.usage = cls._add_usage(record.usage, usage)
+        state.loop.usage = cls._add_usage(state.loop.usage, usage)
+        return usage
+
+    @staticmethod
+    def _usage_declares_model_call(usage: ExecutionUsage) -> bool:
+        """判断 Handler 是否通过 ``ExecutionUsage`` 声明了框架外模型调用。
+
+        ``StepAgentMode.DISABLED`` 的纯规则 Handler 默认返回全零且两个 reported 标记
+        都为 False，这表示“没有声明模型调用”，不能在配置 token/cost 上限后把所有
+        纯 Python Handler 都误判为漏报。只要出现非零数值或任一 reported 标记，就表示
+        Handler 主动进入计量协议，Engine 会按预算要求检查报告是否完整。
+        """
+
+        return (
+            usage.input_tokens != 0
+            or usage.output_tokens != 0
+            or usage.total_tokens != 0
+            or usage.cost != 0
+            or usage.tokens_reported
+            or usage.cost_reported
+        )
+
+    async def _account_failed_producer_usage(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep,
+        state: Any,
+        error: BaseException,
+        source: str,
+    ) -> TaskInstance:
+        """累计 Producer 失败前已经完成的 WorkflowAgent 模型用量。
+
+        协议失败/准备超时由类型化异常直接携带 ``ExecutionUsage``；Handler 失败或超时
+        则由默认 ``AgentStepExecutor`` 附上已经完成的 decision、messages 和 Agent
+        用量。Handler 自己尚未返回的内部模型调用仍没有可信数值，Engine 不会从错误
+        字符串、attempt 次数或默认零值猜测。Node Loop 的当前 iteration 与
+        ``StepExecution`` 同时记录，随后再写根预算。
+        """
+
+        usage = getattr(error, "usage", None)
+        failure_messages = getattr(error, "workflow_agent_messages", None)
+        failure_decision = getattr(error, "workflow_agent_decision", None)
+        if (
+            isinstance(failure_messages, tuple)
+            and all(
+                isinstance(message, WorkflowAgentMessage)
+                for message in failure_messages
+            )
+            and isinstance(failure_decision, StepAgentDecision)
+        ):
+            # Agent 已经完成受控决定后，Handler 才失败或超时。虽然没有成功的
+            # WorkflowStepExecution，决定和消息仍是完整审计事实，必须随失败快照保存；
+            # 这些属性只由默认 AgentStepExecutor 用它刚得到的可信对象写入。
+            state.agent_decision = failure_decision
+            task.agent_messages = (*task.agent_messages, *failure_messages)
+        if not isinstance(usage, ExecutionUsage):
+            return task
+        state.usage = self._add_usage(state.usage, usage)
+        if state.loop is not None:
+            record = self._current_iteration_record(state.loop)
+            record.usage = self._add_usage(record.usage, usage)
+            state.loop.usage = self._add_usage(state.loop.usage, usage)
+        return await self._account_producer_usage(
+            task,
+            step=step,
+            usage=usage,
+            source=source,
+            managed_model_call=True,
+        )
+
+    @staticmethod
+    def _require_reported_usage(
+        usage: ExecutionUsage,
+        *,
+        max_model_tokens: int | None,
+        max_cost: Any | None,
+        source: str,
+        managed_model_call: bool,
+    ) -> None:
+        """启用计量上限时，拒绝把已知模型调用的未知用量当成零。"""
+
+        if not managed_model_call:
+            return
+        if max_model_tokens is not None and not usage.tokens_reported:
+            raise WorkflowStateError(
+                f"{source} did not report token usage required by loop budget"
+            )
+        if max_cost is not None and not usage.cost_reported:
+            raise WorkflowStateError(
+                f"{source} did not report cost required by loop budget"
+            )
+
+    def _validate_local_usage_reporting(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        usage: ExecutionUsage,
+        source: str,
+        managed_model_call: bool,
+    ) -> None:
+        """同时检查当前 Node Loop 和外层 Workflow Run 的局部计量契约。"""
+
+        policies: list[ConvergencePolicy] = []
+        if step is not None and step.convergence is not None:
+            policies.append(step.convergence)
+        if task.execution_kind is TaskExecutionKind.WORKFLOW_RUN:
+            definition = self._definitions.get(
+                task.workflow_namespace,
+                task.task_name,
+                task.definition_version,
+            )
+            if definition.convergence is not None:
+                policies.append(definition.convergence)
+        for policy in policies:
+            self._require_reported_usage(
+                usage,
+                max_model_tokens=policy.max_model_tokens,
+                max_cost=policy.max_cost,
+                source=source,
+                managed_model_call=managed_model_call,
+            )
+
+    async def _account_producer_usage(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep,
+        usage: ExecutionUsage,
+        source: str,
+        managed_model_call: bool,
+    ) -> TaskInstance:
+        """检查 Producer 的局部/根报告契约，并始终保存已经知道的真实数值。
+
+        token 或 cost 的 reported 标记缺失时，当前执行最终要按契约错误失败；但响应中
+        已经能读到的其它数值仍然是真实消耗，不能随错误一起丢弃。因此本方法先收集
+        报告错误，再用 ``managed_model_call=False`` 写入根累计值，最后重新抛出错误。
+        """
+
+        reporting_error: WorkflowStateError | None = None
+        try:
+            self._validate_local_usage_reporting(
+                task,
+                step=step,
+                usage=usage,
+                source=source,
+                managed_model_call=managed_model_call,
+            )
+        except WorkflowStateError as exc:
+            reporting_error = exc
+
+        root_id = task.root_task_id or task.id
+        root = (
+            task
+            if root_id == task.id
+            else await self._load_required(
+                root_id,
+                task.owner_id,
+                task.task_domain,
+            )
+        )
+        root_definition = self._definitions.get(
+            root.workflow_namespace,
+            root.task_name,
+            root.definition_version,
+        )
+        try:
+            self._require_reported_usage(
+                usage,
+                max_model_tokens=root_definition.loop_budget.max_model_tokens,
+                max_cost=root_definition.loop_budget.max_cost,
+                source=source,
+                managed_model_call=managed_model_call,
+            )
+        except WorkflowStateError as exc:
+            reporting_error = reporting_error or exc
+
+        task = await self._charge_root_usage(
+            task,
+            usage=usage,
+            source=source,
+            # 局部和根的严格 reported 检查已经在上面执行；这里即使检查失败，也要把
+            # 能确认的数值写入累计状态。
+            managed_model_call=False,
+        )
+        if reporting_error is not None:
+            raise reporting_error
+        return task
+
+    async def _charge_root_usage(
+        self,
+        task: TaskInstance,
+        *,
+        usage: ExecutionUsage,
+        source: str,
+        managed_model_call: bool,
+    ) -> TaskInstance:
+        """把一次唯一模型调用用量累计到根任务，必要时单独 CAS 保存根快照。
+
+        当前 task 就是 root 时只修改同一个内存对象，随后由 Handler/Evaluator 的围栏提交
+        一起落库。嵌套 child 或 WORKFLOW_RUN 的 root 在另一条记录中时，先保存根用量再
+        提交当前结果；后者若失租，保守计费仍保留，不会让崩溃路径绕过总预算。
+        """
+
+        root_id = task.root_task_id or task.id
+
+        def apply_to_root(root: TaskInstance) -> bool:
+            """在一份权威 root 快照中检查报告契约并累加本次唯一用量。"""
+
+            root_definition = self._definitions.get(
+                root.workflow_namespace,
+                root.task_name,
+                root.definition_version,
+            )
+            budget = root_definition.loop_budget
+            self._require_reported_usage(
+                usage,
+                max_model_tokens=budget.max_model_tokens,
+                max_cost=budget.max_cost,
+                source=source,
+                managed_model_call=managed_model_call,
+            )
+            if not self._usage_declares_model_call(usage):
+                # Rule/Human/纯 Python Handler 的默认全零值不代表一次待累计调用。仍然先
+                # 执行上面的严格检查，使配置了上限的已知 AI 未报告用量能够失败；没有
+                # 上限时则无需为零值制造 root revision。
+                return False
+            budget_state = root.loop_budget_state
+            if budget_state is None:
+                raise WorkflowStateError(
+                    f"root task {root.id} has no loop_budget_state"
+                )
+            budget_state.usage = self._add_usage(budget_state.usage, usage)
+            budget_state.updated_at = utc_now()
+            return True
+
+        if root_id == task.id:
+            # 当前执行结果与 root 是同一行时，用量和 lease 围栏结果必须由后续同一次
+            # commit 提交。此处若先普通 save，会主动改变 revision，反而让合法 lease
+            # 提交失效。
+            apply_to_root(task)
+            return task
+
+        # 同一根任务下的多个 child 可以并行完成模型调用。它们会竞争 root 快照的 CAS；
+        # CAS 失败只表示另一个 child 先写入，不能把本次已经发生的真实用量丢掉。每次
+        # 冲突都重新读取权威累计值，再只加本次 usage。重试次数复用 Engine 已有的任务
+        # 转换保险丝，避免持久化层持续高冲突时无界等待。
+        for _attempt in range(self._max_task_transitions):
+            root = await self._load_required(
+                root_id,
+                task.owner_id,
+                task.task_domain,
+            )
+            changed = apply_to_root(root)
+            if not changed:
+                return task
+            try:
+                await self._save(root)
+            except TaskConflictError:
+                continue
+            return task
+        raise TaskConflictError(
+            f"root loop usage could not be saved after "
+            f"{self._max_task_transitions} CAS attempt(s)"
+        )
+
+    async def _task_execution_usage(
+        self,
+        task: TaskInstance,
+        *,
+        visited: set[str] | None = None,
+    ) -> ExecutionUsage:
+        """确定性汇总一个已完成 Task 及其业务 child 的实际执行用量。
+
+        ``WORKFLOW_RUN`` 没有单独的总用量字段。普通 Step 读取
+        ``StepExecution.usage``；Node Convergence 改读 ``LoopExecution.usage``，因为
+        后者还包含 Evaluator 和所有历史 iteration。普通 Subworkflow 再递归加入 child
+        的用量；Node Convergence 的 child 已在 Candidate 提升时加入自己的 Loop，不能
+        再递归一次。``CONVERGENCE_SUPERVISOR`` 已把每个 Run 用量加入
+        ``workflow_loop``，因此直接读取该值即可，不能再遍历内部 Run 造成双计。
+        """
+
+        seen = visited if visited is not None else set()
+        if task.id in seen:
+            raise WorkflowStateError(
+                f"task usage graph contains a cycle at {task.id}"
+            )
+        seen.add(task.id)
+        try:
+            if task.execution_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR:
+                if task.workflow_loop is None:
+                    raise WorkflowStateError(
+                        f"convergence supervisor {task.id} has no workflow_loop"
+                    )
+                return task.workflow_loop.usage.model_copy(deep=True)
+
+            total = ExecutionUsage()
+            for step_id, state in task.steps.items():
+                if state.loop is not None:
+                    total = self._add_usage(total, state.loop.usage)
+                    continue
+                total = self._add_usage(total, state.usage)
+                if state.child_task_id is None:
+                    continue
+                child = await self._repository.get(
+                    state.child_task_id,
+                    owner_id=task.owner_id,
+                    task_domain=task.task_domain,
+                )
+                if child is None:
+                    raise WorkflowStateError(
+                        f"step {step_id} usage child is unavailable: "
+                        f"{state.child_task_id}"
+                    )
+                if child.status is not TaskStatus.COMPLETED:
+                    raise WorkflowStateError(
+                        f"step {step_id} usage child is not completed: "
+                        f"{child.status.value}"
+                    )
+                total = self._add_usage(
+                    total,
+                    await self._task_execution_usage(child, visited=seen),
+                )
+            return total
+        finally:
+            seen.remove(task.id)
+
+    def _new_dispatch_outcomes(
+        self,
+        task: TaskInstance,
+        *,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        dispatch: EvaluationDispatch,
+    ) -> tuple[EvaluationOutcome, ...]:
+        """找出本次 Registry 调用中新完成、尚未计量的 Evaluator 子结果。
+
+        普通 Evaluator 最多返回一个 ``outcome``。Composite 的最终 outcome 会再次包含
+        所有历史 ``component_outcomes``，而等待 Human/External 时则把已完成前缀放在
+        ``partial_outcomes``。这里只按调用前已经持久化的前缀长度取新增部分，避免恢复
+        后把同一个 AI 子评价重复加入局部和根预算。
+        """
+
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        main = registry.get(policy.evaluator)
+        if main.kind is not EvaluatorKind.COMPOSITE:
+            return (dispatch.outcome,) if dispatch.outcome is not None else ()
+        completed = (
+            dispatch.outcome.component_outcomes
+            if dispatch.outcome is not None
+            else dispatch.partial_outcomes
+        )
+        return self._new_composite_outcomes(loop=loop, completed=completed)
+
+    @staticmethod
+    def _new_composite_outcomes(
+        *,
+        loop: LoopExecution,
+        completed: tuple[EvaluationOutcome, ...],
+    ) -> tuple[EvaluationOutcome, ...]:
+        """从 Composite 已完成前缀中切出本次尚未计量的子结果。
+
+        正常 ``EvaluationDispatch`` 与 ``CompositeEvaluatorExecutionError`` 都可能携带
+        一段已完成前缀。两条路径必须使用同一套严格比较；否则异常路径可能重复累计
+        已持久化的 AI 用量，或接受一个偷偷改写历史子结果的 Registry 实现。
+        """
+
+        persisted_count = len(loop.partial_evaluations)
+        if persisted_count > len(completed):
+            raise WorkflowStateError(
+                "composite evaluator returned fewer outcomes than its persisted cursor"
+            )
+        if tuple(completed[:persisted_count]) != loop.partial_evaluations:
+            raise WorkflowStateError(
+                "composite evaluator changed its persisted partial outcome prefix"
+            )
+        return tuple(completed[persisted_count:])
+
+    async def _account_evaluation_outcomes(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        loop: LoopExecution,
+        outcomes: tuple[EvaluationOutcome, ...],
+        source: str,
+    ) -> TaskInstance:
+        """把一组首次完成的 Evaluator 结果计入局部 Loop 与根预算。
+
+        Composite 在等待边界会分多次返回。每个新增子结果先按其真实 ``EvaluatorKind``
+        检查：AI 必须在启用 token/cost 上限时完整报告，Rule/Human 是框架已知的零用量，
+        External 则只累计回调主动报告的数值。全部检查通过后一次性加总并写入，避免某个
+        后续子项报告不合法时留下“只记了一半”的局部快照。
+        """
+
+        if not outcomes:
+            return task
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        aggregate = ExecutionUsage()
+        reporting_error: WorkflowStateError | None = None
+        for outcome in outcomes:
+            definition = registry.get(outcome.evaluator)
+            managed_model_call = definition.kind is EvaluatorKind.AI
+            item_source = (
+                f"{source} {outcome.evaluator.name}@{outcome.evaluator.version}"
+            )
+            try:
+                self._validate_local_usage_reporting(
+                    task,
+                    step=step,
+                    usage=outcome.usage,
+                    source=item_source,
+                    managed_model_call=managed_model_call,
+                )
+            except WorkflowStateError as exc:
+                reporting_error = reporting_error or exc
+            # 每个 AI 子项已经单独完成报告校验。聚合值还可能包含允许不报告的
+            # External 零值，因此写根预算时不应再次把整组误判成一个 AI 调用。
+            root_id = task.root_task_id or task.id
+            root = (
+                task
+                if root_id == task.id
+                else await self._load_required(
+                    root_id,
+                    task.owner_id,
+                    task.task_domain,
+                )
+            )
+            root_definition = self._definitions.get(
+                root.workflow_namespace,
+                root.task_name,
+                root.definition_version,
+            )
+            try:
+                self._require_reported_usage(
+                    outcome.usage,
+                    max_model_tokens=root_definition.loop_budget.max_model_tokens,
+                    max_cost=root_definition.loop_budget.max_cost,
+                    source=item_source,
+                    managed_model_call=managed_model_call,
+                )
+            except WorkflowStateError as exc:
+                reporting_error = reporting_error or exc
+            aggregate = self._add_usage(aggregate, outcome.usage)
+
+        record = self._current_iteration_record(loop)
+        record.usage = self._add_usage(record.usage, aggregate)
+        loop.usage = self._add_usage(loop.usage, aggregate)
+        task = await self._charge_root_usage(
+            task,
+            usage=aggregate,
+            source=source,
+            # 上面已经按每个真实子 Evaluator 检查过 reported 标记。
+            managed_model_call=False,
+        )
+        if reporting_error is not None:
+            raise reporting_error
+        return task
+
+    async def _account_evaluator_error_usage(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        loop: LoopExecution,
+        error: BaseException,
+    ) -> TaskInstance:
+        """保存 AI Evaluator 在协议或后续 Provider 失败前的已知用量。"""
+
+        if not isinstance(
+            error,
+            (AIEvaluatorProtocolError, AIEvaluatorInvocationError),
+        ):
+            return task
+        source = "AI evaluator failure after completed model response"
+        reporting_error: WorkflowStateError | None = None
+        try:
+            self._validate_local_usage_reporting(
+                task,
+                step=step,
+                usage=error.usage,
+                source=source,
+                managed_model_call=True,
+            )
+        except WorkflowStateError as exc:
+            reporting_error = exc
+        root_id = task.root_task_id or task.id
+        root = (
+            task
+            if root_id == task.id
+            else await self._load_required(
+                root_id,
+                task.owner_id,
+                task.task_domain,
+            )
+        )
+        root_definition = self._definitions.get(
+            root.workflow_namespace,
+            root.task_name,
+            root.definition_version,
+        )
+        try:
+            self._require_reported_usage(
+                error.usage,
+                max_model_tokens=root_definition.loop_budget.max_model_tokens,
+                max_cost=root_definition.loop_budget.max_cost,
+                source=source,
+                managed_model_call=True,
+            )
+        except WorkflowStateError as exc:
+            reporting_error = reporting_error or exc
+        record = self._current_iteration_record(loop)
+        record.usage = self._add_usage(record.usage, error.usage)
+        loop.usage = self._add_usage(loop.usage, error.usage)
+        try:
+            task = await self._charge_root_usage(
+                task,
+                usage=error.usage,
+                source=source,
+                # 上面的严格检查即使失败，也要先保存能够读取到的真实数值。
+                managed_model_call=False,
+            )
+        except WorkflowStateError as exc:
+            reporting_error = reporting_error or exc
+        if reporting_error is not None:
+            raise reporting_error
+        return task
+
+    @staticmethod
+    def _finish_iteration(
+        record: IterationRecord,
+        *,
+        status: IterationStatus,
+        now: datetime | None = None,
+    ) -> None:
+        """结束当前 iteration；旧记录随后只用于审计，不再被下一轮覆盖。"""
+
+        record.status = status
+        record.completed_at = now or utc_now()
+
+    @staticmethod
+    def _clear_evaluation_claim(loop: LoopExecution) -> None:
+        """清除只在 Evaluator 执行期间有效的 lease，不清除审计 evaluation_id。"""
+
+        loop.evaluation_lease_expires_at = None
+        loop.evaluation_last_heartbeat_at = None
+
+    def _loop_policy(
+        self,
+        task: TaskInstance,
+        loop: LoopExecution,
+    ) -> tuple[TaskDefinition, WorkflowStep | None, ConvergencePolicy]:
+        """从任务冻结版本解析一个 Loop 的静态策略和可选 Node。"""
+
+        definition = self._definitions.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        if loop.scope is LoopScope.WORKFLOW:
+            if definition.convergence is None:
+                raise WorkflowStateError(
+                    f"workflow loop {loop.loop_id} has no convergence policy"
+                )
+            return definition, None, definition.convergence
+        if loop.step_id is None:
+            raise WorkflowStateError(f"node loop {loop.loop_id} has no step_id")
+        step = next(
+            (candidate for candidate in definition.steps if candidate.id == loop.step_id),
+            None,
+        )
+        if step is None or step.convergence is None:
+            raise WorkflowStateError(
+                f"node loop {loop.loop_id} has no matching convergence step"
+            )
+        return definition, step, step.convergence
+
+    def _pending_human_identity(
+        self,
+        *,
+        task: TaskInstance,
+        loop: LoopExecution,
+        policy: ConvergencePolicy,
+    ) -> tuple[Any, str, bool]:
+        """还原当前 HumanEvaluator 的引用、评价 ID 及是否属于 Composite。
+
+        ``LoopExecution`` 不保存可执行 callable，只保存主 Evaluator 的游标和部分结果。
+        对 Composite 来说，等待项固定是 ``evaluator_cursor - 1``；对直接 HumanEvaluator
+        来说就是主引用；其它情况都是 ``escalation_evaluator``。这个确定性推导让恢复
+        进程无需把 Python 对象塞进持久化数据，也不会把人工升级误接回 Composite 游标。
+        """
+
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        main = registry.get(policy.evaluator)
+        if main.kind is EvaluatorKind.COMPOSITE and loop.evaluator_cursor > 0:
+            index = loop.evaluator_cursor - 1
+            if index >= len(main.evaluators):
+                raise WorkflowStateError(
+                    f"loop {loop.loop_id} has an invalid composite evaluator cursor"
+                )
+            if loop.evaluation_id is None:
+                raise WorkflowStateError(
+                    f"loop {loop.loop_id} has no root evaluation_id"
+                )
+            return (
+                main.evaluators[index],
+                composite_component_evaluation_id(loop.evaluation_id, index),
+                True,
+            )
+        if main.kind is EvaluatorKind.HUMAN:
+            if loop.evaluation_id is None:
+                raise WorkflowStateError(
+                    f"loop {loop.loop_id} has no evaluation_id"
+                )
+            return policy.evaluator, loop.evaluation_id, False
+        if policy.escalation_evaluator is None:
+            raise WorkflowStateError(
+                f"loop {loop.loop_id} is waiting for human without escalation_evaluator"
+            )
+        if loop.evaluation_id is None:
+            raise WorkflowStateError(
+                f"loop {loop.loop_id} has no evaluation_id for human escalation"
+            )
+        return policy.escalation_evaluator, loop.evaluation_id, False
+
+    def _apply_loop_interaction_response(
+        self,
+        task: TaskInstance,
+        interaction: WorkflowInteraction,
+        response: WorkflowInteractionResponse,
+    ) -> None:
+        """把 Human Review 或接受后的 Confirmation 归约到当前 Loop。
+
+        本方法由 ``TaskStateController`` 在交互身份和 Candidate revision 校验通过后
+        同步调用。它不保存 Repository；外层 ``_advance_one()`` 会把交互指纹与 Loop
+        变化放进同一次 CAS。若这里抛错，Controller 不会提前把交互标成已解决。
+        """
+
+        if interaction.loop_id is not None:
+            loop = self._control.loop_for_interaction(task, interaction)
+        elif interaction.step_id is not None:
+            state = task.steps.get(interaction.step_id)
+            loop = state.loop if state is not None else None
+            if loop is None:
+                raise WorkflowStateError(
+                    f"step confirmation has no active loop: {interaction.id}"
+                )
+        else:
+            raise WorkflowStateError(
+                f"loop interaction has no resolvable identity: {interaction.id}"
+            )
+        _definition, step, policy = self._loop_policy(task, loop)
+        step_id = step.id if step is not None else None
+
+        if interaction.kind.value == "confirmation":
+            if response.approved is None:
+                raise WorkflowStateError("loop confirmation requires approved")
+            if loop.status is not LoopStatus.WAITING_CONFIRMATION:
+                raise WorkflowStateError(
+                    f"loop {loop.loop_id} is not waiting for confirmation"
+                )
+            record = self._current_iteration_record(loop)
+            now = utc_now()
+            if response.approved:
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.ACCEPTED,
+                    now=now,
+                )
+                loop.status = LoopStatus.ACCEPTED
+                loop.completed_at = now
+                loop.accepted_candidate = deepcopy(loop.current_candidate)
+                if step_id is None:
+                    task.result_data = deepcopy(loop.accepted_candidate)
+                    task.result_confirmation_request = None
+                else:
+                    state = task.steps[step_id]
+                    state.status = StepStatus.COMPLETED
+                    state.output = deepcopy(loop.accepted_candidate)
+                    state.confirmation_request = None
+                    state.updated_at = now
+                    task.output_data[step_id] = deepcopy(loop.accepted_candidate)
+            else:
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                if step_id is None:
+                    task.result_confirmation_request = None
+                    task.error = "user rejected workflow result confirmation"
+                else:
+                    state = task.steps[step_id]
+                    state.status = StepStatus.FAILED
+                    state.confirmation_request = None
+                    state.error = "user rejected confirmation"
+                    state.updated_at = now
+                    task.error = f"step {step_id} confirmation was rejected"
+            loop.updated_at = now
+            self._control.refresh_summary_status(task)
+            return
+
+        if response.review is None:
+            raise WorkflowStateError("loop review requires review response")
+        if loop.status is not LoopStatus.WAITING_REVIEW:
+            raise WorkflowStateError(f"loop {loop.loop_id} is not waiting for review")
+        review = response.review
+        # 预算耗尽后的人工处理只能决定“接受最后结果”或“结束失败”。允许 REVISE 会
+        # 绕过已经命中的局部/根上限。本次采用断代协议，持久化快照必须直接包含
+        # LoopExecution.exhaustion_reason，不读取旧对象或使用 getattr 兼容兜底。
+        if (
+            review.decision is ReviewDecision.REVISE
+            and loop.exhaustion_reason is not None
+        ):
+            raise WorkflowStateError(
+                "an exhausted loop review can only accept or reject the last candidate"
+            )
+
+        evaluator, evaluation_id, composite_component = self._pending_human_identity(
+            task=task,
+            loop=loop,
+            policy=policy,
+        )
+        verdict = {
+            ReviewDecision.ACCEPT: EvaluationVerdict.ACCEPT,
+            ReviewDecision.REVISE: EvaluationVerdict.ITERATE,
+            ReviewDecision.REJECT: EvaluationVerdict.FAIL,
+        }[review.decision]
+        prior = self._current_iteration_record(loop).evaluation
+        human_outcome = EvaluationOutcome(
+            evaluation_id=evaluation_id,
+            evaluator=evaluator,
+            verdict=verdict,
+            reason=(
+                "用户接受了当前 Candidate"
+                if verdict is EvaluationVerdict.ACCEPT
+                else "用户要求按审核意见修改当前 Candidate"
+                if verdict is EvaluationVerdict.ITERATE
+                else "用户拒绝了当前 Candidate"
+            ),
+            instructions=review.instructions,
+            candidate_revision=loop.candidate_revision,
+            # 人工升级会覆盖主 Evaluator 的 NEEDS_HUMAN 结论作为最终决定，因此把原
+            # 结论放进 component_outcomes，既保留来源，又不把它误当成 Composite 游标。
+            component_outcomes=(prior,) if prior is not None and not composite_component else (),
+        )
+        if composite_component:
+            loop.partial_evaluations = (
+                *loop.partial_evaluations,
+                human_outcome,
+            )
+            loop.status = LoopStatus.CANDIDATE_READY
+            loop.updated_at = utc_now()
+            record = self._current_iteration_record(loop)
+            record.status = IterationStatus.CANDIDATE_READY
+            if step_id is not None:
+                task.steps[step_id].status = StepStatus.EVALUATING
+            self._control.refresh_summary_status(task)
+            return
+        self._reduce_final_outcome(
+            task=task,
+            step=step,
+            policy=policy,
+            loop=loop,
+            outcome=human_outcome,
+        )
+
+    def _reduce_final_outcome(
+        self,
+        *,
+        task: TaskInstance,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        outcome: EvaluationOutcome,
+    ) -> None:
+        """归约一个已确定的最终评价；NEEDS_HUMAN 由异步分支先转换为交互。
+
+        该方法只修改内存快照，因此 AI、Rule、External 回调和 Human 回答可以共用同一
+        套 ACCEPT/ITERATE/FAIL 规则。把这些迁移各写一份，会很容易出现人工修改保留
+        Router 决策、AI 修改却清空决策之类的不一致。
+        """
+
+        if outcome.candidate_revision != loop.candidate_revision:
+            raise WorkflowStateError("evaluation outcome targets a stale candidate")
+        if outcome.verdict is EvaluationVerdict.NEEDS_HUMAN:
+            raise WorkflowStateError(
+                "needs_human outcome must be converted to a review interaction"
+            )
+        record = self._current_iteration_record(loop)
+        record.evaluation = outcome
+        # Evaluator 用量在 Registry dispatch 或 External callback 首次进入 Engine 时已经
+        # 按新增子结果计量。这里不能再加最终 Composite 的总 usage，否则此前跨
+        # Human/External 等待保存的 partial outcomes 会被重复计算。
+        loop.evaluator_cursor = 0
+        loop.partial_evaluations = ()
+        loop.pending_external_request = None
+        self._clear_evaluation_claim(loop)
+        now = utc_now()
+        step_id = step.id if step is not None else None
+
+        if outcome.verdict is EvaluationVerdict.ACCEPT:
+            loop.accepted_candidate = deepcopy(loop.current_candidate)
+            confirmation = loop.post_accept_confirmation_request
+            defer_workflow_confirmation = False
+            if (
+                confirmation is not None
+                and step_id is not None
+                and task.execution_kind is TaskExecutionKind.WORKFLOW_RUN
+            ):
+                definition = self._definitions.get(
+                    task.workflow_namespace,
+                    task.task_name,
+                    task.definition_version,
+                )
+                defer_workflow_confirmation = definition.result_step_id == step_id
+                if defer_workflow_confirmation:
+                    # Node Evaluator 已接受，但外层 Workflow Evaluator 还没有运行。先把
+                    # Confirmation 屏障交给 Supervisor，当前 Run 的结果步骤按已完成提交。
+                    task.result_confirmation_request = confirmation
+                    confirmation = None
+            if confirmation is not None:
+                loop.status = LoopStatus.WAITING_CONFIRMATION
+                record.status = IterationStatus.WAITING_CONFIRMATION
+                if step_id is None:
+                    task.result_confirmation_request = confirmation
+                    self._control.replace_workflow_confirmation_interaction(task)
+                else:
+                    state = task.steps[step_id]
+                    state.status = StepStatus.WAITING_CONFIRMATION
+                    state.confirmation_request = confirmation
+                    state.input_requests = ()
+                    self._control.replace_step_interactions(task, step_id)
+                loop.updated_at = now
+                self._control.refresh_summary_status(task)
+                return
+            self._finish_iteration(
+                record,
+                status=IterationStatus.ACCEPTED,
+                now=now,
+            )
+            loop.status = LoopStatus.ACCEPTED
+            loop.completed_at = now
+            if step_id is None:
+                task.result_data = deepcopy(loop.accepted_candidate)
+                task.result_confirmation_request = None
+            else:
+                state = task.steps[step_id]
+                self._control.cancel_step_interactions(
+                    task,
+                    state,
+                    reason="node candidate was accepted",
+                )
+                state.status = StepStatus.COMPLETED
+                state.output = deepcopy(loop.accepted_candidate)
+                state.input_requests = ()
+                state.confirmation_request = None
+                state.error = None
+                state.updated_at = now
+                task.output_data[step_id] = deepcopy(loop.accepted_candidate)
+            loop.updated_at = now
+            self._control.refresh_summary_status(task)
+            return
+
+        if outcome.verdict is EvaluationVerdict.FAIL:
+            self._finish_iteration(
+                record,
+                status=IterationStatus.FAILED,
+                now=now,
+            )
+            loop.status = LoopStatus.FAILED
+            loop.completed_at = now
+            loop.updated_at = now
+            task.error = f"candidate evaluation failed: {outcome.reason}"
+            if step_id is not None:
+                state = task.steps[step_id]
+                self._control.cancel_step_interactions(
+                    task,
+                    state,
+                    reason="node candidate evaluation failed",
+                )
+                state.status = StepStatus.FAILED
+                state.error = outcome.reason
+                state.updated_at = now
+                task.output_data.pop(step_id, None)
+            self._control.refresh_summary_status(task)
+            return
+
+        feedback = IterationFeedback(
+            loop_id=loop.loop_id,
+            iteration_number=loop.current_iteration,
+            candidate_revision=loop.candidate_revision,
+            reason=outcome.reason,
+            instructions=outcome.instructions,
+            issues=outcome.issues,
+            previous_candidate=deepcopy(loop.current_candidate),
+        )
+        record.feedback = feedback
+        loop.latest_feedback = feedback
+        self._finish_iteration(
+            record,
+            status=IterationStatus.REJECTED,
+            now=now,
+        )
+        self._update_no_progress(loop, outcome)
+        loop.status = LoopStatus.ITERATING
+        loop.updated_at = now
+        loop.pending_external_request = None
+        if step_id is not None:
+            state = task.steps[step_id]
+            self._control.cancel_step_interactions(
+                task,
+                state,
+                reason="a newer node iteration will replace this candidate",
+            )
+            state.status = StepStatus.PENDING
+            state.output = {}
+            state.input_requests = ()
+            state.confirmation_request = None
+            state.child_task_id = None
+            state.child_task_status = None
+            state.execution_id = None
+            state.idempotency_key = None
+            state.error = None
+            state.updated_at = now
+            task.output_data.pop(step_id, None)
+            # RouterDecision 明确不清空：Router 在第一轮已经从静态白名单中冻结了目标，
+            # 后续 iteration 只重做该目标，不会再次询问用户或让模型改选分支。
+        self._control.refresh_summary_status(task)
+
+    @staticmethod
+    def _update_no_progress(loop: LoopExecution, outcome: EvaluationOutcome) -> None:
+        """根据连续评价签名更新停滞计数；没有显式签名时使用 Candidate 哈希。"""
+
+        signature = outcome.progress_signature or loop.candidate_hash
+        previous_signature: str | None = None
+        if len(loop.iterations) >= 2:
+            previous = loop.iterations[-2]
+            if previous.evaluation is not None:
+                previous_signature = (
+                    previous.evaluation.progress_signature or previous.candidate_hash
+                )
+        loop.no_progress_count = (
+            loop.no_progress_count + 1
+            if signature is not None and signature == previous_signature
+            else 0
         )
 
     async def _fail_and_cancel_descendants(self, task: TaskInstance) -> TaskInstance:
@@ -685,12 +2046,18 @@ class WorkflowEngine:
                     error=f"running skill definition is unavailable: {exc}",
                     now=now,
                 )
+                self._mark_node_producer_failed(
+                    task,
+                    step_id=step.id,
+                    error=state.error or "running skill definition is unavailable",
+                )
                 task.error = f"step {step.id} cannot recover: {exc}"
                 if state.execution_id is not None:
                     await self._effect_ledger.mark_execution_unknown(
                         owner_id=task.owner_id,
                         task_id=task.id,
                         step_id=step.id,
+                        iteration_number=self._step_iteration_number(state),
                         execution_id=state.execution_id,
                         reason=state.error,
                     )
@@ -702,12 +2069,18 @@ class WorkflowEngine:
                     error="running state is invalid for this workflow step",
                     now=now,
                 )
+                self._mark_node_producer_failed(
+                    task,
+                    step_id=step.id,
+                    error=state.error or "invalid running state",
+                )
                 task.error = f"step {step.id} has an invalid running state"
                 if state.execution_id is not None:
                     await self._effect_ledger.mark_execution_unknown(
                         owner_id=task.owner_id,
                         task_id=task.id,
                         step_id=step.id,
+                        iteration_number=self._step_iteration_number(state),
                         execution_id=state.execution_id,
                         reason=state.error,
                     )
@@ -753,12 +2126,18 @@ class WorkflowEngine:
                 )
                 task_error = f"step {step.id} timed out before recovery"
             self._mark_running_step_failed(state, error=error, now=now)
+            self._mark_node_producer_failed(
+                task,
+                step_id=step.id,
+                error=error,
+            )
             task.error = task_error
             if state.execution_id is not None:
                 await self._effect_ledger.mark_execution_unknown(
                     owner_id=task.owner_id,
                     task_id=task.id,
                     step_id=step.id,
+                    iteration_number=self._step_iteration_number(state),
                     execution_id=state.execution_id,
                     reason=error,
                 )
@@ -803,6 +2182,9 @@ class WorkflowEngine:
                     owner_id=owner_id,
                     task_id=task.id,
                     step_id=lease.step_id,
+                    iteration_number=self._step_iteration_number(
+                        task.steps[lease.step_id]
+                    ),
                     execution_id=lease.execution_id,
                     reason=reason,
                 )
@@ -834,6 +2216,93 @@ class WorkflowEngine:
         """是否仍存在其它 worker 已认领、当前调用不得触碰的步骤。"""
 
         return any(state.status is StepStatus.RUNNING for state in task.steps.values())
+
+    @staticmethod
+    def _step_iteration_number(state: Any) -> int:
+        """返回 effect/idempotency 使用的质量轮次，非循环节点固定为第一轮。"""
+
+        return max(state.loop.current_iteration, 1) if state.loop is not None else 1
+
+    @staticmethod
+    def _producer_iteration_feedback(
+        task: TaskInstance,
+        step: WorkflowStep,
+    ) -> IterationFeedback | None:
+        """返回当前 Producer 按静态策略获准看到的最近一层反馈。
+
+        Node Loop 的反馈比外层 Workflow Loop 更贴近当前 Producer，因此在当前
+        ``WorkflowStep.convergence`` 开启 ``pass_feedback_to_producer`` 时优先返回局部
+        ``LoopExecution.latest_feedback``。如果局部开关关闭或 Node 尚无反馈，则回退到
+        ``TaskInstance.workflow_feedback``；该字段只会由开启同一开关的
+        ``WorkflowSupervisor`` 写入新 ``WORKFLOW_RUN``，所以回退不会绕过外层策略。
+
+        本方法只决定生产侧投影，不清空持久化 Loop。Evaluator 仍直接从权威
+        ``LoopExecution`` 读取完整反馈，停滞判断和审计也不受影响。
+        """
+
+        state = task.steps[step.id]
+        policy = step.convergence
+        if (
+            policy is not None
+            and policy.pass_feedback_to_producer
+            and state.loop is not None
+            and state.loop.latest_feedback is not None
+        ):
+            return state.loop.latest_feedback
+        return task.workflow_feedback
+
+    @staticmethod
+    def _producer_task_snapshot(
+        task: TaskInstance,
+        step: WorkflowStep,
+    ) -> TaskInstance:
+        """构造不会从完整任务副本绕过反馈开关的 Producer 只读快照。
+
+        ``SkillExecutionContext`` 会把一份完整 ``TaskInstance`` 交给 Handler。若只把显式
+        ``iteration_feedback`` 设为 ``None``，Handler 仍能沿
+        ``task.steps[step.id].loop`` 读到 ``latest_feedback``、历史 ``feedback``、
+        ``EvaluationOutcome.reason`` 和作为 ``previous_candidate`` 来源的旧 Candidate，
+        开关就只对普通 WorkflowAgent 有效。Human Review 的已解决请求也可能在 prompt 中
+        展示同一 Candidate。这里仅在局部 Node 策略关闭时，从深拷贝中移除这些生产改进
+        材料；Repository 中的权威任务、Candidate、交互、usage、轮次和状态完全不变。
+
+        Workflow Loop 不需要在这里额外裁剪：关闭外层开关时，Supervisor 创建
+        ``WORKFLOW_RUN`` 就不会写入 ``workflow_feedback``，而 Run 也不持有 Supervisor 的
+        ``LoopExecution``。如果 Node 开关关闭但外层开关开启，快照仍保留已经获准传递的
+        ``workflow_feedback``。
+        """
+
+        snapshot = task.model_copy(deep=True)
+        policy = step.convergence
+        if policy is None or policy.pass_feedback_to_producer:
+            return snapshot
+        loop = snapshot.steps[step.id].loop
+        if loop is None:
+            return snapshot
+        loop.latest_feedback = None
+        loop.current_candidate = {}
+        loop.candidate_hash = None
+        loop.accepted_candidate = {}
+        loop.partial_evaluations = ()
+        for record in loop.iterations:
+            record.candidate = {}
+            record.candidate_hash = None
+            record.feedback = None
+            record.evaluation = None
+        # REVIEW 回答正文不会复制进 WorkflowInteraction，但请求 prompt 本身通常会展示
+        # Candidate。已解决记录仍留在 Repository 的权威 task 中；Producer 副本无需用它
+        # 恢复状态，因此按当前 loop_id 一并隐藏，避免从另一条审计路径重新取得旧结果。
+        snapshot.interactions = {
+            interaction_id: interaction
+            for interaction_id, interaction in snapshot.interactions.items()
+            if interaction.loop_id != loop.loop_id
+        }
+        snapshot.pending_interactions = tuple(
+            interaction
+            for interaction in snapshot.pending_interactions
+            if interaction.loop_id != loop.loop_id
+        )
+        return snapshot
 
     async def _execute_skill_wave(
         self,
@@ -914,6 +2383,1186 @@ class WorkflowEngine:
                 await heartbeat_task
         return heartbeat_state.task, results, heartbeat_state.lost
 
+    async def _reserve_iteration(
+        self,
+        task: TaskInstance,
+        *,
+        loop: LoopExecution,
+        policy: ConvergencePolicy,
+    ) -> TaskInstance:
+        """在 Body 开始前预留局部轮次和整棵任务树的根预算。
+
+        根预算先落库、Handler/Workflow Run 后启动。若进程在两者之间退出，这一轮仍会
+        保守计入总次数；这种少用一轮的代价远小于崩溃恢复时重复执行 WRITE 或
+        IRREVERSIBLE 操作。相同 ``loop_id:iteration_number`` 是幂等预留键，不会因同一
+        快照被恢复两次而重复计数。
+        """
+
+        next_iteration = loop.current_iteration + 1
+        if next_iteration > policy.max_iterations:
+            raise _LoopBudgetExhausted(
+                f"local max_iterations={policy.max_iterations} was reached"
+            )
+        if loop.no_progress_count >= policy.no_progress_limit:
+            raise _LoopBudgetExhausted(
+                f"no_progress_limit={policy.no_progress_limit} was reached"
+            )
+        now = utc_now()
+        if (
+            policy.max_elapsed_seconds is not None
+            and (now - loop.started_at).total_seconds() >= policy.max_elapsed_seconds
+        ):
+            raise _LoopBudgetExhausted(
+                f"local max_elapsed_seconds={policy.max_elapsed_seconds:g} was reached"
+            )
+        if (
+            policy.max_model_tokens is not None
+            and loop.usage.total_tokens >= policy.max_model_tokens
+        ):
+            raise _LoopBudgetExhausted(
+                f"local max_model_tokens={policy.max_model_tokens} was reached"
+            )
+        if policy.max_cost is not None and loop.usage.cost >= policy.max_cost:
+            raise _LoopBudgetExhausted(
+                f"local max_cost={policy.max_cost} was reached"
+            )
+
+        reservation = f"{loop.loop_id}:{next_iteration}"
+        root_id = task.root_task_id or task.id
+
+        def reserve_on_root(root: TaskInstance) -> bool:
+            """在一份 root 快照中预留本轮，返回是否实际改变了快照。"""
+
+            root_definition = self._definitions.get(
+                root.workflow_namespace,
+                root.task_name,
+                root.definition_version,
+            )
+            budget = root_definition.loop_budget
+            state = root.loop_budget_state
+            if state is None:
+                raise WorkflowStateError(
+                    f"root task {root.id} has no loop_budget_state"
+                )
+            if reservation in state.iteration_reservations:
+                return False
+            if state.total_iterations >= budget.max_total_iterations:
+                raise _LoopBudgetExhausted(
+                    "root max_total_iterations="
+                    f"{budget.max_total_iterations} was reached"
+                )
+            if (
+                budget.max_elapsed_seconds is not None
+                and (now - state.started_at).total_seconds()
+                >= budget.max_elapsed_seconds
+            ):
+                raise _LoopBudgetExhausted(
+                    "root max_elapsed_seconds="
+                    f"{budget.max_elapsed_seconds:g} was reached"
+                )
+            if (
+                budget.max_model_tokens is not None
+                and state.usage.total_tokens >= budget.max_model_tokens
+            ):
+                raise _LoopBudgetExhausted(
+                    f"root max_model_tokens={budget.max_model_tokens} was reached"
+                )
+            if budget.max_cost is not None and state.usage.cost >= budget.max_cost:
+                raise _LoopBudgetExhausted(
+                    f"root max_cost={budget.max_cost} was reached"
+                )
+            state.iteration_reservations = (
+                *state.iteration_reservations,
+                reservation,
+            )
+            state.total_iterations += 1
+            state.updated_at = now
+            return True
+
+        if root_id == task.id:
+            reserve_on_root(task)
+        else:
+            # 并行 child 可能同时预留不同 Loop。CAS 输者重新读取 root 后再次检查总
+            # 上限并追加自己的唯一 reservation；不能把一次普通 revision 冲突误报成
+            # 业务失败，也不能基于旧计数让两个 child 同时越过 max_total_iterations。
+            for _attempt in range(self._max_task_transitions):
+                root = await self._load_required(
+                    root_id,
+                    task.owner_id,
+                    task.task_domain,
+                )
+                changed = reserve_on_root(root)
+                if not changed:
+                    break
+                try:
+                    await self._save(root)
+                except TaskConflictError:
+                    continue
+                break
+            else:
+                raise TaskConflictError(
+                    f"root loop iteration reservation could not be saved after "
+                    f"{self._max_task_transitions} CAS attempt(s)"
+                )
+
+        loop.current_iteration = next_iteration
+        loop.status = LoopStatus.RUNNING_BODY
+        loop.current_candidate = {}
+        loop.candidate_hash = None
+        loop.post_accept_confirmation_request = None
+        loop.evaluation_id = None
+        loop.evaluator_cursor = 0
+        loop.partial_evaluations = ()
+        loop.pending_external_request = None
+        self._clear_evaluation_claim(loop)
+        loop.updated_at = now
+        loop.iterations = (
+            *loop.iterations,
+            IterationRecord(iteration_number=next_iteration, started_at=now),
+        )
+        return task
+
+    async def _apply_loop_exhaustion(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        reason: str,
+    ) -> None:
+        """把“无法开始下一轮”归约为静态 on_exhausted 策略。
+
+        ``exhaustion_reason`` 与 WAITING_REVIEW 可以同时存在：前者说明预算已经封顶，
+        后者说明仍等待人决定最后 Candidate。这样用户能接受或拒绝，但 REVISE 会在交互
+        callback 中被明确拒绝，不可能借人工路径绕过局部或根预算。
+        """
+
+        loop.exhaustion_reason = reason
+        loop.updated_at = utc_now()
+        step_id = step.id if step is not None else None
+        has_candidate = loop.candidate_revision >= 1 and bool(loop.iterations)
+        if not has_candidate:
+            # 第一个 iteration 尚未开始就被另一个嵌套 Loop 用尽根预算时，没有可供人工
+            # 审核或 ACCEPT_LAST 的对象。此时只能安全失败，不能伪造空 Candidate。
+            await self._fail_exhausted_loop(
+                task,
+                step=step,
+                loop=loop,
+                reason=f"{reason}; no candidate is available",
+            )
+            return
+        if policy.on_exhausted is ExhaustedAction.ACCEPT_LAST:
+            self._accept_last_candidate(task, step=step, loop=loop)
+            return
+        if policy.on_exhausted is ExhaustedAction.FAIL:
+            await self._fail_exhausted_loop(
+                task,
+                step=step,
+                loop=loop,
+                reason=reason,
+            )
+            return
+        if loop.evaluation_id is None:
+            loop.evaluation_id = str(uuid4())
+        context = EvaluationContext(
+            task=task.model_copy(deep=True),
+            step=step.model_copy(deep=True) if step is not None else None,
+            loop=loop.model_copy(deep=True),
+            candidate=deepcopy(loop.current_candidate),
+            candidate_revision=loop.candidate_revision,
+            iteration_feedback=loop.latest_feedback,
+            input_data=deepcopy(task.input_data),
+            dependency_outputs=(
+                self._control.dependency_outputs(task, step)
+                if step is not None
+                else {}
+            ),
+            evaluation_id=loop.evaluation_id,
+        )
+        try:
+            await self._wait_for_human(
+                task,
+                step=step,
+                policy=policy,
+                loop=loop,
+                context=context,
+            )
+        except Exception as exc:
+            await self._fail_exhausted_loop(
+                task,
+                step=step,
+                loop=loop,
+                reason=(
+                    f"{reason}; exhausted-loop HumanEvaluator failed: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            )
+
+    async def _fail_exhausted_loop(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        loop: LoopExecution,
+        reason: str,
+    ) -> None:
+        """将耗尽且不能继续的 Loop 结束为可诊断失败。"""
+
+        now = utc_now()
+        loop.exhaustion_reason = reason
+        loop.status = LoopStatus.EXHAUSTED
+        loop.completed_at = now
+        loop.updated_at = now
+        self._clear_evaluation_claim(loop)
+        loop.pending_external_request = None
+        if loop.iterations:
+            record = loop.iterations[-1]
+            if record.status not in {
+                IterationStatus.ACCEPTED,
+                IterationStatus.FAILED,
+                IterationStatus.CANCELLED,
+            }:
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+        task.error = f"loop exhausted: {reason}"
+        if step is not None:
+            state = task.steps[step.id]
+            state.status = StepStatus.FAILED
+            state.error = task.error
+            state.updated_at = now
+            task.output_data.pop(step.id, None)
+        self._control.cancel_loop_interactions(task, loop.loop_id, reason=reason)
+        self._control.refresh_summary_status(task)
+
+    def _accept_last_candidate(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        loop: LoopExecution,
+    ) -> None:
+        """显式采用预算耗尽时的最后 Candidate，并保留耗尽原因审计。"""
+
+        record = self._current_iteration_record(loop)
+        now = utc_now()
+        loop.accepted_candidate = deepcopy(loop.current_candidate)
+        confirmation = loop.post_accept_confirmation_request
+        if (
+            confirmation is not None
+            and step is not None
+            and task.execution_kind is TaskExecutionKind.WORKFLOW_RUN
+        ):
+            definition = self._definitions.get(
+                task.workflow_namespace,
+                task.task_name,
+                task.definition_version,
+            )
+            if definition.result_step_id == step.id:
+                task.result_confirmation_request = confirmation
+                confirmation = None
+        if confirmation is not None:
+            loop.status = LoopStatus.WAITING_CONFIRMATION
+            record.status = IterationStatus.WAITING_CONFIRMATION
+            if step is None:
+                task.result_confirmation_request = confirmation
+                self._control.replace_workflow_confirmation_interaction(task)
+            else:
+                state = task.steps[step.id]
+                state.status = StepStatus.WAITING_CONFIRMATION
+                state.confirmation_request = confirmation
+                self._control.replace_step_interactions(task, step.id)
+            self._control.refresh_summary_status(task)
+            return
+        self._finish_iteration(record, status=IterationStatus.ACCEPTED, now=now)
+        loop.status = LoopStatus.ACCEPTED
+        loop.completed_at = now
+        loop.updated_at = now
+        if step is None:
+            task.result_data = deepcopy(loop.accepted_candidate)
+            task.result_confirmation_request = None
+        else:
+            state = task.steps[step.id]
+            state.status = StepStatus.COMPLETED
+            state.output = deepcopy(loop.accepted_candidate)
+            state.confirmation_request = None
+            state.updated_at = now
+            task.output_data[step.id] = deepcopy(loop.accepted_candidate)
+        self._control.refresh_summary_status(task)
+
+    async def _ensure_node_iteration(
+        self,
+        task: TaskInstance,
+        step: WorkflowStep,
+    ) -> TaskInstance:
+        """为一个即将执行的 Convergence Node 创建或继续当前 iteration。"""
+
+        policy = step.convergence
+        if policy is None:
+            return task
+        state = task.steps[step.id]
+        if state.loop is None:
+            state.loop = LoopExecution(scope=LoopScope.NODE, step_id=step.id)
+        loop = state.loop
+        if loop.status in {LoopStatus.IDLE, LoopStatus.ITERATING}:
+            task = await self._reserve_iteration(task, loop=loop, policy=policy)
+        if loop.status is not LoopStatus.RUNNING_BODY:
+            raise WorkflowStateError(
+                f"node loop {loop.loop_id} cannot run body from {loop.status.value}"
+            )
+        return task
+
+    def _promote_node_candidate(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep,
+        candidate: dict[str, Any],
+        confirmation_request: Any | None,
+        usage: ExecutionUsage,
+        body_execution_id: str | None = None,
+        child_task_id: str | None = None,
+    ) -> None:
+        """把 Node Body 的返回值提升为尚未提交的 Candidate。
+
+        Candidate 只进入 ``LoopExecution`` 和 ``StepExecution.output``。在 Evaluator 接受
+        前绝不能写入 ``TaskInstance.output_data``，否则下游步骤可能在评价尚未结束时
+        读取并继续执行，之后 ITERATE 已无法收回那些行为。
+        """
+
+        state = task.steps[step.id]
+        loop = state.loop
+        if loop is None or loop.status is not LoopStatus.RUNNING_BODY:
+            raise WorkflowStateError(
+                f"step {step.id} produced a candidate without a running node loop"
+            )
+        record = self._current_iteration_record(loop)
+        if body_execution_id is not None:
+            record.body_execution_id = body_execution_id
+        if child_task_id is not None:
+            record.child_task_id = child_task_id
+        normalized = deepcopy(candidate)
+        candidate_hash = self._candidate_hash(normalized)
+        loop.candidate_revision += 1
+        loop.current_candidate = normalized
+        loop.candidate_hash = candidate_hash
+        loop.post_accept_confirmation_request = confirmation_request
+        loop.status = LoopStatus.CANDIDATE_READY
+        loop.evaluation_id = None
+        loop.evaluator_cursor = 0
+        loop.partial_evaluations = ()
+        loop.pending_external_request = None
+        loop.usage = self._add_usage(loop.usage, usage)
+        loop.updated_at = utc_now()
+        record.candidate_revision = loop.candidate_revision
+        record.candidate = deepcopy(normalized)
+        record.candidate_hash = candidate_hash
+        record.usage = self._add_usage(record.usage, usage)
+        record.status = IterationStatus.CANDIDATE_READY
+        state.status = StepStatus.EVALUATING
+        state.output = deepcopy(normalized)
+        state.input_requests = ()
+        state.confirmation_request = None
+        state.error = None
+        state.updated_at = utc_now()
+        task.output_data.pop(step.id, None)
+
+    def _mark_node_producer_failed(
+        self,
+        task: TaskInstance,
+        *,
+        step_id: str,
+        error: str,
+    ) -> None:
+        """让 Producer 异常直接结束 Node Loop，而不是被误当成质量 ITERATE。"""
+
+        state = task.steps[step_id]
+        loop = state.loop
+        if loop is None or loop.status in {
+            LoopStatus.ACCEPTED,
+            LoopStatus.FAILED,
+            LoopStatus.EXHAUSTED,
+            LoopStatus.CANCELLED,
+        }:
+            return
+        now = utc_now()
+        if loop.iterations:
+            record = self._current_iteration_record(loop)
+            self._finish_iteration(
+                record,
+                status=IterationStatus.FAILED,
+                now=now,
+            )
+        loop.status = LoopStatus.FAILED
+        loop.completed_at = now
+        loop.updated_at = now
+        self._clear_evaluation_claim(loop)
+        loop.pending_external_request = None
+        self._control.cancel_loop_interactions(task, loop.loop_id, reason=error)
+
+    async def _execute_evaluator(
+        self,
+        task: TaskInstance,
+        *,
+        owner_id: str,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+    ) -> tuple[
+        TaskInstance,
+        EvaluationDispatch | Exception,
+        bool,
+        EvaluationLease,
+    ]:
+        """在独立 EvaluationLease 下调用 Registry，并持续续约围栏。"""
+
+        evaluation_id = loop.evaluation_id or str(uuid4())
+        now = utc_now()
+        loop.evaluation_id = evaluation_id
+        loop.status = LoopStatus.EVALUATING
+        loop.evaluation_last_heartbeat_at = now
+        loop.evaluation_lease_expires_at = now + timedelta(
+            seconds=self._execution_policy.lease_seconds
+        )
+        loop.updated_at = now
+        record = self._current_iteration_record(loop)
+        record.status = IterationStatus.EVALUATING
+        if step is not None:
+            task.steps[step.id].status = StepStatus.EVALUATING
+        self._control.refresh_summary_status(task)
+        task = await self._save(task)
+        lease = EvaluationLease(
+            step_id=step.id if step is not None else None,
+            loop_id=loop.loop_id,
+            evaluation_id=evaluation_id,
+            candidate_revision=loop.candidate_revision,
+        )
+        stored_loop = (
+            task.steps[step.id].loop if step is not None else task.workflow_loop
+        )
+        assert stored_loop is not None
+        context = EvaluationContext(
+            task=task.model_copy(deep=True),
+            step=step.model_copy(deep=True) if step is not None else None,
+            loop=stored_loop.model_copy(deep=True),
+            candidate=deepcopy(stored_loop.current_candidate),
+            candidate_revision=stored_loop.candidate_revision,
+            iteration_feedback=stored_loop.latest_feedback,
+            input_data=deepcopy(task.input_data),
+            dependency_outputs=(
+                self._control.dependency_outputs(task, step)
+                if step is not None
+                else {}
+            ),
+            evaluation_id=evaluation_id,
+        )
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        heartbeat_state = _EvaluationHeartbeatState(task=task)
+        stop = asyncio.Event()
+
+        async def heartbeat_loop() -> None:
+            while True:
+                try:
+                    await asyncio.wait_for(
+                        stop.wait(),
+                        timeout=self._execution_policy.heartbeat_interval_seconds,
+                    )
+                    return
+                except TimeoutError:
+                    heartbeat_at = utc_now()
+                    try:
+                        renewal = await self._repository.renew_evaluation_lease(
+                            task.id,
+                            owner_id=owner_id,
+                            task_domain=task.task_domain,
+                            heartbeat=EvaluationLeaseHeartbeat(
+                                step_id=lease.step_id,
+                                loop_id=lease.loop_id,
+                                evaluation_id=lease.evaluation_id,
+                                candidate_revision=lease.candidate_revision,
+                                heartbeat_at=heartbeat_at,
+                                lease_expires_at=heartbeat_at
+                                + timedelta(
+                                    seconds=self._execution_policy.lease_seconds
+                                ),
+                            ),
+                        )
+                    except Exception:
+                        heartbeat_state.lost = True
+                        return
+                    if renewal is None or renewal.renewed_lease != lease:
+                        heartbeat_state.lost = True
+                        return
+                    heartbeat_state.task = renewal.task
+
+        heartbeat_task = asyncio.create_task(heartbeat_loop())
+        try:
+            try:
+                dispatch: EvaluationDispatch | Exception = await registry.evaluate(
+                    policy.evaluator,
+                    context,
+                    cursor=stored_loop.evaluator_cursor,
+                    partial_outcomes=stored_loop.partial_evaluations,
+                )
+            except Exception as exc:
+                dispatch = exc
+        finally:
+            stop.set()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
+        return heartbeat_state.task, dispatch, heartbeat_state.lost, lease
+
+    async def _wait_for_human(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        context: EvaluationContext,
+    ) -> None:
+        """调用明确声明的 HumanEvaluator，并持久化唯一 Review 交互。"""
+
+        if policy.escalation_evaluator is None:
+            raise WorkflowStateError(
+                f"loop {loop.loop_id} has no escalation_evaluator"
+            )
+        registry = self._evaluators.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        dispatch = await registry.evaluate(policy.escalation_evaluator, context)
+        if dispatch.review_request is None:
+            raise WorkflowStateError(
+                "escalation_evaluator must produce a human ReviewRequest"
+            )
+        loop.evaluator_cursor = 0
+        loop.partial_evaluations = ()
+        loop.pending_external_request = None
+        self._clear_evaluation_claim(loop)
+        loop.status = LoopStatus.WAITING_REVIEW
+        loop.updated_at = utc_now()
+        record = self._current_iteration_record(loop)
+        record.status = IterationStatus.WAITING_REVIEW
+        if step is not None:
+            task.steps[step.id].status = StepStatus.WAITING_REVIEW
+        self._control.replace_loop_review_interaction(
+            task,
+            review_request=dispatch.review_request,
+            step_id=step.id if step is not None else None,
+        )
+        self._control.refresh_summary_status(task)
+
+    async def _apply_evaluation_dispatch(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        dispatch: EvaluationDispatch,
+    ) -> None:
+        """把 Registry 三分支结果转换为 Loop 状态或最终评价。"""
+
+        loop.evaluator_cursor = dispatch.next_cursor
+        loop.partial_evaluations = dispatch.partial_outcomes
+        if dispatch.review_request is not None:
+            self._clear_evaluation_claim(loop)
+            loop.status = LoopStatus.WAITING_REVIEW
+            loop.updated_at = utc_now()
+            self._current_iteration_record(loop).status = IterationStatus.WAITING_REVIEW
+            if step is not None:
+                task.steps[step.id].status = StepStatus.WAITING_REVIEW
+            self._control.replace_loop_review_interaction(
+                task,
+                review_request=dispatch.review_request,
+                step_id=step.id if step is not None else None,
+            )
+            self._control.refresh_summary_status(task)
+            return
+        if dispatch.external_request is not None:
+            self._clear_evaluation_claim(loop)
+            loop.pending_external_request = dispatch.external_request
+            loop.status = LoopStatus.WAITING_EXTERNAL_EVALUATION
+            loop.updated_at = utc_now()
+            self._current_iteration_record(
+                loop
+            ).status = IterationStatus.WAITING_EXTERNAL_EVALUATION
+            if step is not None:
+                task.steps[step.id].status = StepStatus.WAITING_EXTERNAL_EVALUATION
+            self._control.refresh_summary_status(task)
+            return
+        outcome = dispatch.outcome
+        if outcome is None:
+            raise WorkflowStateError("evaluator dispatch has no result")
+        if outcome.verdict is EvaluationVerdict.NEEDS_HUMAN:
+            record = self._current_iteration_record(loop)
+            record.evaluation = outcome
+            loop.evaluator_cursor = 0
+            loop.partial_evaluations = ()
+            context = EvaluationContext(
+                task=task.model_copy(deep=True),
+                step=step.model_copy(deep=True) if step is not None else None,
+                loop=loop.model_copy(deep=True),
+                candidate=deepcopy(loop.current_candidate),
+                candidate_revision=loop.candidate_revision,
+                iteration_feedback=loop.latest_feedback,
+                input_data=deepcopy(task.input_data),
+                dependency_outputs=(
+                    self._control.dependency_outputs(task, step)
+                    if step is not None
+                    else {}
+                ),
+                evaluation_id=loop.evaluation_id or outcome.evaluation_id,
+            )
+            await self._wait_for_human(
+                task,
+                step=step,
+                policy=policy,
+                loop=loop,
+                context=context,
+            )
+            return
+        self._reduce_final_outcome(
+            task=task,
+            step=step,
+            policy=policy,
+            loop=loop,
+            outcome=outcome,
+        )
+
+    async def _apply_evaluator_error(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+        error: BaseException,
+    ) -> None:
+        """按静态策略处理 Evaluator 异常；不会重新执行 Evaluator。"""
+
+        self._clear_evaluation_claim(loop)
+        if policy.on_evaluator_error is EvaluatorErrorAction.NEEDS_HUMAN:
+            if loop.evaluation_id is None:
+                loop.evaluation_id = str(uuid4())
+            context = EvaluationContext(
+                task=task.model_copy(deep=True),
+                step=step.model_copy(deep=True) if step is not None else None,
+                loop=loop.model_copy(deep=True),
+                candidate=deepcopy(loop.current_candidate),
+                candidate_revision=loop.candidate_revision,
+                iteration_feedback=loop.latest_feedback,
+                input_data=deepcopy(task.input_data),
+                dependency_outputs=(
+                    self._control.dependency_outputs(task, step)
+                    if step is not None
+                    else {}
+                ),
+                evaluation_id=loop.evaluation_id,
+            )
+            try:
+                await self._wait_for_human(
+                    task,
+                    step=step,
+                    policy=policy,
+                    loop=loop,
+                    context=context,
+                )
+            except Exception as escalation_error:
+                error = escalation_error
+            else:
+                return
+        now = utc_now()
+        record = self._current_iteration_record(loop)
+        self._finish_iteration(record, status=IterationStatus.FAILED, now=now)
+        loop.status = LoopStatus.FAILED
+        loop.completed_at = now
+        loop.updated_at = now
+        task.error = f"evaluator failed: {type(error).__name__}: {error}"
+        if step is not None:
+            state = task.steps[step.id]
+            state.status = StepStatus.FAILED
+            state.error = task.error
+            state.updated_at = now
+        self._control.refresh_summary_status(task)
+
+    async def _advance_one_evaluation(
+        self,
+        task: TaskInstance,
+        *,
+        owner_id: str,
+        step: WorkflowStep | None,
+        policy: ConvergencePolicy,
+        loop: LoopExecution,
+    ) -> TaskInstance:
+        """认领并完成一次当前 Candidate 的评价提交。"""
+
+        now = utc_now()
+        if loop.status is LoopStatus.EVALUATING:
+            expiry = loop.evaluation_lease_expires_at
+            if expiry is not None and expiry > now:
+                # 另一个 worker 仍持有租约，本次只观察，不重放 Evaluator。
+                return task
+            await self._apply_evaluator_error(
+                task,
+                step=step,
+                policy=policy,
+                loop=loop,
+                error=WorkflowStateError("evaluation lease expired before recovery"),
+            )
+            return await self._save(task)
+        if loop.status is not LoopStatus.CANDIDATE_READY:
+            return task
+        task, dispatch, lost, lease = await self._execute_evaluator(
+            task,
+            owner_id=owner_id,
+            step=step,
+            policy=policy,
+            loop=loop,
+        )
+        if lost:
+            current = await self._repository.get(
+                task.id,
+                owner_id=owner_id,
+                task_domain=task.task_domain,
+            )
+            return current or task
+        stored_loop = (
+            task.steps[step.id].loop if step is not None else task.workflow_loop
+        )
+        if stored_loop is None:
+            raise WorkflowStateError("evaluation result has no active loop")
+        if isinstance(dispatch, Exception):
+            evaluation_error: BaseException = dispatch
+            accounting_errors: list[BaseException] = []
+            if isinstance(dispatch, CompositeEvaluatorExecutionError):
+                # Registry 在同一次 Composite 调用中可能先完成若干子评价，再在后续子项
+                # 失败。先把新增前缀按正常结果计量并保存在 Loop 中，再处理真正 cause；
+                # 这样 on_evaluator_error 转人工或失败都不会让已发生的模型消耗消失。
+                try:
+                    task = await self._account_evaluation_outcomes(
+                        task,
+                        step=step,
+                        loop=stored_loop,
+                        outcomes=self._new_composite_outcomes(
+                            loop=stored_loop,
+                            completed=dispatch.partial_outcomes,
+                        ),
+                        source="composite evaluator partial outcomes before failure",
+                    )
+                except Exception as partial_usage_error:
+                    accounting_errors.append(partial_usage_error)
+                stored_loop.partial_evaluations = dispatch.partial_outcomes
+                stored_loop.evaluator_cursor = len(dispatch.partial_outcomes)
+                evaluation_error = dispatch.cause
+            try:
+                task = await self._account_evaluator_error_usage(
+                    task,
+                    step=step,
+                    loop=stored_loop,
+                    error=evaluation_error,
+                )
+            except Exception as usage_error:
+                # 用量报告不完整本身就是 Evaluator 执行契约错误。已知的 token/cost 已由
+                # 计量方法先保存到当前快照，下面再按静态 on_evaluator_error 归约。
+                accounting_errors.append(usage_error)
+            if accounting_errors:
+                details = "; ".join(
+                    f"{type(item).__name__}: {item}" for item in accounting_errors
+                )
+                evaluation_error = WorkflowStateError(
+                    f"{type(evaluation_error).__name__}: {evaluation_error}; "
+                    f"usage accounting: {details}"
+                )
+            await self._apply_evaluator_error(
+                task,
+                step=step,
+                policy=policy,
+                loop=stored_loop,
+                error=evaluation_error,
+            )
+        else:
+            try:
+                task = await self._account_evaluation_outcomes(
+                    task,
+                    step=step,
+                    loop=stored_loop,
+                    outcomes=self._new_dispatch_outcomes(
+                        task,
+                        policy=policy,
+                        loop=stored_loop,
+                        dispatch=dispatch,
+                    ),
+                    source="evaluator dispatch",
+                )
+            except Exception as usage_error:
+                await self._apply_evaluator_error(
+                    task,
+                    step=step,
+                    policy=policy,
+                    loop=stored_loop,
+                    error=usage_error,
+                )
+            else:
+                await self._apply_evaluation_dispatch(
+                    task,
+                    step=step,
+                    policy=policy,
+                    loop=stored_loop,
+                    dispatch=dispatch,
+                )
+        task.updated_at = utc_now()
+        committed = await self._repository.commit_evaluation_outcome(
+            task,
+            lease=lease,
+        )
+        if committed is None:
+            current = await self._repository.get(
+                task.id,
+                owner_id=owner_id,
+                task_domain=task.task_domain,
+            )
+            return current or task
+        return committed
+
+    async def _advance_supervisor(
+        self,
+        task: TaskInstance,
+        *,
+        owner_id: str,
+        interaction_responses: dict[str, WorkflowInteractionResponse] | None,
+    ) -> _AdvanceOutcome:
+        """推进一个逻辑 WorkflowSupervisor，而不是在它身上执行 DAG。
+
+        每个 iteration 都创建独立 ``WORKFLOW_RUN``。旧 Run 的步骤、消息和副作用记录
+        保持原样；Supervisor 只保存正式 Candidate、评价与最终 ``result_data``。若把
+        Supervisor 当普通 Task 清空 ``steps`` 重跑，历史轮次会消失，恢复时也无法判断
+        哪个 Run 对应当前 Candidate。
+        """
+
+        definition = self._definitions.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
+        policy = definition.convergence
+        loop = task.workflow_loop
+        if policy is None or loop is None:
+            raise WorkflowStateError(
+                "convergence supervisor has no workflow convergence definition"
+            )
+        if interaction_responses:
+            trusted_parent_metadata = self._tree.trusted_parent_metadata(task)
+            applied = self._apply_interaction_responses(task, interaction_responses)
+            if not applied:
+                self._control.refresh_summary_status(task)
+                return _AdvanceOutcome(task)
+            task.input_data = self._tree.normalize_task_input(
+                definition,
+                task.input_data,
+                trusted_parent_metadata=trusted_parent_metadata,
+            )
+            loop = task.workflow_loop
+            assert loop is not None
+        self._control.refresh_summary_status(task)
+        if task.status.terminal:
+            stored = await self._save(task)
+            if stored.status is TaskStatus.FAILED:
+                return _AdvanceOutcome(
+                    await self._fail_and_cancel_descendants(stored)
+                )
+            return _AdvanceOutcome(stored)
+        if loop.status in {
+            LoopStatus.WAITING_REVIEW,
+            LoopStatus.WAITING_EXTERNAL_EVALUATION,
+            LoopStatus.WAITING_CONFIRMATION,
+        }:
+            # 有新交互时，callback 可能已经把 WAITING 状态改成 ITERATING/ACCEPTED；只有
+            # 仍然等待时才保存并返回，不会在没有回答的情况下重新调用 Evaluator。
+            return _AdvanceOutcome(
+                await self._save(task) if interaction_responses else task
+            )
+        if loop.status in {LoopStatus.CANDIDATE_READY, LoopStatus.EVALUATING}:
+            task = await self._advance_one_evaluation(
+                task,
+                owner_id=owner_id,
+                step=None,
+                policy=policy,
+                loop=loop,
+            )
+            loop = task.workflow_loop
+            assert loop is not None
+            if task.status is TaskStatus.FAILED:
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
+            if loop.status in {
+                LoopStatus.ACCEPTED,
+                LoopStatus.WAITING_REVIEW,
+                LoopStatus.WAITING_EXTERNAL_EVALUATION,
+                LoopStatus.WAITING_CONFIRMATION,
+                LoopStatus.EVALUATING,
+            }:
+                return _AdvanceOutcome(task)
+
+        if loop.status is LoopStatus.RUNNING_BODY:
+            record = self._current_iteration_record(loop)
+            if record.child_task_id is None:
+                raise WorkflowStateError(
+                    f"workflow loop {loop.loop_id} has no current WORKFLOW_RUN"
+                )
+            run = await self._repository.get(
+                record.child_task_id,
+                owner_id=task.owner_id,
+                task_domain=task.task_domain,
+            )
+            if run is None:
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = (
+                    "workflow run is unavailable: " f"{record.child_task_id}"
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(
+                    await self._fail_and_cancel_descendants(stored)
+                )
+            if (
+                run.execution_kind is not TaskExecutionKind.WORKFLOW_RUN
+                or run.supervisor_task_id != task.id
+                or run.workflow_iteration != record.iteration_number
+                or run.id != record.child_task_id
+            ):
+                # Repository 的唯一索引阻止正常创建路径产生错配；Engine 仍在每次恢复时
+                # 复核，防止损坏快照把另一轮或另一 Supervisor 的结果冒充当前 Candidate。
+                raise WorkflowStateError(
+                    "workflow run identity does not match the active iteration record"
+                )
+            if not run.status.terminal:
+                # 恢复时只有 READY/BLOCKED Run 需要重新加入执行队列。已经等待 Input、
+                # child、确认或有效 lease 的 Run 必须保持稳定；若仍反复让 Supervisor 与
+                # Run 互相入队，会在没有任何状态变化时耗尽 max_task_transitions。
+                runnable = run.status in {TaskStatus.READY, TaskStatus.BLOCKED}
+                return _AdvanceOutcome(task, (run.id,) if runnable else ())
+            if run.status is not TaskStatus.COMPLETED:
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = (
+                    f"workflow run {run.id} ended as {run.status.value}: "
+                    f"{run.error or 'producer did not complete'}"
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(
+                    await self._fail_and_cancel_descendants(stored)
+                )
+            assert definition.result_step_id is not None
+            try:
+                if definition.result_step_id not in run.output_data:
+                    raise WorkflowStateError(
+                        "workflow run did not produce result_step_id output"
+                    )
+                candidate = definition.normalize_result(
+                    run.output_data[definition.result_step_id]
+                )
+            except Exception as exc:
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = (
+                    "workflow result contract failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(
+                    await self._fail_and_cancel_descendants(stored)
+                )
+            # WORKFLOW_RUN 内的普通 Step、Node Loop 和业务 Subworkflow 已分别把真实
+            # 模型调用计入根预算。Supervisor 此处只把这一轮 Producer 的确定性总量加入
+            # 自己的局部 Loop，供 max_model_tokens/max_cost 决定能否开启下一轮；不能再
+            # 写根预算，否则同一批调用会被计算两次。
+            run_usage = await self._task_execution_usage(run)
+            record.usage = self._add_usage(record.usage, run_usage)
+            loop.usage = self._add_usage(loop.usage, run_usage)
+            candidate_hash = self._candidate_hash(candidate)
+            loop.candidate_revision += 1
+            loop.current_candidate = deepcopy(candidate)
+            loop.candidate_hash = candidate_hash
+            loop.post_accept_confirmation_request = run.result_confirmation_request
+            loop.status = LoopStatus.CANDIDATE_READY
+            loop.evaluation_id = None
+            loop.evaluator_cursor = 0
+            loop.partial_evaluations = ()
+            loop.pending_external_request = None
+            loop.updated_at = utc_now()
+            record.candidate_revision = loop.candidate_revision
+            record.candidate = deepcopy(candidate)
+            record.candidate_hash = candidate_hash
+            record.status = IterationStatus.CANDIDATE_READY
+            task = await self._save(task)
+            loop = task.workflow_loop
+            assert loop is not None
+            task = await self._advance_one_evaluation(
+                task,
+                owner_id=owner_id,
+                step=None,
+                policy=policy,
+                loop=loop,
+            )
+            loop = task.workflow_loop
+            assert loop is not None
+            if task.status is TaskStatus.FAILED:
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
+            if loop.status is not LoopStatus.ITERATING:
+                return _AdvanceOutcome(task)
+
+        if loop.status not in {LoopStatus.IDLE, LoopStatus.ITERATING}:
+            return _AdvanceOutcome(task)
+        try:
+            task = await self._reserve_iteration(task, loop=loop, policy=policy)
+        except _LoopBudgetExhausted as exc:
+            await self._apply_loop_exhaustion(
+                task,
+                step=None,
+                policy=policy,
+                loop=loop,
+                reason=str(exc),
+            )
+            stored = await self._save(task)
+            if stored.status is TaskStatus.FAILED:
+                return _AdvanceOutcome(
+                    await self._fail_and_cancel_descendants(stored)
+                )
+            return _AdvanceOutcome(stored)
+        loop = task.workflow_loop
+        assert loop is not None
+        # Supervisor 若本身是 Subworkflow child，input_data 中含可信父谱系。WORKFLOW_RUN
+        # 不是那条业务父子边，必须只复制业务字段；否则 trusted_parent_metadata 会把它
+        # 当成伪造 parent 的根任务并拒绝后续 Input。
+        run_input = deepcopy(task.input_data)
+        run_input.pop("__workflow_parent__", None)
+        run = TaskInstance.from_definition(
+            definition,
+            task_domain=task.task_domain,
+            owner_id=task.owner_id,
+            subject_id=task.subject_id,
+            thread_id=task.thread_id,
+            root_task_id=task.root_task_id,
+            depth=task.depth,
+            input_data=run_input,
+            execution_kind=TaskExecutionKind.WORKFLOW_RUN,
+            supervisor_task_id=task.id,
+            workflow_iteration=loop.current_iteration,
+            # Feedback 始终保存在 Supervisor 的 LoopExecution；这里仅决定新 Run 的
+            # Producer 是否可见。关闭后不把 feedback 复制进 WORKFLOW_RUN，Run 内普通
+            # Handler、WorkflowAgent、Router 和 Subworkflow handoff 就都不会收到外层
+            # 修改原因，但 Supervisor 后续评价和审计仍使用原始持久化记录。
+            workflow_feedback=(
+                loop.latest_feedback if policy.pass_feedback_to_producer else None
+            ),
+        )
+        record = self._current_iteration_record(loop)
+        record.child_task_id = run.id
+        loop.status = LoopStatus.RUNNING_BODY
+        loop.updated_at = utc_now()
+        self._control.refresh_summary_status(task)
+        task.updated_at = utc_now()
+        task, stored_run = await self._repository.attach_workflow_run(
+            task,
+            expected_revision=task.revision,
+            run=run,
+        )
+        return _AdvanceOutcome(task, (stored_run.id,))
+
+    async def _advance_node_evaluations(
+        self,
+        task: TaskInstance,
+        *,
+        owner_id: str,
+        definition: TaskDefinition,
+    ) -> TaskInstance:
+        """提升已完成 child Candidate，并推进当前任务中待评价的 Node Loop。"""
+
+        for step in definition.steps:
+            policy = step.convergence
+            if policy is None:
+                continue
+            state = task.steps[step.id]
+            loop = state.loop
+            if (
+                loop is not None
+                and loop.status is LoopStatus.RUNNING_BODY
+                and state.status is StepStatus.WAITING_CHILD
+                and state.child_task_status is TaskStatus.COMPLETED
+                and state.child_task_id is not None
+            ):
+                child = await self._repository.get(
+                    state.child_task_id,
+                    owner_id=task.owner_id,
+                    task_domain=task.task_domain,
+                )
+                if child is None or child.status is not TaskStatus.COMPLETED:
+                    raise WorkflowStateError(
+                        f"node loop child is not available for usage aggregation: "
+                        f"{state.child_task_id}"
+                    )
+                # Subworkflow 内部已经逐次写过根预算；这里只把 child 的实际总量并入
+                # 当前 Node Loop 的局部预算。每个历史 child 只会在所属 iteration 从
+                # WAITING_CHILD 提升一次，因此不会因后续 reconcile 重复累计。
+                child_usage = await self._task_execution_usage(child)
+                self._promote_node_candidate(
+                    task,
+                    step=step,
+                    candidate=state.output,
+                    confirmation_request=None,
+                    usage=child_usage,
+                    child_task_id=state.child_task_id,
+                )
+            loop = state.loop
+            if loop is None or loop.status not in {
+                LoopStatus.CANDIDATE_READY,
+                LoopStatus.EVALUATING,
+            }:
+                continue
+            task = await self._advance_one_evaluation(
+                task,
+                owner_id=owner_id,
+                step=step,
+                policy=policy,
+                loop=loop,
+            )
+            if task.status is TaskStatus.FAILED:
+                return task
+        return task
+
     async def _advance_one(
         self,
         task_id: str,
@@ -927,6 +3576,13 @@ class WorkflowEngine:
         """推进单个任务；由外层队列负责推进新建子任务和回写父任务。"""
 
         task = await self._load_required(task_id, owner_id, task_domain)
+        # 终态、暂停和 Supervisor 分支都可能需要定义来校验 Loop 或回写 child；因此
+        # 必须在这些分支之前按任务冻结版本解析，不能只在普通 DAG 路径中读取。
+        definition = self._definitions.get(
+            task.workflow_namespace,
+            task.task_name,
+            task.definition_version,
+        )
         if task.status.terminal:
             if interaction_responses:
                 # `respond_to_interaction()` 的预检查与这里的第二次读取之间，另一个调用
@@ -962,7 +3618,7 @@ class WorkflowEngine:
             # 父任务仍保持 SUSPENDED，等待显式 resume。例外是 child 失败或直接
             # 取消；此时“必要子任务失败”优先于暂停，父步骤和父任务必须失败。
             before = task.model_copy(deep=True)
-            await self._tree.reconcile_children(task)
+            await self._tree.reconcile_children(task, definition)
             self._control.refresh_summary_status(task)
             if task.status is TaskStatus.FAILED:
                 return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
@@ -976,11 +3632,12 @@ class WorkflowEngine:
         # 任务始终按创建时冻结的定义版本恢复。必须在任何状态写回前解析定义，
         # 这样 RUNNING 步骤的超时回收会使用该次执行实际声明的时限，而不会受
         # 后续发布的同名定义影响。
-        definition = self._definitions.get(
-            task.workflow_namespace,
-            task.task_name,
-            task.definition_version,
-        )
+        if task.execution_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR:
+            return await self._advance_supervisor(
+                task,
+                owner_id=owner_id,
+                interaction_responses=interaction_responses,
+            )
         # 一个任务从创建到恢复始终解析同一个 WorkflowAgent。该 Agent 内封装的模型、
         # Prompt、历史消息和 Tool scope 都以 definition key 隔离，父子任务不会共享。
         agent = self._agents.get(
@@ -1024,10 +3681,30 @@ class WorkflowEngine:
                 trusted_parent_metadata=trusted_parent_metadata,
             )
 
-        await self._tree.reconcile_children(task)
+        await self._tree.reconcile_children(task, definition)
         self._control.refresh_summary_status(task)
         if task.status is TaskStatus.FAILED:
             return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
+
+        task = await self._advance_node_evaluations(
+            task,
+            owner_id=owner_id,
+            definition=definition,
+        )
+        self._control.refresh_summary_status(task)
+        if task.status is TaskStatus.FAILED:
+            return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
+        if task.status in {
+            TaskStatus.EVALUATING,
+            TaskStatus.WAITING_EXTERNAL_EVALUATION,
+            TaskStatus.WAITING_REVIEW,
+            TaskStatus.WAITING_CONFIRMATION,
+        }:
+            return _AdvanceOutcome(task)
+        if task.status is TaskStatus.COMPLETED:
+            # `_advance_one_evaluation()` 已经通过 EvaluationLease 提交了接受结果；这里
+            # 不能再普通 save，否则会制造一次没有业务变化的 revision。
+            return _AdvanceOutcome(task)
 
         # 第一条 CAS 边界在任一外部 Handler 或子任务创建前发生。
         task.status = TaskStatus.RUNNING
@@ -1044,6 +3721,57 @@ class WorkflowEngine:
             if not ready:
                 wave_budget_exhausted = False
                 break
+
+            # Node Convergence 的 iteration 必须在 Router Agent、Subworkflow handoff
+            # Agent 或 Handler 接触模型/外部系统之前持久化。Input 与 Selection 等待只会
+            # 继续这同一轮，因此恢复后不会重复占用根预算。
+            started_node_iteration = False
+            exhausted_node_iteration = False
+            for step in ready:
+                if step.convergence is None:
+                    continue
+                loop = task.steps[step.id].loop
+                if loop is None or loop.status in {
+                    LoopStatus.IDLE,
+                    LoopStatus.ITERATING,
+                }:
+                    try:
+                        task = await self._ensure_node_iteration(task, step)
+                    except _LoopBudgetExhausted as exc:
+                        active_loop = task.steps[step.id].loop
+                        if active_loop is None:
+                            # `_ensure_node_iteration()` 在检查预算前会建立 LoopExecution；
+                            # 缺失表示快照在同一调用中被异常篡改，不能伪造耗尽状态。
+                            raise WorkflowStateError(
+                                f"step {step.id} lost its loop during budget handling"
+                            ) from exc
+                        await self._apply_loop_exhaustion(
+                            task,
+                            step=step,
+                            policy=step.convergence,
+                            loop=active_loop,
+                            reason=str(exc),
+                        )
+                        exhausted_node_iteration = True
+                        break
+                    started_node_iteration = True
+            if started_node_iteration or exhausted_node_iteration:
+                self._control.refresh_summary_status(task)
+                task = await self._save(task)
+            if exhausted_node_iteration:
+                if task.status is TaskStatus.FAILED:
+                    return _AdvanceOutcome(
+                        await self._fail_and_cancel_descendants(task),
+                        tuple(created_child_ids),
+                    )
+                if task.status in {
+                    TaskStatus.WAITING_REVIEW,
+                    TaskStatus.WAITING_CONFIRMATION,
+                }:
+                    return _AdvanceOutcome(task, tuple(created_child_ids))
+                # ACCEPT_LAST 可能已经完成当前 Node 并解锁下游。重新计算 ready，不能
+                # 继续使用耗尽前保存的列表再次执行同一节点。
+                continue
 
             skill_steps: list[tuple[WorkflowStep, WorkflowStep]] = [
                 (step, step) for step in ready if step.kind is WorkflowStepKind.SKILL
@@ -1077,12 +3805,33 @@ class WorkflowEngine:
                         # 从未直接获得选择分支或调用其它 workflow 的权限。
                         state.agent_decision = decision
                         task.agent_messages = (*task.agent_messages, *messages)
+                        agent_usage = self._record_agent_message_usage(state, messages)
+                        task = await self._account_producer_usage(
+                            task,
+                            step=step,
+                            usage=agent_usage,
+                            source=f"router agent for step {step.id}",
+                            managed_model_call=True,
+                        )
                         candidate = await router.resolve(
                             task,
                             step,
                             suggestion=suggestion,
                         )
                 except Exception as exc:
+                    try:
+                        task = await self._account_failed_producer_usage(
+                            task,
+                            step=step,
+                            state=state,
+                            error=exc,
+                            source=f"failed router agent for step {step.id}",
+                        )
+                    except Exception as usage_error:
+                        exc = WorkflowStateError(
+                            f"{type(exc).__name__}: {exc}; usage accounting: "
+                            f"{type(usage_error).__name__}: {usage_error}"
+                        )
                     _log_step_failure(
                         task=task,
                         step=step,
@@ -1092,6 +3841,11 @@ class WorkflowEngine:
                     )
                     state.status = StepStatus.FAILED
                     state.error = f"{type(exc).__name__}: {exc}"
+                    self._mark_node_producer_failed(
+                        task,
+                        step_id=step.id,
+                        error=state.error,
+                    )
                     state.updated_at = utc_now()
                     task.error = f"router {step.id} failed: {exc}"
                     self._control.refresh_summary_status(task)
@@ -1130,6 +3884,7 @@ class WorkflowEngine:
                 idempotency_key = workflow_step_idempotency_key(
                     task_id=task.id,
                     step_id=state_step.id,
+                    iteration_number=self._step_iteration_number(state),
                 )
                 if (
                     state.idempotency_key is not None
@@ -1160,21 +3915,30 @@ class WorkflowEngine:
             for (state_step, invoked_step), lease in zip(
                 skill_steps, leases, strict=True
             ):
+                state = task.steps[state_step.id]
                 skill_definition = agent.skill_definition(
                     invoked_step.skill or "",
                     invoked_step.skill_version,
                 )
                 contexts.append(
                     SkillExecutionContext(
-                        task=task.model_copy(deep=True),
+                        # Handler 能读取完整 task 快照，因此这里与显式
+                        # iteration_feedback 使用同一策略。Node 关闭反馈投影时，辅助方法
+                        # 只从这份深拷贝删除局部评价文字，不改持久化 task。
+                        task=self._producer_task_snapshot(task, state_step),
                         step=invoked_step,
                         input_data=deepcopy(task.input_data),
                         dependency_outputs=self._control.dependency_outputs(
                             task, state_step
                         ),
-                        # revise 产生的修改意见只注入固定反馈目标。该字段不进入业务
-                        # input_data，也不会让 Handler 或 LLM 动态选择下一步骤。
-                        revision_feedback=state.revision_feedback,
+                        # 每层 ConvergencePolicy 只控制自己产生的反馈。局部 Node 关闭时
+                        # 仍允许回退到外层已经获准写入 WORKFLOW_RUN 的 workflow_feedback；
+                        # Input 回答后继续当前 iteration，仍采用同一投影结果。
+                        iteration_feedback=self._producer_iteration_feedback(
+                            task,
+                            state_step,
+                        ),
+                        iteration_number=self._step_iteration_number(state),
                         execution_id=lease.execution_id,
                         idempotency_key=task.steps[state_step.id].idempotency_key or "",
                         effect_ledger=SkillEffectLedger(
@@ -1182,6 +3946,7 @@ class WorkflowEngine:
                             owner_id=owner_id,
                             task_id=task.id,
                             step_id=state_step.id,
+                            iteration_number=self._step_iteration_number(state),
                             execution_id=lease.execution_id,
                             side_effect=skill_definition.side_effect,
                         ),
@@ -1189,8 +3954,10 @@ class WorkflowEngine:
                 )
 
             children: list[TaskInstance] = []
+            active_subworkflow_step: WorkflowStep | None = None
             try:
                 for step, target in subworkflow_steps:
+                    active_subworkflow_step = step
                     state = task.steps[step.id]
                     child_definition = self._definitions.get(
                         target.workflow_namespace,
@@ -1205,6 +3972,14 @@ class WorkflowEngine:
                     )
                     state.agent_decision = decision
                     task.agent_messages = (*task.agent_messages, *messages)
+                    agent_usage = self._record_agent_message_usage(state, messages)
+                    task = await self._account_producer_usage(
+                        task,
+                        step=step,
+                        usage=agent_usage,
+                        source=f"subworkflow agent for step {step.id}",
+                        managed_model_call=True,
+                    )
                     attempted.add(step.id)
                     if decision.action is not StepAgentAction.EXECUTE:
                         self._control.cancel_step_interactions(
@@ -1229,6 +4004,11 @@ class WorkflowEngine:
                         step,
                         subworkflow=target,
                         input_data=decision.input_data,
+                        parent_iteration=(
+                            state.loop.current_iteration
+                            if state.loop is not None
+                            else None
+                        ),
                     )
                     self._control.cancel_step_interactions(
                         task, state, reason="step started a child workflow"
@@ -1242,8 +4022,30 @@ class WorkflowEngine:
                     state.input_requests = ()
                     state.confirmation_request = None
                     state.error = None
+                    if state.loop is not None:
+                        self._current_iteration_record(
+                            state.loop
+                        ).child_task_id = child.id
                     children.append(child)
             except Exception as exc:
+                if active_subworkflow_step is not None:
+                    failed_state = task.steps[active_subworkflow_step.id]
+                    try:
+                        task = await self._account_failed_producer_usage(
+                            task,
+                            step=active_subworkflow_step,
+                            state=failed_state,
+                            error=exc,
+                            source=(
+                                "failed subworkflow agent for step "
+                                f"{active_subworkflow_step.id}"
+                            ),
+                        )
+                    except Exception as usage_error:
+                        exc = WorkflowStateError(
+                            f"{type(exc).__name__}: {exc}; usage accounting: "
+                            f"{type(usage_error).__name__}: {usage_error}"
+                        )
                 # child handoff 的模型错误、Schema 拒绝或深度保护都属于本节点的
                 # 受控执行失败；不启动同波尚未调用的 Skill，避免在已知无法完成的父
                 # 任务下继续产生无必要的外部副作用。
@@ -1262,6 +4064,11 @@ class WorkflowEngine:
                         )
                         state.status = StepStatus.FAILED
                         state.error = str(exc)
+                        self._mark_node_producer_failed(
+                            task,
+                            step_id=step.id,
+                            error=state.error,
+                        )
                         state.updated_at = utc_now()
                 task.error = str(exc)
                 self._control.refresh_summary_status(task)
@@ -1319,6 +4126,20 @@ class WorkflowEngine:
                 state.updated_at = utc_now()
                 self._clear_execution_lease(state)
                 if isinstance(result, BaseException):
+                    failure_error = result
+                    try:
+                        task = await self._account_failed_producer_usage(
+                            task,
+                            step=step,
+                            state=state,
+                            error=failure_error,
+                            source=f"failed producer for step {step.id}",
+                        )
+                    except Exception as usage_error:
+                        failure_error = WorkflowStateError(
+                            f"{type(result).__name__}: {result}; usage accounting: "
+                            f"{type(usage_error).__name__}: {usage_error}"
+                        )
                     await self._mark_execution_effects_unknown(
                         task,
                         owner_id=owner_id,
@@ -1328,22 +4149,31 @@ class WorkflowEngine:
                                 execution_id=execution_id or "",
                             ),
                         ),
-                        reason=f"{type(result).__name__}: {result}",
+                        reason=(
+                            f"{type(failure_error).__name__}: {failure_error}"
+                        ),
                     )
                     _log_step_failure(
                         task=task,
                         step=invoked_step,
                         state_step_id=step.id,
                         stage="skill_execution",
-                        error=result,
+                        error=failure_error,
                         execution_id=execution_id,
                     )
                     self._control.cancel_step_interactions(
                         task, state, reason="skill execution failed"
                     )
                     state.status = StepStatus.FAILED
-                    state.error = f"{type(result).__name__}: {result}"
-                    task.error = f"step {step.id} failed: {result}"
+                    state.error = (
+                        f"{type(failure_error).__name__}: {failure_error}"
+                    )
+                    self._mark_node_producer_failed(
+                        task,
+                        step_id=step.id,
+                        error=state.error,
+                    )
+                    task.error = f"step {step.id} failed: {failure_error}"
                     continue
                 # `WorkflowStepExecution` 是可替换执行器与 Engine 之间的提交协议。
                 # Engine 必须根据版本化 `agent_mode` 独立复核形状：LLM 节点必须有
@@ -1371,6 +4201,34 @@ class WorkflowEngine:
                             f"unsupported workflow step agent mode: "
                             f"{invoked_step.agent_mode!r}"
                         )
+                    execution_usage = self._workflow_step_usage(result)
+                    managed_model_call = (
+                        invoked_step.agent_mode is StepAgentMode.REQUIRED
+                        or self._usage_declares_model_call(result.result.usage)
+                    )
+                    # 执行器已经返回一份形状合法的结果，模型/Handler 调用也已经真实
+                    # 发生。先把消息和已知用量写入当前快照，再检查预算报告完整性；即使
+                    # reported 标记缺失导致下面失败，审计与局部 Loop 也不能把消耗抹掉。
+                    state.agent_decision = result.decision
+                    task.agent_messages = (*task.agent_messages, *result.messages)
+                    state.usage = self._add_usage(state.usage, execution_usage)
+                    if state.loop is not None:
+                        record = self._current_iteration_record(state.loop)
+                        record.usage = self._add_usage(
+                            record.usage,
+                            execution_usage,
+                        )
+                        state.loop.usage = self._add_usage(
+                            state.loop.usage,
+                            execution_usage,
+                        )
+                    task = await self._account_producer_usage(
+                        task,
+                        step=step,
+                        usage=execution_usage,
+                        source=f"producer for step {step.id}",
+                        managed_model_call=managed_model_call,
+                    )
                 except Exception as exc:
                     _log_step_failure(
                         task=task,
@@ -1387,6 +4245,11 @@ class WorkflowEngine:
                     )
                     state.status = StepStatus.FAILED
                     state.error = f"{type(exc).__name__}: {exc}"
+                    self._mark_node_producer_failed(
+                        task,
+                        step_id=step.id,
+                        error=state.error,
+                    )
                     task.error = (
                         f"step {step.id} execution contract was rejected: {exc}"
                     )
@@ -1395,8 +4258,9 @@ class WorkflowEngine:
                 # child.agent_messages，父步骤只在完成时接收 child 的结构化 output。
                 # 直接节点的 messages 已被上面的契约检查限制为空，因此不会制造一条
                 # 看似经过 LLM 的虚假审计历史。
-                state.agent_decision = result.decision
-                task.agent_messages = (*task.agent_messages, *result.messages)
+                # StepExecution.usage 是 Workflow Run 完成后确定性汇总 Producer 用量的
+                # 来源，也记录 Input continuation 之前已经发生的模型调用。该字段由核心
+                # Model 与本 Engine 同一断代契约提供，不读取旧快照。
                 if (
                     result.decision is not None
                     and result.decision.action is StepAgentAction.SKIP
@@ -1427,6 +4291,11 @@ class WorkflowEngine:
                         state.error = (
                             f"required workflow step {step.id!r} cannot be skipped"
                         )
+                        self._mark_node_producer_failed(
+                            task,
+                            step_id=step.id,
+                            error=state.error,
+                        )
                         task.error = f"step {step.id} failed: {state.error}"
                         continue
                     self._control.cancel_step_interactions(
@@ -1439,59 +4308,76 @@ class WorkflowEngine:
                     state.error = None
                     state.input_requests = ()
                     state.confirmation_request = None
-                    state.review_request = None
+                    if state.loop is not None:
+                        record = self._current_iteration_record(state.loop)
+                        self._finish_iteration(
+                            record,
+                            status=IterationStatus.CANCELLED,
+                        )
+                        state.loop.status = LoopStatus.CANCELLED
+                        state.loop.completed_at = utc_now()
+                        state.loop.updated_at = utc_now()
                     # SKIPPED 表示 Handler 从未运行，不得在任务级输出中留下一个看似
                     # 成功的空对象。下游通过 dependency_statuses 和 StepExecution.status
                     # 明确区分“已执行但输出为空”与“未执行”。
                     task.output_data.pop(step.id, None)
                     continue
-                state.output = deepcopy(result.result.output)
                 state.error = None
-                if result.result.input_requests:
+                if isinstance(result.result, SkillNeedsInput):
+                    # Input 只暂停当前 iteration，不会增加 current_iteration，也不清除
+                    # RouterDecision/IterationFeedback。continuation_state 保存 Handler 已经
+                    # 完成的局部工作，下一次只需补充缺失信息。
                     state.status = StepStatus.WAITING_INPUT
-                    state.input_requests = result.result.input_requests
+                    state.input_requests = result.result.requests
                     state.confirmation_request = None
-                    state.review_request = None
+                    state.output = deepcopy(result.result.continuation_state)
+                    task.output_data.pop(step.id, None)
                     self._control.replace_step_interactions(task, step.id)
-                elif result.result.confirmation_request is not None:
+                    continue
+                if not isinstance(result.result, SkillCandidate):
+                    raise WorkflowStateError(
+                        f"step {step.id} returned an unsupported skill result"
+                    )
+                candidate = result.result
+                if step.convergence is not None:
+                    self._promote_node_candidate(
+                        task,
+                        step=step,
+                        candidate=candidate.output,
+                        confirmation_request=(
+                            candidate.post_accept_confirmation_request
+                        ),
+                        # Producer 用量已经在执行契约通过后写入当前 iteration；Candidate
+                        # 提升这里只改变状态和结果身份，不能再加一次。
+                        usage=ExecutionUsage(),
+                        body_execution_id=execution_id,
+                    )
+                    continue
+                state.output = deepcopy(candidate.output)
+                state.input_requests = ()
+                confirmation = candidate.post_accept_confirmation_request
+                defer_workflow_confirmation = (
+                    confirmation is not None
+                    and task.execution_kind is TaskExecutionKind.WORKFLOW_RUN
+                    and definition.result_step_id == step.id
+                )
+                if defer_workflow_confirmation:
+                    # Workflow Convergence 固定“先 Workflow Evaluator、接受后再确认”。Run
+                    # 必须先完成并把屏障交给 Supervisor，不能在 result_step_id 上提前
+                    # 创建 Node Confirmation。
+                    task.result_confirmation_request = confirmation
+                    confirmation = None
+                if confirmation is not None:
                     state.status = StepStatus.WAITING_CONFIRMATION
-                    state.confirmation_request = result.result.confirmation_request
-                    state.input_requests = ()
-                    state.review_request = None
+                    state.confirmation_request = confirmation
                     self._control.replace_step_interactions(task, step.id)
-                elif result.result.review_request is not None:
-                    if invoked_step.review_policy is None:
-                        # Handler 不能通过返回 ReviewRequest 自行获得回退权限。反馈目标和
-                        # 次数上限必须已经冻结在 TaskDefinition 的 WorkflowStep 中。
-                        state.status = StepStatus.FAILED
-                        state.error = (
-                            f"step {step.id!r} returned a review request without "
-                            "a review policy"
-                        )
-                        task.error = f"step {step.id} failed: {state.error}"
-                        state.input_requests = ()
-                        state.confirmation_request = None
-                        state.review_request = None
-                        continue
-                    state.review_revision += 1
-                    state.status = StepStatus.WAITING_REVIEW
-                    state.input_requests = ()
-                    state.confirmation_request = None
-                    # Handler 只负责可见提示，候选 revision 必须由 Engine 单调分配。
-                    # model_copy 保留冻结模型语义，同时覆盖 Handler 可能传入的默认 0。
-                    state.review_request = result.result.review_request.model_copy(
-                        update={"reviewed_revision": state.review_revision}
-                    )
-                    self._control.replace_step_interactions(task, step.id)
-                else:
-                    self._control.cancel_step_interactions(
-                        task, state, reason="skill completed"
-                    )
-                    state.status = StepStatus.COMPLETED
-                    state.input_requests = ()
-                    state.confirmation_request = None
-                    state.review_request = None
-                    task.output_data[step.id] = deepcopy(result.result.output)
+                    continue
+                self._control.cancel_step_interactions(
+                    task, state, reason="skill completed"
+                )
+                state.status = StepStatus.COMPLETED
+                state.confirmation_request = None
+                task.output_data[step.id] = deepcopy(candidate.output)
 
             self._control.refresh_summary_status(task)
             task.updated_at = utc_now()
@@ -1512,6 +4398,22 @@ class WorkflowEngine:
                     tuple(created_child_ids),
                 )
             task = committed
+            task = await self._advance_node_evaluations(
+                task,
+                owner_id=owner_id,
+                definition=definition,
+            )
+            # Evaluator 返回 ITERATE 后，当前 Node 已回到 PENDING。技术 attempted 只用于
+            # 防止同一轮波次重复认领，不应阻止新的质量 iteration，因此允许下一波在
+            # max_waves 范围内继续。RouterDecision 仍保存在状态中，不会重新选分支。
+            for step in definition.steps:
+                state = task.steps[step.id]
+                if (
+                    state.status is StepStatus.PENDING
+                    and state.loop is not None
+                    and state.loop.status is LoopStatus.ITERATING
+                ):
+                    attempted.discard(step.id)
             if task.status is TaskStatus.FAILED:
                 return _AdvanceOutcome(
                     await self._fail_and_cancel_descendants(task),
@@ -1520,11 +4422,12 @@ class WorkflowEngine:
             if task.status in {
                 TaskStatus.WAITING_CONFIRMATION,
                 TaskStatus.WAITING_REVIEW,
+                TaskStatus.WAITING_EXTERNAL_EVALUATION,
+                TaskStatus.EVALUATING,
                 TaskStatus.WAITING_SELECTION,
                 TaskStatus.COMPLETED,
             }:
-                wave_budget_exhausted = False
-                break
+                return _AdvanceOutcome(task, tuple(created_child_ids))
 
         self._control.refresh_summary_status(task)
         if wave_budget_exhausted and task.status is TaskStatus.BLOCKED:
@@ -1618,6 +4521,14 @@ class WorkflowEngine:
                 if child_id not in queued:
                     pending.append(child_id)
                     queued.add(child_id)
+            # WORKFLOW_RUN 不使用业务 parent_task_id/parent_step_id；它结束后必须沿独立
+            # supervisor_task_id 回写 Candidate。漏掉这条队列边会让 Supervisor 永久停在
+            # RUNNING_BODY，即使 Run 已经完成也只能等下一次外部 advance 才发现。
+            if outcome.task.supervisor_task_id is not None:
+                supervisor_id = outcome.task.supervisor_task_id
+                if supervisor_id not in queued:
+                    pending.append(supervisor_id)
+                    queued.add(supervisor_id)
             # 仅当父任务和父步骤都存在时才沿受管调用边回写。父步骤是区分任务树
             # 与一般任务关联的必要条件，也使子任务结果能精确投影回对应步骤。
             if (
@@ -1820,11 +4731,26 @@ class WorkflowEngine:
         for item in subtree:
             if item.status.terminal:
                 continue
+            now = utc_now()
             for state in item.steps.values():
                 self._control.cancel_step_interactions(
                     item,
                     state,
                     reason=reason or f"cancelled by ancestor task {task.id}",
+                )
+                if state.loop is not None:
+                    self._cancel_loop(
+                        item,
+                        state.loop,
+                        reason=reason or f"cancelled by ancestor task {task.id}",
+                        now=now,
+                    )
+            if item.workflow_loop is not None:
+                self._cancel_loop(
+                    item,
+                    item.workflow_loop,
+                    reason=reason or f"cancelled by ancestor task {task.id}",
+                    now=now,
                 )
             item.status = TaskStatus.CANCELLED
             item.pending_inputs = ()
@@ -1873,3 +4799,42 @@ class WorkflowEngine:
                 ):
                     pending.append(outcome.task.parent_task_id)
         return cancelled
+
+    def _cancel_loop(
+        self,
+        task: TaskInstance,
+        loop: LoopExecution,
+        *,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        """取消一个尚未终结的 Loop，并让所有迟到评价失去写回资格。"""
+
+        if loop.status in {
+            LoopStatus.ACCEPTED,
+            LoopStatus.FAILED,
+            LoopStatus.EXHAUSTED,
+            LoopStatus.CANCELLED,
+        }:
+            return
+        loop.status = LoopStatus.CANCELLED
+        loop.evaluation_id = None
+        loop.evaluation_lease_expires_at = None
+        loop.evaluation_last_heartbeat_at = None
+        loop.pending_external_request = None
+        loop.completed_at = now
+        loop.updated_at = now
+        if loop.iterations:
+            record = loop.iterations[-1]
+            if record.status not in {
+                IterationStatus.ACCEPTED,
+                IterationStatus.REJECTED,
+                IterationStatus.FAILED,
+                IterationStatus.CANCELLED,
+            }:
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.CANCELLED,
+                    now=now,
+                )
+        self._control.cancel_loop_interactions(task, loop.loop_id, reason=reason)

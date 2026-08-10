@@ -5,6 +5,12 @@
 ``task_domain`` 的交集为作用域：任务 ID 仅是定位符，不能单独构成访问权限；同一
 owner 也不能借已知 ID 越过垂直领域边界。仓储还负责实现 ``TaskInstance.revision``
 的比较并交换（CAS）语义，避免两个并发对话轮次在不知情的情况下互相覆盖状态。
+
+Workflow Convergence 还依赖本模块保存两类不能只放在内存里的关系：Supervisor 与每轮
+Workflow Run 的唯一关联，以及 Evaluator 对某个 Candidate 的短期租约围栏。如果没有
+``attach_workflow_run`` 的事务边界，并发 worker 可能为同一轮创建两个 Run；如果没有
+``loop_id + evaluation_id + candidate_revision`` 围栏，上一轮迟到的 AI/External 结果
+可能覆盖当前 Candidate。内存和 SQL 实现必须给出完全相同的拒绝语义。
 """
 
 from __future__ import annotations
@@ -15,7 +21,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from business_platform.workflows.models import (
+    LoopExecution,
+    LoopScope,
     StepStatus,
+    TaskExecutionKind,
     TaskInstance,
     TaskStatus,
     WorkflowTaskFocus,
@@ -80,10 +89,198 @@ class ExecutionLeaseRenewal:
     renewed_leases: tuple[ExecutionLease, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class EvaluationLeaseHeartbeat:
+    """一次 Evaluator 租约续约请求。
+
+    ``step_id=None`` 定位 ``TaskInstance.workflow_loop``；非空时定位
+    ``TaskInstance.steps[step_id].loop``。除了随机 ``evaluation_id``，还必须携带
+    ``loop_id`` 和 ``candidate_revision``，避免上一轮 Evaluator 的迟到心跳续约到已经
+    产生新 Candidate 的 Loop。
+    """
+
+    step_id: str | None
+    loop_id: str
+    evaluation_id: str
+    candidate_revision: int
+    heartbeat_at: datetime
+    lease_expires_at: datetime
+
+    def __post_init__(self) -> None:
+        """尽早拒绝无法作为持久化围栏的空标识和无效 Candidate 版本。"""
+
+        if self.step_id is not None and not self.step_id.strip():
+            raise ValueError("evaluation lease step_id must not be empty")
+        if not self.loop_id.strip() or not self.evaluation_id.strip():
+            raise ValueError("evaluation lease identifiers must not be empty")
+        if self.candidate_revision < 1:
+            raise ValueError("evaluation candidate_revision must be at least 1")
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationLease:
+    """Evaluator 提交结果时必须完整回传的持久化围栏。"""
+
+    step_id: str | None
+    loop_id: str
+    evaluation_id: str
+    candidate_revision: int
+
+    def __post_init__(self) -> None:
+        """保证结果提交 token 自身完整，再交给 Repository 比对当前快照。"""
+
+        if self.step_id is not None and not self.step_id.strip():
+            raise ValueError("evaluation lease step_id must not be empty")
+        if not self.loop_id.strip() or not self.evaluation_id.strip():
+            raise ValueError("evaluation lease identifiers must not be empty")
+        if self.candidate_revision < 1:
+            raise ValueError("evaluation candidate_revision must be at least 1")
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationLeaseRenewal:
+    """成功续约后的任务快照和仍然有效的 Evaluator 围栏。"""
+
+    task: TaskInstance
+    renewed_lease: EvaluationLease
+
+
 def _as_utc(value: datetime) -> datetime:
-    """兼容 SQLite/旧 payload 的无时区时间，并统一按 UTC 比较。"""
+    """兼容 SQLite 返回的无时区时间，并统一按 UTC 比较。"""
 
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def evaluation_loop_for(
+    task: TaskInstance, *, step_id: str | None
+) -> LoopExecution | None:
+    """按稳定位置找到 Workflow 或 Node 的 ``LoopExecution``。
+
+    Repository 不负责创建 Loop，只负责验证已有状态。集中定位逻辑可以保证内存和 SQL
+    后端不会一个读取 ``workflow_loop``、另一个误读某个 Step，从而让错误的
+    ``evaluation_id`` 获得写回权限。
+    """
+
+    if step_id is None:
+        loop = task.workflow_loop
+    else:
+        state = task.steps.get(step_id)
+        loop = state.loop if state is not None else None
+    if loop is None or loop.step_id != step_id:
+        return None
+    return loop
+
+
+_IMMUTABLE_TASK_FIELDS = (
+    "id",
+    "workflow_namespace",
+    "task_domain",
+    "task_name",
+    "definition_version",
+    "execution_kind",
+    "owner_id",
+    "subject_id",
+    "thread_id",
+    "parent_task_id",
+    "parent_step_id",
+    "supervisor_task_id",
+    "workflow_iteration",
+    "parent_iteration",
+    "root_task_id",
+    "depth",
+    "workflow_feedback",
+    "created_at",
+)
+
+
+def validate_task_identity_unchanged(
+    current: TaskInstance,
+    proposed: TaskInstance,
+) -> None:
+    """拒绝普通状态保存改写任务创建期身份与谱系。
+
+    SQL 的唯一索引只能阻止重复 child 或 Workflow Run，不能阻止一个已存在任务被改挂
+    到另一个父节点；内存 Repository 更会直接替换完整对象。所有 CAS 写路径在提交前
+    都应调用本函数。若没有这道检查，任务可能从 ``list_tree``、取消传播或 Supervisor
+    的当前 iteration 中消失，而数据库仍认为这次保存成功。
+
+    ``input_data``、步骤、交互、Loop 和运行状态本来就会变化，不在冻结范围内。这里仅
+    保护创建时已经确定、后续不应被业务状态迁移改写的身份和调用关系。
+    """
+
+    changed = [
+        field
+        for field in _IMMUTABLE_TASK_FIELDS
+        if getattr(current, field) != getattr(proposed, field)
+    ]
+    if changed:
+        raise TaskConflictError(
+            "task identity fields are immutable: " + ", ".join(changed)
+        )
+
+
+def validate_workflow_run(supervisor: TaskInstance, run: TaskInstance) -> None:
+    """验证 ``attach_workflow_run`` 两端的角色、归属和轮次。
+
+    Workflow Run 是 Supervisor 的内部执行载体，不是普通 Subworkflow child。它只通过
+    ``supervisor_task_id`` 建立关系，不能复制 Supervisor 的 ``parent_task_id`` /
+    ``parent_step_id``，否则同一逻辑子工作流会在任务树中出现两条业务调用边。
+    """
+
+    if supervisor.execution_kind is not TaskExecutionKind.CONVERGENCE_SUPERVISOR:
+        raise ValueError("workflow run parent must be a convergence supervisor")
+    if run.execution_kind is not TaskExecutionKind.WORKFLOW_RUN:
+        raise ValueError("attached workflow run must have WORKFLOW_RUN execution kind")
+    if run.id == supervisor.id:
+        raise ValueError("workflow run must have a distinct task id")
+    if run.supervisor_task_id != supervisor.id:
+        raise ValueError("workflow run must reference its supervisor task")
+    if run.workflow_iteration is None or run.workflow_iteration < 1:
+        raise ValueError("workflow run requires a positive workflow_iteration")
+    loop = supervisor.workflow_loop
+    if loop is None or loop.scope is not LoopScope.WORKFLOW:
+        raise ValueError("convergence supervisor requires a workflow-scoped loop")
+    if run.workflow_iteration != loop.current_iteration:
+        raise ValueError("workflow run iteration must match supervisor current iteration")
+    current_records = tuple(
+        record
+        for record in loop.iterations
+        if record.iteration_number == loop.current_iteration
+    )
+    if len(current_records) != 1:
+        raise ValueError(
+            "supervisor current iteration must have exactly one IterationRecord"
+        )
+    if current_records[0].child_task_id != run.id:
+        raise ValueError(
+            "supervisor current IterationRecord must reference the workflow run"
+        )
+    if run.parent_task_id is not None or run.parent_step_id is not None:
+        raise ValueError("workflow run must not masquerade as a normal child task")
+    if run.parent_iteration is not None:
+        raise ValueError("workflow run must not declare parent_iteration")
+    if run.workflow_loop is not None:
+        raise ValueError("workflow run must not recursively own a workflow_loop")
+    if run.owner_id != supervisor.owner_id:
+        raise ValueError("workflow run owner must match supervisor owner")
+    if run.task_domain != supervisor.task_domain:
+        raise ValueError("workflow run task domain must match supervisor task domain")
+    if run.root_task_id != supervisor.root_task_id:
+        raise ValueError("workflow run root must match supervisor root")
+    if run.depth != supervisor.depth:
+        raise ValueError("workflow run depth must match supervisor depth")
+    if run.subject_id != supervisor.subject_id or run.thread_id != supervisor.thread_id:
+        raise ValueError("workflow run business scope must match supervisor")
+    if (
+        run.workflow_namespace,
+        run.task_name,
+        run.definition_version,
+    ) != (
+        supervisor.workflow_namespace,
+        supervisor.task_name,
+        supervisor.definition_version,
+    ):
+        raise ValueError("workflow run definition must match supervisor definition")
 
 
 def validate_attached_children(
@@ -100,6 +297,20 @@ def validate_attached_children(
     ids = [child.id for child in children]
     if len(ids) != len(set(ids)):
         raise ValueError("child task ids must be unique")
+    lineage_keys = [
+        (
+            child.owner_id,
+            child.task_domain,
+            child.parent_task_id,
+            child.parent_step_id,
+            child.parent_iteration,
+        )
+        for child in children
+    ]
+    if len(lineage_keys) != len(set(lineage_keys)):
+        # 一个 attach 调用不能为同一父步骤、同一 Node Loop iteration 同时声明多个
+        # child；否则内存实现会静默覆盖，而 SQL 实现会到 commit 才触发唯一索引冲突。
+        raise ValueError("child task parent step and iteration must be unique")
     for child in children:
         if child.owner_id != parent.owner_id:
             raise ValueError("child task owner must match parent owner")
@@ -122,6 +333,17 @@ def validate_attached_children(
             raise ValueError(
                 f"parent step does not reference child task: {child.parent_step_id}"
             )
+        expected_parent_iteration = (
+            state.loop.current_iteration if state.loop is not None else None
+        )
+        if child.parent_iteration != expected_parent_iteration:
+            raise ValueError(
+                "child task parent_iteration must match the parent step iteration"
+            )
+        if child.execution_kind is TaskExecutionKind.WORKFLOW_RUN:
+            raise ValueError("workflow runs must use attach_workflow_run")
+        if child.supervisor_task_id is not None or child.workflow_iteration is not None:
+            raise ValueError("normal child task must not declare workflow run lineage")
         if child.root_task_id != parent.root_task_id:
             raise ValueError("child task root must match parent root")
         if child.depth != parent.depth + 1:
@@ -217,6 +439,24 @@ class TaskRepository(ABC):
         ...
 
     @abstractmethod
+    async def attach_workflow_run(
+        self,
+        supervisor: TaskInstance,
+        *,
+        expected_revision: int,
+        run: TaskInstance,
+    ) -> tuple[TaskInstance, TaskInstance]:
+        """原子保存 Supervisor 的新轮次关联并创建唯一 Workflow Run。
+
+        ``supervisor`` 必须是 ``CONVERGENCE_SUPERVISOR``，``run`` 必须是同一
+        owner/domain/定义下的 ``WORKFLOW_RUN``，并通过 ``supervisor_task_id`` 与
+        ``workflow_iteration`` 精确归属当前 Loop。成功时 Supervisor revision 恰好加一，
+        Run 保留初始 revision；任一 CAS、角色或唯一性条件失败都不能留下半条关系。
+        """
+
+        ...
+
+    @abstractmethod
     async def save_many(
         self, tasks: tuple[TaskInstance, ...]
     ) -> tuple[TaskInstance, ...]:
@@ -266,6 +506,39 @@ class TaskRepository(ABC):
         ...
 
     @abstractmethod
+    async def renew_evaluation_lease(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        heartbeat: EvaluationLeaseHeartbeat,
+    ) -> EvaluationLeaseRenewal | None:
+        """续约仍指向同一 Loop、Evaluator 和 Candidate 的未过期租约。
+
+        心跳只更新任务物化快照和 revision，不追加高频审计事件。返回 ``None`` 表示
+        Loop 已换轮、Candidate 已更新、租约已过期或任务不可推进；旧 Evaluator 必须停止。
+        """
+
+        ...
+
+    @abstractmethod
+    async def commit_evaluation_outcome(
+        self,
+        task: TaskInstance,
+        *,
+        lease: EvaluationLease,
+    ) -> TaskInstance | None:
+        """以 EvaluationLease 和任务 revision 双重围栏原子提交评价结果。
+
+        Repository 检查当前快照中的 ``loop_id``、``evaluation_id``、
+        ``candidate_revision`` 和未过期时间，全部匹配才保存调用方已经归约好的目标快照，
+        并在同一事务追加正常审计事件。返回 ``None`` 时调用方必须丢弃晚到结果。
+        """
+
+        ...
+
+    @abstractmethod
     async def list(
         self,
         *,
@@ -277,6 +550,8 @@ class TaskRepository(ABC):
         """列出指定所有者和任务领域的快照，并可按主体和线程交集筛选。
 
         ``None`` 表示不对对应字段增加筛选条件，而不是筛选数据库中的 NULL。
+        ``WORKFLOW_RUN`` 是 Supervisor 的内部 iteration，不出现在普通任务列表；调用方
+        仍可通过任务树看到它及其交互，也可按已知 ID 精确读取。
         结果按 ``updated_at`` 倒序、再按任务 ID 倒序排列，以便分页或展示层在
         时间相同的情况下仍得到确定性顺序。
         """
@@ -389,6 +664,102 @@ class InMemoryTaskRepository(TaskRepository):
             self._tasks[stored.id] = stored
             return stored.model_copy(deep=True)
 
+    async def renew_evaluation_lease(
+        self,
+        task_id: str,
+        *,
+        owner_id: str,
+        task_domain: str,
+        heartbeat: EvaluationLeaseHeartbeat,
+    ) -> EvaluationLeaseRenewal | None:
+        """在一把锁内续约一个精确定位到 Candidate 的 Evaluator lease。"""
+
+        async with self._lock:
+            current = self._tasks.get(task_id)
+            if (
+                current is None
+                or current.owner_id != owner_id
+                or current.task_domain != task_domain
+                or current.status.terminal
+                or current.status is TaskStatus.SUSPENDED
+            ):
+                return None
+            loop = evaluation_loop_for(current, step_id=heartbeat.step_id)
+            now = utc_now()
+            heartbeat_at = _as_utc(heartbeat.heartbeat_at)
+            requested_expiry = _as_utc(heartbeat.lease_expires_at)
+            current_expiry = (
+                loop.evaluation_lease_expires_at if loop is not None else None
+            )
+            if (
+                loop is None
+                or loop.loop_id != heartbeat.loop_id
+                or loop.evaluation_id != heartbeat.evaluation_id
+                or loop.candidate_revision != heartbeat.candidate_revision
+                or current_expiry is None
+                or _as_utc(current_expiry) <= now
+                or requested_expiry <= now
+                or requested_expiry <= heartbeat_at
+            ):
+                return None
+            stored = current.model_copy(deep=True)
+            stored_loop = evaluation_loop_for(stored, step_id=heartbeat.step_id)
+            assert stored_loop is not None
+            stored_loop.evaluation_last_heartbeat_at = heartbeat_at
+            stored_loop.evaluation_lease_expires_at = requested_expiry
+            # LoopExecution.updated_at 记录 Loop 自身最近一次持久化变化；若不随心跳推进，
+            # 恢复诊断会误以为 Evaluator 自 Candidate 生成后一直没有活动。
+            stored_loop.updated_at = now
+            stored.revision = current.revision + 1
+            self._tasks[stored.id] = stored
+            lease = EvaluationLease(
+                step_id=heartbeat.step_id,
+                loop_id=heartbeat.loop_id,
+                evaluation_id=heartbeat.evaluation_id,
+                candidate_revision=heartbeat.candidate_revision,
+            )
+            return EvaluationLeaseRenewal(
+                task=stored.model_copy(deep=True),
+                renewed_lease=lease,
+            )
+
+    async def commit_evaluation_outcome(
+        self,
+        task: TaskInstance,
+        *,
+        lease: EvaluationLease,
+    ) -> TaskInstance | None:
+        """只接受当前未过期 Evaluator 对当前 Candidate 的结果。"""
+
+        async with self._lock:
+            current = self._tasks.get(task.id)
+            if (
+                current is None
+                or current.owner_id != task.owner_id
+                or current.task_domain != task.task_domain
+                or current.revision != task.revision
+                or current.status.terminal
+                or current.status is TaskStatus.SUSPENDED
+            ):
+                return None
+            loop = evaluation_loop_for(current, step_id=lease.step_id)
+            now = utc_now()
+            if (
+                loop is None
+                or loop.loop_id != lease.loop_id
+                or loop.evaluation_id != lease.evaluation_id
+                or loop.candidate_revision != lease.candidate_revision
+                or loop.evaluation_lease_expires_at is None
+                or _as_utc(loop.evaluation_lease_expires_at) <= now
+            ):
+                return None
+            validate_task_identity_unchanged(current, task)
+            stored = task.model_copy(
+                deep=True, update={"revision": current.revision + 1}
+            )
+            self._tasks[stored.id] = stored
+            return stored.model_copy(deep=True)
+
     async def get(
         self, task_id: str, *, owner_id: str, task_domain: str
     ) -> TaskInstance | None:
@@ -457,6 +828,7 @@ class InMemoryTaskRepository(TaskRepository):
                 raise TaskConflictError(
                     f"task {task.id} revision changed: expected {expected_revision}, current {current.revision}"
                 )
+            validate_task_identity_unchanged(current, task)
             # revision 的来源是 CAS 条件而非传入对象的字段：这与 SQL 的
             # ``WHERE revision = expected_revision`` 语义保持一致。
             stored = task.model_copy(
@@ -487,11 +859,34 @@ class InMemoryTaskRepository(TaskRepository):
                 raise TaskConflictError(
                     f"task {parent.id} revision changed: expected {expected_revision}, current {current.revision}"
                 )
+            validate_task_identity_unchanged(current, parent)
             duplicate = next(
                 (child.id for child in children if child.id in self._tasks), None
             )
             if duplicate is not None:
                 raise TaskConflictError(f"task already exists: {duplicate}")
+            duplicate_lineage = next(
+                (
+                    child.id
+                    for child in children
+                    if any(
+                        existing.owner_id == child.owner_id
+                        and existing.task_domain == child.task_domain
+                        and existing.parent_task_id == child.parent_task_id
+                        and existing.parent_step_id == child.parent_step_id
+                        and existing.parent_iteration == child.parent_iteration
+                        for existing in self._tasks.values()
+                    )
+                ),
+                None,
+            )
+            if duplicate_lineage is not None:
+                # 与 SQL 的两个部分唯一索引保持一致：普通 child 以父步骤唯一，Loop
+                # child 则以“父步骤 + iteration”唯一。不同存储后端不能产生不同任务树。
+                raise TaskConflictError(
+                    "child task already exists for parent step and iteration: "
+                    f"{duplicate_lineage}"
+                )
 
             stored_parent = parent.model_copy(
                 deep=True, update={"revision": expected_revision + 1}
@@ -503,6 +898,65 @@ class InMemoryTaskRepository(TaskRepository):
             return (
                 stored_parent.model_copy(deep=True),
                 tuple(child.model_copy(deep=True) for child in stored_children),
+            )
+
+    async def attach_workflow_run(
+        self,
+        supervisor: TaskInstance,
+        *,
+        expected_revision: int,
+        run: TaskInstance,
+    ) -> tuple[TaskInstance, TaskInstance]:
+        """在一把锁内完成 Supervisor CAS 和唯一 Workflow Run 创建。"""
+
+        validate_workflow_run(supervisor, run)
+        async with self._lock:
+            current = self._tasks.get(supervisor.id)
+            if (
+                current is None
+                or current.owner_id != supervisor.owner_id
+                or current.task_domain != supervisor.task_domain
+                or (
+                    current.execution_kind
+                    is not TaskExecutionKind.CONVERGENCE_SUPERVISOR
+                )
+            ):
+                raise TaskConflictError(
+                    f"task does not exist for owner: {supervisor.id}"
+                )
+            if current.revision != expected_revision:
+                raise TaskConflictError(
+                    f"task {supervisor.id} revision changed: expected "
+                    f"{expected_revision}, current {current.revision}"
+                )
+            validate_task_identity_unchanged(current, supervisor)
+            if run.id in self._tasks:
+                raise TaskConflictError(f"task already exists: {run.id}")
+            duplicate_iteration = next(
+                (
+                    task.id
+                    for task in self._tasks.values()
+                    if task.owner_id == run.owner_id
+                    and task.task_domain == run.task_domain
+                    and task.supervisor_task_id == supervisor.id
+                    and task.workflow_iteration == run.workflow_iteration
+                ),
+                None,
+            )
+            if duplicate_iteration is not None:
+                raise TaskConflictError(
+                    "workflow run already exists for supervisor iteration: "
+                    f"{duplicate_iteration}"
+                )
+            stored_supervisor = supervisor.model_copy(
+                deep=True, update={"revision": expected_revision + 1}
+            )
+            stored_run = run.model_copy(deep=True)
+            self._tasks[stored_supervisor.id] = stored_supervisor
+            self._tasks[stored_run.id] = stored_run
+            return (
+                stored_supervisor.model_copy(deep=True),
+                stored_run.model_copy(deep=True),
             )
 
     async def save_many(
@@ -528,6 +982,7 @@ class InMemoryTaskRepository(TaskRepository):
                     raise TaskConflictError(
                         f"task {task.id} revision changed: expected {task.revision}, current {current.revision}"
                     )
+                validate_task_identity_unchanged(current, task)
             stored = tuple(
                 task.model_copy(deep=True, update={"revision": task.revision + 1})
                 for task in tasks
@@ -627,6 +1082,7 @@ class InMemoryTaskRepository(TaskRepository):
                     or _as_utc(state.lease_expires_at) <= now
                 ):
                     return None
+            validate_task_identity_unchanged(current, task)
             stored = task.model_copy(
                 deep=True, update={"revision": current.revision + 1}
             )
@@ -651,6 +1107,7 @@ class InMemoryTaskRepository(TaskRepository):
                 for task in self._tasks.values()
                 if task.owner_id == owner_id
                 and task.task_domain == task_domain
+                and task.execution_kind is not TaskExecutionKind.WORKFLOW_RUN
                 and (subject_id is None or task.subject_id == subject_id)
                 and (thread_id is None or task.thread_id == thread_id)
             ]
