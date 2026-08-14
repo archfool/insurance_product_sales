@@ -317,22 +317,23 @@ irreversible
 | `version` | skill 版本 |
 | `description` | skill 描述 |
 | `input_model` | Pydantic `BaseModel` 输入契约；同时生成 LLM Tool JSON Schema，并在服务端执行运行时校验与规范化 |
-| `output_schema` | 输出 JSON Schema |
-| `allowed_tools` | 允许调用的工具名 |
+| `output_model` | Pydantic `BaseModel` 正式输出契约；Handler 返回后、Candidate 提交前执行校验 |
 | `side_effect` | 副作用等级 |
-| `timeout_seconds` | 超时时间 |
-| `max_attempts` | 最大尝试次数 |
+| `agent_timeout_seconds` | LLM 参数准备和全部 Tool 协议修正共享的总时限 |
+| `handler_timeout_seconds` | 参数通过校验以后，实际 Handler 独立使用的时限 |
 
-注意：当前第一阶段运行时已经使用 `name` 和 `version` 查找 handler，但还没有完整执行以下治理能力：
-
-- 工具权限拦截；
-- step 级重试；
-- 副作用自动确认。
+注意：`SkillDefinition` 不再保留没有执行器消费的 `allowed_tools` 和 `max_attempts`。Handler
+内部工具授权与技术重试都涉及副作用、幂等、退避、审计和恢复，不能只放一个“看起来已经
+生效”的字段。以后如果实现，必须连同完整执行策略一起引入。当前 `side_effect` 用于 Loop
+上限和 effect ledger 审计，不等于自动确认、补偿或重试。
 
 `input_model` 不是只用于生成 Schema 的元数据：`WorkflowAgent` 会在 Handler 执行前
 调用原始 Model 的 `model_validate()`，默认值、自定义 Validator 和类型归一化都会生效，
-再将 `model_dump(mode="json")` 的结果写入 `prepared_input`。step 级超时也已由默认
-执行器实施；上面列出的其余字段仍是后续运行时治理的接口预留。
+再将 `model_dump(mode="json")` 的结果写入 `prepared_input`。Handler 返回 Candidate 后，
+`output_model` 会在 Engine 接收结果前校验并规范化；输出错误不会自动重放 Handler。
+`WorkflowCatalog` 还会在启动期递归审计 Task/Skill 的模型可见输入和正式输出，拒绝
+`Any`、裸 `dict` 和开放对象。正式输出会进入后续节点依赖，因此不能只校验输入而让
+Handler 结果重新引入任意结构。
 
 #### 3.2.7 `WorkflowStep`
 
@@ -1709,10 +1710,11 @@ business/src/business_platform/integrations/deerflow/router.py
 ```text
 POST /customers
 GET  /customers/{customer_id}
-PATCH /customers/{customer_id}
+PUT  /customers/{customer_id}
+DELETE /customers/{customer_id}
 GET  /customers/{customer_id}/candidates
-POST /candidates/{candidate_id}/accept
-POST /candidates/{candidate_id}/reject
+POST /customers/{customer_id}/candidates/{candidate_id}/accept
+POST /customers/{customer_id}/candidates/{candidate_id}/reject
 POST /customers/{customer_id}/coverage-reviews
 GET  /tasks/{task_id}
 GET  /customers/{customer_id}/tasks
@@ -1740,20 +1742,25 @@ business/src/business_platform/integrations/deerflow/tools.py
 当前工具：
 
 ```text
-insurance_get_customer_profile
-insurance_update_customer_profile
+insurance_customer_profile_service
+insurance_plan_service
 insurance_coverage_review
 ```
 
 职责：
 
-- `insurance_get_customer_profile`：读取客户档案；
-- `insurance_update_customer_profile`：更新客户档案或创建候选更新；
+- `insurance_customer_profile_service`：Lead 进入客户档案服务；具体创建、读取、整文档更新、
+  逻辑删除和 Candidate 决策由服务内部选择；
+- `insurance_plan_service`：Lead 进入保险方案推荐服务；具体主 Workflow 生命周期由服务内部
+  选择；
 - `insurance_coverage_review`：启动或推进保障检视。
 
 Tool 的边界：
 
-- Tool 是给 agent 调用的动作入口；
+- Lead Tool 是进入垂直服务的入口，每个服务只挂一个；
+- ServiceAgent 只在本服务的 Capability Tool scope 内选择完整 Handler 或 Workflow；
+- 随时 Capability 通过 `ServiceCoordinationPlan` 对同一实例的真实 Run 记录
+  `MARK_STALE` / `CLEAR_STALE`，不删除历史，也不直接跳回 Workflow Node；
 - Workflow 负责任务编排；
 - Skill 负责子任务执行；
 - Repository 负责持久化；

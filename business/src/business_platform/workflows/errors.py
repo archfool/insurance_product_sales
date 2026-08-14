@@ -5,7 +5,59 @@
 逻辑，避免各层因导入具体实现而产生循环依赖。
 """
 
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowExecutionIssue:
+    """Handler 执行后发现的一项可结构化业务问题。
+
+    ``WorkflowExecutionIssue`` 是异常对象内部使用的轻量载体，不负责持久化。它让领域
+    Handler 可以把稳定错误码、精确字段路径、实际值和允许值交给 ``WorkflowEngine``，
+    随后由 Engine 转成 ``WorkflowFailureIssue`` 写入任务快照。如果没有这一层，领域
+    Handler 只能拼接一段 ``ValueError`` 文本，父 Workflow 和 Service Runtime 无法可靠
+    区分“未知成员”和“未知保额分配行”，最终只能返回笼统的失败状态。
+
+    所有值都使用字符串，是因为它们已经越过 Handler 的强类型输入边界，只用于错误说明
+    和日志检索，不会被重新解释为可执行参数。
+    """
+
+    reason_code: str
+    path: str
+    message: str
+    actual_values: tuple[str, ...] = ()
+    allowed_values: tuple[str, ...] = ()
+    suggestion: str = ""
+
+
+class WorkflowHandlerExecutionError(RuntimeError):
+    """Handler 已开始后形成的明确、不可自动重放的结构化失败。
+
+    该异常与 ``WorkflowAgentProtocolError`` 的时间边界完全不同：后者发生在 Handler
+    之前，可以在独立预算内让模型修正 Tool 参数；本异常表示 Handler 已经开始读取可信
+    Task、依赖输出和已校验 ``skill_input``。Engine 必须把它记录为执行失败、持久化完整
+    ``WorkflowFailure`` 并逐层向上传递，绝不能再次调用模型自动重放 Handler。
+
+    ``issues`` 至少包含一项精确问题。``reason_code`` 是本次失败的顶层稳定分类；当只有
+    一项问题时通常与该问题的 ``reason_code`` 相同。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str,
+        issues: tuple[WorkflowExecutionIssue, ...],
+    ) -> None:
+        normalized_code = reason_code.strip()
+        if not normalized_code:
+            raise ValueError("workflow handler execution reason_code must not be empty")
+        if not issues:
+            raise ValueError("workflow handler execution error requires issues")
+        super().__init__(message)
+        self.reason_code = normalized_code
+        self.issues = issues
 
 
 class WorkflowStateError(RuntimeError):
@@ -40,6 +92,15 @@ class WorkflowAgentProtocolError(ValueError):
         self.usage = usage
 
 
+class SkillOutputProtocolError(ValueError):
+    """Handler 返回的 Candidate 没有满足 ``SkillDefinition.output_model``。
+
+    该错误发生在 Handler 已经结束之后，与“模型生成的 Tool 入参不合法”处于完全不同
+    的时间边界。调用方必须把它记为 Handler 输出合同故障，不能进入任何模型修正或
+    Handler 自动重放；否则 WRITE Skill 可能重复执行已经成功的外部操作。
+    """
+
+
 class WorkflowAgentPreparationTimeoutError(TimeoutError):
     """``WorkflowAgent`` 在模型准备和 Tool 协议修复总预算内未完成时抛出。
 
@@ -50,8 +111,10 @@ class WorkflowAgentPreparationTimeoutError(TimeoutError):
     类型，模型连续返回 malformed Tool JSON 后发生的超时仍会被误报为 Handler 计算慢，
     日志、任务快照和最终用户都无法知道真正的失败阶段。
 
-    ``last_protocol_error`` 保存超时前最近一次已经通过服务端脱敏边界的
-    ``WorkflowAgentProtocolError``。``protocol_attempt`` 表示超时时正在等待的尝试，
+    ``last_protocol_error`` 保存超时前最近一次适合写入任务错误快照的有界
+    ``WorkflowAgentProtocolError``。完整模型消息、响应、Tool Schema 和原始
+    arguments 保留在专用 JSON 故障日志中，不反复复制到每个 Task 错误快照。
+    ``protocol_attempt`` 表示超时时正在等待的尝试，
     ``maximum_protocol_attempts`` 表示本节点允许的总次数；两者配合
     ``consecutive_tool_json_errors``，让日志能够区分“第一次 Provider 调用直接卡住”和
     “前两次 Tool JSON 无效，最后一次修复又被总时限取消”。这些字段不包含 Provider

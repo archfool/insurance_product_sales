@@ -3,7 +3,7 @@
 该模块解决三个与具体业务无关的问题：
 
 * ``build_workflow_persistence`` 根据 Gateway 是否提供 ``session_factory`` 成组创建
-  Workflow 与 Subject Memory 的内存或 SQL Repository；
+  Workflow、Vertical Service 与 Subject Memory 的内存或 SQL Repository；
 * ``ServiceHandle`` 管理一个由 Gateway 生命周期显式安装、读取和清理的类型化服务；
 * ``create_deerflow_workflow_model`` 把可移植 Workflow 核心连接到 DeerFlow 模型配置。
 
@@ -29,6 +29,12 @@ from business_platform.subject_memory import (
     SqlSubjectMemoryRepository,
     SubjectMemoryRepository,
 )
+from business_platform.services import (
+    InMemoryServiceRepository,
+    ServiceAgentDefinition,
+    ServiceRepository,
+    SqlServiceRepository,
+)
 from business_platform.workflows import (
     ExternalEffectLedger,
     InMemoryExternalEffectLedger,
@@ -49,15 +55,17 @@ ServiceT = TypeVar("ServiceT")
 class WorkflowPersistenceBundle:
     """一次垂直服务启动使用的完整 Repository 组合。
 
-    四个 Repository 必须来自同一种运行模式。SQL 模式让任务、焦点、外部副作用和主体
-    记忆共同跨进程恢复；内存模式则让它们共同受限于当前进程。若调用方分别创建这些
-    对象，可能出现任务已持久化但焦点或外部副作用账本在重启后丢失的不一致部署。
+    五个 Repository 必须来自同一种运行模式。SQL 模式让任务、任务焦点、服务实例、
+    服务焦点、外部副作用和主体记忆共同跨进程恢复；内存模式则让它们共同受限于当前
+    进程。若调用方分别创建这些对象，可能出现 Workflow 已持久化但服务能力关联或焦点
+    在重启后丢失的不一致部署。
     """
 
     task_repository: TaskRepository
     task_focus_repository: TaskFocusRepository
     effect_ledger: ExternalEffectLedger
     memory_repository: SubjectMemoryRepository
+    service_repository: ServiceRepository
 
 
 def build_workflow_persistence(
@@ -75,6 +83,7 @@ def build_workflow_persistence(
             memory_repository=InMemorySubjectMemoryRepository(
                 write_policy=memory_write_policy
             ),
+            service_repository=InMemoryServiceRepository(),
         )
     return WorkflowPersistenceBundle(
         task_repository=SqlTaskRepository(session_factory),
@@ -84,6 +93,7 @@ def build_workflow_persistence(
             session_factory,
             write_policy=memory_write_policy,
         ),
+        service_repository=SqlServiceRepository(session_factory),
     )
 
 
@@ -146,9 +156,27 @@ def create_deerflow_workflow_model(
     )
 
 
+def create_deerflow_service_model(
+    agent: ServiceAgentDefinition,
+) -> BaseChatModel:
+    """从 DeerFlow 配置为一个 ``ServiceAgentDefinition`` 创建独立 Chat Model。
+
+    ServiceAgent 与 WorkflowAgent 可以继承同一个宿主默认模型，但两者会分别创建逻辑
+    模型并绑定完全不同的 Tool scope。不能复用已经绑定 Workflow Step Tool 的 Runnable，
+    否则服务路由模型可能绕过 DAG 直接看到 Node 能力。
+    """
+
+    return create_chat_model(
+        name=agent.model_name,
+        thinking_enabled=False,
+        attach_tracing=True,
+    )
+
+
 __all__ = [
     "ServiceHandle",
     "WorkflowPersistenceBundle",
     "build_workflow_persistence",
+    "create_deerflow_service_model",
     "create_deerflow_workflow_model",
 ]

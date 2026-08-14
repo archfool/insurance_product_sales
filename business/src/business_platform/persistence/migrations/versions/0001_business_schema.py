@@ -30,7 +30,7 @@ def upgrade() -> None:
     """
 
     # 主体记忆当前快照以 owner、subject、memory_type 三元组作为业务唯一范围，
-    # ``version`` 用于后续更新、删除和候选确认的乐观锁比较。逻辑删除保留最后完整
+    # ``version`` 用于后续更新、删除和 Draft 提交的乐观锁比较。逻辑删除保留最后完整
     # data_json，但正式读取只选择 status=active；删除并不等于跨审计表的物理清除。
     op.create_table(
         "business_subject_memories",
@@ -98,34 +98,83 @@ def upgrade() -> None:
         unique=False,
     )
 
-    # 模型推断候选与正式快照分离，等待人工决定期间不会修改当前文档。
+    # 草稿保存完整工作副本，并通过 revision 支持多轮修改。草稿与正式快照分离，
+    # 用户确认前不会改变权威文档。
     op.create_table(
-        "business_subject_memory_candidates",
+        "business_subject_memory_drafts",
         sa.Column("id", sa.String(length=36), nullable=False),
         sa.Column("owner_id", sa.String(length=64), nullable=False),
         sa.Column("subject_id", sa.String(length=128), nullable=False),
         sa.Column("memory_type", sa.String(length=128), nullable=False),
-        sa.Column("base_version", sa.Integer(), nullable=False),
-        sa.Column("patch_json", sa.JSON(), nullable=False),
-        sa.Column("source", sa.String(length=32), nullable=False),
+        sa.Column("draft_scope_id", sa.String(length=64), nullable=False),
+        sa.Column("operation", sa.String(length=24), nullable=False),
         sa.Column("status", sa.String(length=24), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("base_document_version", sa.Integer(), nullable=True),
+        sa.Column("data_json", sa.JSON(), nullable=False),
+        sa.Column("source", sa.String(length=32), nullable=False),
         sa.Column("reason", sa.Text(), nullable=False),
         sa.Column("thread_id", sa.String(length=64), nullable=True),
         sa.Column("task_id", sa.String(length=64), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("committed_document_version", sa.Integer(), nullable=True),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
-        "ix_business_subject_memory_candidates_owner_id",
-        "business_subject_memory_candidates",
+        "ix_business_subject_memory_drafts_owner_id",
+        "business_subject_memory_drafts",
         ["owner_id"],
         unique=False,
     )
     op.create_index(
-        "ix_business_subject_memory_candidate_scope",
-        "business_subject_memory_candidates",
-        ["owner_id", "subject_id", "memory_type", "status"],
+        "ux_business_subject_memory_draft_active_scope",
+        "business_subject_memory_drafts",
+        ["owner_id", "subject_id", "memory_type", "draft_scope_id"],
+        unique=True,
+        sqlite_where=sa.text("status = 'active'"),
+        postgresql_where=sa.text("status = 'active'"),
+    )
+
+    op.create_table(
+        "business_subject_memory_draft_revisions",
+        sa.Column("id", sa.String(length=36), nullable=False),
+        sa.Column("draft_id", sa.String(length=36), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("subject_id", sa.String(length=128), nullable=False),
+        sa.Column("memory_type", sa.String(length=128), nullable=False),
+        sa.Column("draft_scope_id", sa.String(length=64), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("data_json", sa.JSON(), nullable=False),
+        sa.Column("source", sa.String(length=32), nullable=False),
+        sa.Column("reason", sa.Text(), nullable=False),
+        sa.Column("thread_id", sa.String(length=64), nullable=True),
+        sa.Column("task_id", sa.String(length=64), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "draft_id",
+            "revision",
+            name="uq_business_subject_memory_draft_revision",
+        ),
+    )
+    op.create_index(
+        "ix_business_subject_memory_draft_revisions_owner_id",
+        "business_subject_memory_draft_revisions",
+        ["owner_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_subject_memory_draft_revisions_draft_id",
+        "business_subject_memory_draft_revisions",
+        ["draft_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_subject_memory_draft_revision_page",
+        "business_subject_memory_draft_revisions",
+        ["draft_id", "revision"],
         unique=False,
     )
 
@@ -211,12 +260,348 @@ def upgrade() -> None:
         unique=False,
     )
 
+    # 垂直服务实例与 Workflow 任务是两个独立层级。实例表保存服务会话、主体、焦点谱系
+    # 和短租约；完整 DAG 状态仍只保存在 business_workflow_tasks。当前项目采用数据库
+    # 断代策略，因此这些表直接进入当前基线，不另建兼容旧业务库的增量 migration。
+    op.create_table(
+        "business_service_invocations",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("service_version", sa.String(length=64), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("thread_id", sa.String(length=64), nullable=True),
+        sa.Column("subject_id", sa.String(length=128), nullable=True),
+        sa.Column("parent_invocation_id", sa.String(length=64), nullable=True),
+        sa.Column("root_invocation_id", sa.String(length=64), nullable=False),
+        sa.Column("return_to_invocation_id", sa.String(length=64), nullable=True),
+        sa.Column("depth", sa.Integer(), nullable=False),
+        sa.Column("call_mode", sa.String(length=32), nullable=False),
+        sa.Column("status", sa.String(length=32), nullable=False),
+        sa.Column("execution_token", sa.String(length=64), nullable=True),
+        sa.Column(
+            "execution_lease_expires_at", sa.DateTime(timezone=True), nullable=True
+        ),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    for column in (
+        "service_id",
+        "owner_id",
+        "scope_id",
+        "thread_id",
+        "subject_id",
+        "parent_invocation_id",
+        "root_invocation_id",
+        "status",
+        "execution_token",
+    ):
+        op.create_index(
+            f"ix_business_service_invocations_{column}",
+            "business_service_invocations",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_invocation_owner_scope_service",
+        "business_service_invocations",
+        ["owner_id", "scope_id", "service_id", "updated_at"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_service_invocation_owner_service_subject",
+        "business_service_invocations",
+        ["owner_id", "service_id", "subject_id", "updated_at"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_service_invocation_owner_root",
+        "business_service_invocations",
+        ["owner_id", "root_invocation_id", "depth"],
+        unique=False,
+    )
+
+    # 每个 Capability Run 只保存服务级状态和 Workflow task_id 关联。idempotency_key
+    # 全局唯一，防止同一个已受检能力调用因网络重投生成两份外部操作或两张 Workflow。
+    op.create_table(
+        "business_service_capability_runs",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("invocation_id", sa.String(length=64), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("service_version", sa.String(length=64), nullable=False),
+        sa.Column("capability_id", sa.String(length=128), nullable=False),
+        sa.Column("capability_version", sa.String(length=64), nullable=False),
+        sa.Column("executor_kind", sa.String(length=24), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("subject_id", sa.String(length=128), nullable=True),
+        sa.Column("status", sa.String(length=32), nullable=False),
+        sa.Column("workflow_task_id", sa.String(length=64), nullable=True),
+        sa.Column("idempotency_key", sa.String(length=256), nullable=False),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "idempotency_key",
+            name="uq_business_service_capability_run_idempotency",
+        ),
+    )
+    for column in (
+        "invocation_id",
+        "service_id",
+        "capability_id",
+        "owner_id",
+        "subject_id",
+        "status",
+        "workflow_task_id",
+    ):
+        op.create_index(
+            f"ix_business_service_capability_runs_{column}",
+            "business_service_capability_runs",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_run_owner_invocation",
+        "business_service_capability_runs",
+        ["owner_id", "invocation_id", "updated_at"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_service_run_owner_capability",
+        "business_service_capability_runs",
+        ["owner_id", "service_id", "capability_id", "updated_at"],
+        unique=False,
+    )
+
+    # 焦点是导航指针，不是实例所有权或生命周期。复合主键保证同一会话可以分别聚焦
+    # 不同垂直服务，也不会让切换客户覆盖仍在运行的其它 ServiceInvocation。
+    op.create_table(
+        "business_service_focuses",
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("invocation_id", sa.String(length=64), nullable=False),
+        sa.Column("history_json", sa.JSON(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("owner_id", "scope_id", "service_id"),
+    )
+    op.create_index(
+        "ix_business_service_focuses_invocation_id",
+        "business_service_focuses",
+        ["invocation_id"],
+        unique=False,
+    )
+
+    # 服务级交互只处理实例歧义、路由补充和服务操作确认，不替代 WorkflowInteraction。
+    op.create_table(
+        "business_service_interactions",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("service_version", sa.String(length=64), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("invocation_id", sa.String(length=64), nullable=True),
+        sa.Column("kind", sa.String(length=32), nullable=False),
+        sa.Column("status", sa.String(length=32), nullable=False),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    for column in ("service_id", "owner_id", "scope_id", "invocation_id", "status"):
+        op.create_index(
+            f"ix_business_service_interactions_{column}",
+            "business_service_interactions",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_interaction_pending",
+        "business_service_interactions",
+        ["owner_id", "scope_id", "service_id", "status", "created_at"],
+        unique=False,
+    )
+
+    # Receipt 是 Lead 一轮请求进入某个垂直服务时的唯一收据。先原子 claim，再允许
+    # ServiceAgent 和 Capability 执行；最终响应写回同一行。这样即使 Lead 在同一轮
+    # 重复调用 Tool，也只会复用稳定结果，不会重复创建任务或重复消费 Interaction。
+    op.create_table(
+        "business_service_request_receipts",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("request_id", sa.String(length=64), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("lead_turn_key", sa.String(length=256), nullable=False),
+        sa.Column("request_fingerprint", sa.String(length=64), nullable=False),
+        sa.Column("claim_status", sa.String(length=32), nullable=False),
+        sa.Column("claim_token", sa.String(length=64), nullable=False),
+        sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("response_kind", sa.String(length=32), nullable=True),
+        sa.Column("response_fingerprint", sa.String(length=64), nullable=True),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "owner_id",
+            "scope_id",
+            "service_id",
+            "lead_turn_key",
+            name="uq_business_service_receipt_turn",
+        ),
+    )
+    for column in (
+        "request_id",
+        "owner_id",
+        "scope_id",
+        "service_id",
+        "claim_status",
+        "response_kind",
+    ):
+        op.create_index(
+            f"ix_business_service_request_receipts_{column}",
+            "business_service_request_receipts",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_receipt_claim",
+        "business_service_request_receipts",
+        ["claim_status", "lease_expires_at"],
+        unique=False,
+    )
+
+    # Attempt 把“一次 Capability Tool Call”从长期 ServiceInvocation 中拆出来。
+    # 输入校验失败只终结当前 Attempt；执行结果不确定则保留为 INDETERMINATE，等待后续
+    # 对账。没有这张表时，模型协议错误容易误伤整条 Primary Run，也无法安全判断重试。
+    op.create_table(
+        "business_service_capability_attempts",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("request_id", sa.String(length=64), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("service_version", sa.String(length=64), nullable=False),
+        sa.Column("capability_id", sa.String(length=128), nullable=False),
+        sa.Column("capability_version", sa.String(length=64), nullable=False),
+        sa.Column("invocation_id", sa.String(length=64), nullable=True),
+        sa.Column("capability_run_id", sa.String(length=64), nullable=True),
+        sa.Column("workflow_task_id", sa.String(length=64), nullable=True),
+        sa.Column("service_interaction_id", sa.String(length=64), nullable=True),
+        sa.Column("tool_call_id", sa.String(length=256), nullable=False),
+        sa.Column("status", sa.String(length=32), nullable=False),
+        sa.Column("phase", sa.String(length=32), nullable=False),
+        sa.Column("side_effect_state", sa.String(length=32), nullable=False),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "owner_id",
+            "request_id",
+            "capability_id",
+            "tool_call_id",
+            name="uq_business_service_attempt_tool_call",
+        ),
+    )
+    for column in (
+        "request_id",
+        "owner_id",
+        "scope_id",
+        "service_id",
+        "capability_id",
+        "invocation_id",
+        "capability_run_id",
+        "workflow_task_id",
+        "service_interaction_id",
+        "status",
+        "phase",
+    ):
+        op.create_index(
+            f"ix_business_service_capability_attempts_{column}",
+            "business_service_capability_attempts",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_attempt_request",
+        "business_service_capability_attempts",
+        ["owner_id", "request_id", "created_at"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_business_service_attempt_run",
+        "business_service_capability_attempts",
+        ["owner_id", "capability_run_id", "status", "created_at"],
+        unique=False,
+    )
+
+    # 路由决定只追加，保存规则/AI/用户选择的来源、目标和有限模型用量，便于解释为什么
+    # 进入某项 Capability；它不保存完整 Provider 消息，也不承担当前运行状态读取。
+    op.create_table(
+        "business_service_routing_decisions",
+        sa.Column("id", sa.String(length=64), nullable=False),
+        sa.Column("service_id", sa.String(length=128), nullable=False),
+        sa.Column("service_version", sa.String(length=64), nullable=False),
+        sa.Column("owner_id", sa.String(length=64), nullable=False),
+        sa.Column("scope_id", sa.String(length=128), nullable=False),
+        sa.Column("invocation_id", sa.String(length=64), nullable=True),
+        sa.Column("source", sa.String(length=32), nullable=False),
+        sa.Column("selected_capability_id", sa.String(length=128), nullable=True),
+        sa.Column("target_decision_kind", sa.String(length=32), nullable=True),
+        sa.Column("target_reason_code", sa.String(length=64), nullable=True),
+        sa.Column("target_state_fingerprint", sa.String(length=64), nullable=True),
+        sa.Column("target_candidate_ids_json", sa.JSON(), nullable=False),
+        sa.Column("target_repair_round", sa.Integer(), nullable=False),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.PrimaryKeyConstraint("id"),
+    )
+    for column in (
+        "service_id",
+        "owner_id",
+        "scope_id",
+        "invocation_id",
+        "selected_capability_id",
+        "target_decision_kind",
+        "target_reason_code",
+    ):
+        op.create_index(
+            f"ix_business_service_routing_decisions_{column}",
+            "business_service_routing_decisions",
+            [column],
+            unique=False,
+        )
+    op.create_index(
+        "ix_business_service_decision_owner_scope",
+        "business_service_routing_decisions",
+        ["owner_id", "scope_id", "service_id", "created_at"],
+        unique=False,
+    )
+
 
 def downgrade() -> None:
-    """按依赖反序删除初始 schema 中的事件、任务与主体记忆表。"""
+    """按依赖反序删除服务、工作流与主体记忆初始表。"""
 
+    op.drop_table("business_service_routing_decisions")
+    op.drop_table("business_service_capability_attempts")
+    op.drop_table("business_service_request_receipts")
+    op.drop_table("business_service_interactions")
+    op.drop_table("business_service_focuses")
+    op.drop_table("business_service_capability_runs")
+    op.drop_table("business_service_invocations")
     op.drop_table("business_workflow_task_events")
     op.drop_table("business_workflow_tasks")
-    op.drop_table("business_subject_memory_candidates")
+    op.drop_table("business_subject_memory_draft_revisions")
+    op.drop_table("business_subject_memory_drafts")
     op.drop_table("business_subject_memory_revisions")
     op.drop_table("business_subject_memories")

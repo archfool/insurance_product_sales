@@ -2,26 +2,30 @@
 
 所有端点均以 DeerFlow Gateway 认证中间件解析出的用户作为资源所有者，绝不从
 请求体、路径参数或查询参数中接受用户标识。路由层只负责 HTTP 输入输出、认证
-边界和领域异常转换；客户档案的版本控制、候选记忆确认与工作流状态迁移均由
+边界和领域异常转换；客户档案的版本控制、Draft 确认与工作流状态迁移均由
 保险领域服务处理。
 """
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Literal
+from typing import Any
 
 from deerflow.runtime.user_context import get_effective_user_id
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from business_platform.integrations.deerflow.runtime import get_insurance_service
 from business_platform.subject_memory import (
-    MAX_MEMORY_PAGE_SIZE,
+    DeletedSubjectMemoryDocument,
     MemoryConflictError,
     MemoryModuleNotRegisteredError,
     MemoryUpdateSource,
-    SubjectMemoryCandidate,
+)
+from business_platform.verticals.insurance.customer_profile_service import (
+    CustomerProfileRecord,
+    CustomerProfileWriteBlockedError,
+    CustomerProfileWriteContext,
+    CustomerProfileWritePurpose,
 )
 from business_platform.verticals.insurance.models import CoverageNeeds, CustomerProfile
 from business_platform.verticals.insurance.plan_recommendation import (
@@ -50,12 +54,13 @@ class ProfileEnvelope(BaseModel):
     version: int
 
 
-class ProfilePatchRequest(BaseModel):
-    """客户档案的局部更新请求，使用 JSON Pointer 表达替换操作。
+class ProfileUpdateRequest(BaseModel):
+    """客户档案的完整文档更新请求。
 
-    ``patch`` 的键是 JSON Pointer 路径、值是对应路径的新值。领域层会在写入前
-    将更新结果校验为 ``CustomerProfile``。用户明确提交的修改可直接生效；模型
-    推断出的修改则会创建候选项，等待用户确认后才写回正式档案。
+    客户端必须先读取完整档案和 ``version``，修改需要改变的业务内容后，把完整
+    ``CustomerProfile`` 与 ``expected_version`` 一并提交。领域层会自动计算内部审计
+    差异；HTTP 不再暴露 JSON Pointer Patch。本入口只接受用户明确提交的修改。模型推断
+    必须进入垂直服务的 Draft + Confirmation 流程，不能经 HTTP 参数冒充明确事实。
 
     ``task_id`` 只用于“正式更新成功后继续同一保障检视”。领域服务会验证该任务属于
     当前 owner、确实是保障检视且绑定同一个 customer；不提供时只更新档案，不会猜测
@@ -63,26 +68,26 @@ class ProfilePatchRequest(BaseModel):
     """
 
     expected_version: int = Field(ge=1)
-    patch: dict[str, Any] = Field(description="JSON Pointer 路径到替换值的映射")
-    source: Literal["user_explicit", "model_inference"] = "user_explicit"
+    profile: CustomerProfile
     reason: str = ""
     thread_id: str | None = None
     task_id: str | None = None
 
 
-class ProfilePatchResponse(BaseModel):
-    """客户档案局部更新的响应，按更新来源返回不同结果。
+class ProfileUpdateResponse(BaseModel):
+    """用户明确提交完整客户档案后的响应。"""
 
-    明确用户更新成功时返回 ``profile`` 和新 ``version``；请求携带保障检视
-    ``task_id`` 时还返回已显式刷新记忆并继续推进的 ``task``。模型推断更新时返回
-    ``candidate``，其余字段为空，表示正式档案和尚未确认的任务记忆都没有变更。
-    """
-
-    profile: CustomerProfile | None = None
-    version: int | None = None
-    candidate: SubjectMemoryCandidate | None = None
+    record: CustomerProfileRecord
     # 请求携带 coverage review task_id 且明确事实成功提交时，返回已刷新并继续推进的任务。
     task: TaskInstance | None = None
+
+
+class ProfileDeleteRequest(BaseModel):
+    """按乐观锁版本逻辑删除整份客户档案的请求。"""
+
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=1)
+    thread_id: str | None = None
 
 
 class StartCoverageReviewRequest(BaseModel):
@@ -96,14 +101,15 @@ class StartCoverageReviewRequest(BaseModel):
 
 
 class StartPlanRecommendationRequest(BaseModel):
-    """创建方案推荐任务时可提前提供的客户信息和会话上下文。
+    """为已经明确且已有正式档案的客户创建方案推荐任务。
 
-    ``customer_id`` 刻意允许为空，使 HTTP 调用方也能启动后由工作流追问编码；错误编码
-    只会得到新的输入请求，不会创建客户。八维需求和年度预算都属于可选的跨轮输入，
-    仍需经过领域 Task Schema 和阶段 1 Review，路由层不会直接写客户档案。
+    HTTP 没有 ServiceAgent 的启动前 Input 对话，因此 ``customer_id`` 必须在请求中非空。
+    ``InsuranceService`` 会在创建 Task 前核对当前 owner 能读取正式档案。八维需求和年度
+    预算仍是可选业务输入，并继续经过领域 Task Schema 和阶段 1 Review；路由层不会直接
+    写客户档案。
     """
 
-    customer_id: str | None = None
+    customer_id: str = Field(min_length=1)
     coverage_needs: CoverageNeeds | None = None
     premium_budget: AnnualPremiumBudget | None = None
     thread_id: str | None = None
@@ -183,6 +189,15 @@ def _domain_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc).strip("'"))
     if isinstance(exc, (MemoryConflictError, WorkflowStateError)):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, CustomerProfileWriteBlockedError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "error": "customer profile write is blocked by active plan review",
+                "customer_id": exc.customer_id,
+                "reviews": [item.model_dump(mode="json") for item in exc.reviews],
+            },
+        )
     if isinstance(exc, (ValueError, ValidationError)):
         return HTTPException(status_code=422, detail=str(exc))
     return HTTPException(status_code=500, detail="insurance domain operation failed")
@@ -196,10 +211,17 @@ async def create_customer_profile(
 
     service = get_insurance_service()
     try:
-        profile, version = await service.customer_profiles.create(
-            owner_id=await _owner_id(request), profile=body
+        owner_id = await _owner_id(request)
+        record = await service.customer_profiles.create_profile(
+            owner_id=owner_id,
+            profile=body,
+            source=MemoryUpdateSource.USER_EXPLICIT,
+            context=CustomerProfileWriteContext(
+                owner_id=owner_id,
+                purpose=CustomerProfileWritePurpose.USER_SERVICE,
+            ),
         )
-        return ProfileEnvelope(profile=profile, version=version)
+        return ProfileEnvelope(profile=record.profile, version=record.version)
     except Exception as exc:
         raise _domain_error(exc) from exc
 
@@ -209,7 +231,7 @@ async def get_customer_profile(customer_id: str, request: Request) -> ProfileEnv
     """读取当前认证用户拥有的客户档案；不存在或无权访问时返回 404。"""
 
     try:
-        result = await get_insurance_service().customer_profiles.get(
+        result = await get_insurance_service().customer_profiles.read_profile(
             owner_id=await _owner_id(request),
             customer_id=customer_id,
         )
@@ -217,28 +239,22 @@ async def get_customer_profile(customer_id: str, request: Request) -> ProfileEnv
         raise _domain_error(exc) from exc
     if result is None:
         raise HTTPException(status_code=404, detail="customer profile not found")
-    profile, version = result
-    return ProfileEnvelope(profile=profile, version=version)
+    return ProfileEnvelope(profile=result.profile, version=result.version)
 
 
-@router.patch("/customers/{customer_id}", response_model=ProfilePatchResponse)
-async def patch_customer_profile(
+@router.put("/customers/{customer_id}", response_model=ProfileUpdateResponse)
+async def update_customer_profile(
     customer_id: str,
-    body: ProfilePatchRequest,
+    body: ProfileUpdateRequest,
     request: Request,
-) -> ProfilePatchResponse:
-    """按版本号局部更新客户档案，或创建待确认的模型推断候选项。
+) -> ProfileUpdateResponse:
+    """按版本号提交用户明确提供的完整客户档案。
 
     传入的版本号落后于当前档案时，领域服务会报告 409，客户端应先重新读取后
     再基于最新版本提交修改。
     """
 
     owner_id = await _owner_id(request)
-    source = (
-        MemoryUpdateSource.MODEL_INFERENCE
-        if body.source == "model_inference"
-        else MemoryUpdateSource.USER_EXPLICIT
-    )
     try:
         service = get_insurance_service()
         if body.task_id is not None:
@@ -247,98 +263,59 @@ async def patch_customer_profile(
                 task_id=body.task_id,
                 customer_id=customer_id,
                 expected_version=body.expected_version,
-                patch=body.patch,
-                inferred=body.source == "model_inference",
+                profile=body.profile,
                 reason=body.reason,
                 thread_id=body.thread_id,
             )
-            if task is None:
-                return ProfilePatchResponse(candidate=result)
-            return ProfilePatchResponse(
-                profile=result["profile"],
-                version=result["version"],
+            return ProfileUpdateResponse(
+                record=CustomerProfileRecord(
+                    profile=result["profile"],
+                    version=result["version"],
+                ),
                 task=task,
             )
-        (
-            profile,
-            version,
-            candidate,
-        ) = await service.customer_profiles.update(
+        result = await service.customer_profiles.update_profile(
             owner_id=owner_id,
             customer_id=customer_id,
             expected_version=body.expected_version,
-            patch=body.patch,
-            source=source,
+            profile=body.profile,
+            source=MemoryUpdateSource.USER_EXPLICIT,
             reason=body.reason,
-            thread_id=body.thread_id,
-            task_id=body.task_id,
+            context=CustomerProfileWriteContext(
+                owner_id=owner_id,
+                purpose=CustomerProfileWritePurpose.USER_SERVICE,
+                thread_id=body.thread_id,
+                task_id=body.task_id,
+            ),
         )
-        return ProfilePatchResponse(
-            profile=profile, version=version, candidate=candidate
-        )
+        return ProfileUpdateResponse(record=result)
     except Exception as exc:
         raise _domain_error(exc) from exc
 
 
-@router.get(
-    "/customers/{customer_id}/candidates", response_model=list[SubjectMemoryCandidate]
+@router.delete(
+    "/customers/{customer_id}",
+    response_model=DeletedSubjectMemoryDocument,
 )
-async def list_profile_candidates(
+async def delete_customer_profile(
     customer_id: str,
+    body: ProfileDeleteRequest,
     request: Request,
-    pending_only: bool = False,
-    limit: int = Query(default=100, ge=1, le=MAX_MEMORY_PAGE_SIZE),
-    after_created_at: datetime | None = None,
-    after_id: str | None = None,
-) -> list[SubjectMemoryCandidate]:
-    """分页读取客户档案的主体记忆候选项。
+) -> DeletedSubjectMemoryDocument:
+    """按版本逻辑删除整份客户档案，并保留最后快照和 revision 审计。"""
 
-    可用 ``pending_only`` 仅查看等待用户确认的推断；``after_created_at`` 与
-    ``after_id`` 共同构成稳定游标，避免相同创建时间的数据在翻页时遗漏或重复。
-    """
-
+    owner_id = await _owner_id(request)
     try:
-        return await get_insurance_service().customer_profiles.list_candidates(
-            owner_id=await _owner_id(request),
+        return await get_insurance_service().customer_profiles.delete_profile(
+            owner_id=owner_id,
             customer_id=customer_id,
-            pending_only=pending_only,
-            limit=limit,
-            after_created_at=after_created_at,
-            after_id=after_id,
-        )
-    except Exception as exc:
-        raise _domain_error(exc) from exc
-
-
-@router.post("/candidates/{candidate_id}/accept", response_model=ProfileEnvelope)
-async def accept_profile_candidate(
-    candidate_id: str, request: Request
-) -> ProfileEnvelope:
-    """接受当前用户的候选记忆，并返回已写入正式档案的新版本。"""
-
-    try:
-        (
-            profile,
-            version,
-        ) = await get_insurance_service().customer_profiles.accept_candidate(
-            candidate_id,
-            owner_id=await _owner_id(request),
-        )
-        return ProfileEnvelope(profile=profile, version=version)
-    except Exception as exc:
-        raise _domain_error(exc) from exc
-
-
-@router.post("/candidates/{candidate_id}/reject", response_model=SubjectMemoryCandidate)
-async def reject_profile_candidate(
-    candidate_id: str, request: Request
-) -> SubjectMemoryCandidate:
-    """拒绝当前用户的候选记忆，并返回记录后的候选项状态。"""
-
-    try:
-        return await get_insurance_service().customer_profiles.reject_candidate(
-            candidate_id,
-            owner_id=await _owner_id(request),
+            expected_version=body.expected_version,
+            reason=body.reason,
+            context=CustomerProfileWriteContext(
+                owner_id=owner_id,
+                purpose=CustomerProfileWritePurpose.USER_SERVICE,
+                thread_id=body.thread_id,
+            ),
         )
     except Exception as exc:
         raise _domain_error(exc) from exc
@@ -375,22 +352,14 @@ async def start_plan_recommendation(
     body: StartPlanRecommendationRequest,
     request: Request,
 ) -> TaskInstance:
-    """创建保险方案推荐任务；客户编码为空或错误时由阶段 1 继续追问。"""
+    """为当前 owner 可访问的正式客户档案创建保险方案推荐任务。"""
 
     try:
         return await get_insurance_service().start_plan_recommendation(
             owner_id=await _owner_id(request),
             customer_id=body.customer_id,
-            coverage_needs=(
-                body.coverage_needs.model_dump(mode="json")
-                if body.coverage_needs is not None
-                else None
-            ),
-            premium_budget=(
-                body.premium_budget.model_dump(mode="json")
-                if body.premium_budget is not None
-                else None
-            ),
+            coverage_needs=body.coverage_needs,
+            premium_budget=body.premium_budget,
             thread_id=body.thread_id,
         )
     except Exception as exc:

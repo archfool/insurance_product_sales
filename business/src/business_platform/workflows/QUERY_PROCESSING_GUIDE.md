@@ -3,8 +3,14 @@
 这是一份面向初学者的代码导读。读完后，你应该能从一条用户输入出发，找到它经过的模块，
 知道为什么有些请求只生成普通回答、有些会创建业务任务，并能从症状反推该看哪里。
 
-本文以当前的保险保障检视为例，同时说明通用工作流模块的职责。
+本文早期章节以已经退役的保险保障检视入口为例，同时说明通用工作流模块的职责。
 文中的 Query 特指聊天用户消息；直接调用 HTTP API 是另一类请求，不会创建聊天 Run。
+
+> **当前入口说明（2026-08-12）**：`insurance_coverage_review` 已经没有产品 Tool 配置入口，
+> 下面以它为名的调用和排障步骤只用于阅读历史架构，不要继续优化、恢复或复制。当前 Lead
+> Agent 只进入垂直服务 Tool：客户档案使用 `insurance_customer_profile_service`，保险方案
+> 使用 `insurance_plan_service`，教学指导使用 `tutorial_guidance_service`。Lead 只传用户原话，
+> 具体 Capability 和 Workflow 操作由服务内部 `ServiceAgent` 决定。
 
 > 最重要的结论：自然语言 Query 不会直接进入 WorkflowEngine。聊天消息总是先经过 Lead Agent；
 > 只有某个 Tool 调用或任务相关 HTTP API 明确要求创建、查询或推进任务时，才会进入
@@ -85,7 +91,7 @@ flowchart TD
 
 | 名称 | 它是什么 | 例子 |
 | --- | --- | --- |
-| DeerFlow Tool | 给 Lead Agent / 模型调用的 LangChain Tool | insurance_coverage_review |
+| DeerFlow Tool | 给 Lead Agent / 模型调用的 LangChain Tool | insurance_plan_service |
 | Workflow Skill / Handler | 工作流内部固定执行的 Python 能力，不直接暴露给模型 | insurance-analyze-life |
 | SKILL.md | 给 Agent 的说明或行为指引文件，不是 Workflow Skill | insurance-customer-onboarding |
 
@@ -125,7 +131,7 @@ Tool 的定义和 Tool 的可见性是两件事：
 4. [Lead Agent 工厂](../../../../backend/packages/harness/deerflow/agents/lead_agent/agent.py) 还会应用自定义 Agent 的 tool_groups、Skill 的 allowed-tools 和 deferred-tool 策略；
 5. 最终 Tool 列表才传给 LangChain 的 create_agent()。
 
-排查“为什么模型没有调用 insurance_coverage_review”时，除了 @tool，还要确认：
+排查“为什么模型没有调用当前垂直服务 Tool”时，除了 @tool，还要确认：
 
 - 运行中的 config.yaml 是否包含该 Tool 映射；
 - 当前 Agent 的 tool_groups 是否包含 insurance；
@@ -311,23 +317,24 @@ LLM Tool 决定与 Handler 结果共同决定步骤状态：
 | 异常、超时或不合法结果 | FAILED | 错误保留在任务和步骤快照中 |
 
 `invalid_tool_calls` 如果来自 `function.arguments` JSON 解析失败，Workflow 日志会直接
-记录参数类型、长度和 `JSONDecodeError.msg/line/column/position`，不会再用包含完整
-malformed arguments 的错误前缀代替诊断。发送给模型的下一次修复提示只包含固定错误
-消息与 `line/column/position`；服务端不会自动补全 JSON，也不会把诊断解析结果交给
+记录参数类型、长度和 `JSONDecodeError.msg/line/column/position`，并额外通过
+`WorkflowAgent damaged original Tool JSON` 完整记录损坏的原始 JSON、模型输入、模型响应
+和实际 Tool Schema。发送给模型的下一次修复提示仍只包含固定错误消息与
+`line/column/position`；服务端不会自动补全 JSON，也不会把完整坏参数或诊断解析结果交给
 Handler。
 
 一个分支等待输入时，引擎仍会尽量继续不依赖该输入的其他并行分支；它不会丢弃已经完成的结果。
-教学入口的 `tutorial_guidance_task` 在 `WAITING_INPUT` 时不返回完整
-`TaskInstance`，而返回精简 interactions；每项都包含实际等待任务的 `task_id`、稳定
-`interaction_id`、`step_id`、`path`、`prompt`、`reason` 和 `sensitive`。Lead Agent
-应直接展示 prompt，并在下一轮使用这两个 ID 提交真实字段名组成的 `input_patch`。
+教学入口已经迁移为 `tutorial_guidance_service`。它在 `WAITING_INPUT` 时通过普通
+`ToolMessage.content + artifact + status` 返回强类型待答项；可信 Continuation 保存真实 Run
+和 Interaction 定位。Lead Agent 只展示问题并传递用户下一轮原话，不再自己构造
+`task_id`、`interaction_id` 或 `input_patch`。
 
 ## 5. 多轮对话如何继续同一个任务
 
 任务等待用户时，当前 Agent Run 可以结束。用户的下一条消息会再次从第 3 节的 Lead Agent 路径开始；
 没有常驻协程在后台等用户回复。
 
-### 推荐路径：先读取交互，再精确回答
+### 历史保障检视路径：只用于阅读，不再作为产品调用说明
 
 1. 调用 insurance_coverage_review(action="interactions", task_id=...)；
 2. 从返回值读取 task_id、interaction_id 和问题；
@@ -352,17 +359,11 @@ Handler。
 如果 Handler 提示 `/financial/liabilities` 缺失，这个 path 只是“缺哪项事实”的标识，
 不是自动写入规则。保障检视的 `TaskInstance.input_data` 只保存检视参数，系统读取的
 版本化资料在 `TaskInstance.memory_context`；两者都不允许直接写入客户档案字段。要让
-该事实成为后续检视可信输入，应通过客户档案 Tool/API 提交 JSON Pointer Patch，并把
-实际保障检视 `task_id` 一同交给更新入口。明确事实提交成功后，服务显式刷新根任务记忆
-并继续步骤；模型推断候选未确认时不会刷新。例如业务 Patch 是：
-
-~~~json
-{
-  "patch": {
-    "/financial/liabilities": []
-  }
-}
-~~~
+该事实成为后续检视可信输入，应先通过客户档案服务读取完整 `CustomerProfile` 和 version，
+只修改 `financial.liabilities`，再把其余字段原样保留的完整文档、`expected_version` 和
+实际保障检视 `task_id` 一同提交。HTTP 使用 PUT；对话侧只进入
+`insurance_customer_profile_service`，由服务内部执行相同步骤。明确事实提交成功后，
+领域服务显式刷新根任务记忆并继续；模型推断 Candidate 未确认时不会刷新。
 
 空数组表示“已确认没有负债”；`null` 或 `None` 表示“仍未知”。客户档案模块会校验
 完整 `CustomerProfile`、记录字段来源并递增版本；引擎不会把用户原话自动解析成 JSON，
@@ -372,11 +373,11 @@ Handler。
 
 | 目的 | 推荐动作 | 结果 |
 | --- | --- | --- |
-| 只回答当前任务的一项问题 | interactions → respond | patch 写入当前 TaskInstance.input_data，精确恢复步骤 |
-| 写入客户正式事实，并使用最新档案继续检视 | `insurance_update_customer_profile(..., task_id=实际保障检视任务)`，或 HTTP PATCH 携带 `task_id` | 档案版本递增；显式刷新根 `memory_context`，取消旧资料请求并继续任务 |
+| 只回答当前任务的一项问题 | interactions → respond | input_patch 写入当前 TaskInstance.input_data，精确恢复步骤 |
+| 写入客户正式事实，并使用最新档案继续检视 | 进入 `insurance_customer_profile_service`，或 HTTP PUT 提交完整 Profile、version 和实际保障检视 task_id | 档案版本递增；显式刷新根 `memory_context`，取消旧资料请求并继续任务 |
 
-[CustomerProfileMemoryModule.update()](../verticals/insurance/profile.py) 使用 JSON Pointer，
-例如 `/financial/liabilities` → `[]`。之后
+[CustomerProfileService.update_profile()](../verticals/insurance/customer_profile_service.py)
+只接受完整文档，并由通用记忆基类在内部计算审计差异。之后
 [InsuranceService.update_profile_and_advance()](../verticals/insurance/service.py) 调用
 公共 `refresh_memory_context()`；保障检视是纯只读根任务，Engine 会取消旧 INPUT 交互，
 把整张 DAG 恢复为 `PENDING` 并从新上下文重算，避免已完成节点继续引用旧档案。它不会
@@ -393,6 +394,10 @@ Task focus 只是会话导航状态：它不创建、推进、暂停任务，也
 
 | 用途 | HTTP 入口 | 服务方法 |
 | --- | --- | --- |
+| 创建客户档案 | POST /api/insurance/customers | `customer_profiles.create_profile()` |
+| 读取客户档案 | GET /api/insurance/customers/{customer_id} | `customer_profiles.read_profile()` |
+| 整文档更新 | PUT /api/insurance/customers/{customer_id} | `customer_profiles.update_profile()` |
+| 逻辑删除 | DELETE /api/insurance/customers/{customer_id} | `customer_profiles.delete_profile()` |
 | 创建保障检视 | POST /api/insurance/customers/{customer_id}/coverage-reviews | start_coverage_review() |
 | 查询任务 | GET /api/insurance/tasks/{task_id} | `tasks.get_task()` |
 | 读取待答交互 | GET /api/insurance/tasks/{task_id}/interactions | `tasks.get_pending_interactions()` |
@@ -400,7 +405,8 @@ Task focus 只是会话导航状态：它不创建、推进、暂停任务，也
 | 使用冻结快照继续 | POST /api/insurance/tasks/{task_id}/advance | advance_task() |
 
 普通 `advance` 不会读取最新正式档案。若本次档案修改是在回答保障检视的缺失资料，
-应通过 `PATCH /api/insurance/customers/{customer_id}` 同时提交实际等待中的 `task_id`；
+应通过 `PUT /api/insurance/customers/{customer_id}` 同时提交完整 Profile、version 和实际
+等待中的 `task_id`；
 领域服务会先更新档案，再显式刷新根 `memory_context` 并继续任务。
 
 HTTP Router 从 request.state.user 取得 owner_id；模型 Tool 从 ToolRuntime 取得 owner_id。两条入口都不相信
@@ -454,9 +460,9 @@ Handler。对于有外部副作用的 Skill，引擎会记录外部效果账本�
 | --- | --- | --- |
 | 浏览器没有流式响应 | Network、Nginx、stream_run() | 请求未到 Gateway，或认证 / 线程权限失败 |
 | Run 创建了但模型没有保险 Tool | config.yaml、get_available_tools()、Lead Agent 策略 | 未配置、被 tool group 或 Skill 过滤 |
-| Agent 回复了文字但没有任务 | 本轮 tool_calls、insurance_coverage_review() | 模型没有选 Tool，或 Tool 参数错误 |
+| Agent 回复了文字但没有任务 | 本轮 tool_calls、对应的 `*_service` Tool 和 `ServiceRequestReceipt` | Lead 没有选中垂直服务，或服务内部 Tool 协议在 Handler 前被拒绝 |
 | Workflow LLM 返回普通文本后步骤失败 | WorkflowAgent 协议日志、tool_choice、invalid_tool_calls | 节点要求唯一原生 Tool Call；修复尝试耗尽后以 WorkflowAgentProtocolError 失败 |
-| Workflow LLM 返回 invalid_tool_calls | `json_decode_error.msg/line/column/position`、参数类型和长度 | Provider 返回的 `function.arguments` 不是合法 JSON；修复提示只发送错误位置，不回显 malformed arguments |
+| Workflow LLM 返回 invalid_tool_calls | `WorkflowAgent damaged original Tool JSON` 中的 `damaged_original_json`、完整模型消息、完整响应和 `bound_tool_schemas`，以及 `json_decode_error.msg/line/column/position` | Provider 返回的 `function.arguments` 不是合法 JSON；完整现场只进诊断日志，修复提示仍只发送错误位置 |
 | allocate-coverage 显示“Tool JSON 连续无效，第三次修复因总时限取消” | `protocol_attempt`、`maximum_protocol_attempts`、`consecutive_tool_json_errors`、`last_protocol_error_type` | 前两次 Tool JSON 解码失败，最后一次修复未在 `agent_timeout_seconds` 总预算内完成；Handler 尚未开始 |
 | SkillExecutionTimeoutError | `handler_timeout_seconds`、Handler 自身 I/O timeout、effect ledger | 只有实际 Handler 阶段超过独立预算才使用该异常；不要再把模型准备超时归入此类 |
 | Tool 报服务未初始化 | 扩展 entry point、startup()、runtime.py | 扩展未安装、启动失败或生命周期顺序错误 |
@@ -474,8 +480,8 @@ Handler。对于有外部副作用的 Skill，引擎会记录外部效果账本�
 2. [start_run()](../../../../backend/app/gateway/services.py)；
 3. [run_agent()](../../../../backend/packages/harness/deerflow/runtime/runs/worker.py)；
 4. [make_lead_agent()](../../../../backend/packages/harness/deerflow/agents/lead_agent/agent.py)；
-5. [insurance_coverage_review()](../integrations/deerflow/tools.py)；
-6. [InsuranceService](../verticals/insurance/service.py)；
+5. [垂直服务 Tool](../integrations/deerflow/tools.py) 和 [服务 Adapter](../integrations/deerflow/service_tools.py)；
+6. [VerticalServiceRuntime](../services/orchestration.py) 和对应领域服务；
 7. [WorkflowEngine.advance()](engine.py)；
 8. [TaskStateController](control.py)；
 9. [TaskRepository](repository.py) 或 [SQL 持久化实现](persistence.py)。
@@ -487,8 +493,8 @@ Handler。对于有外部副作用的 Skill，引擎会记录外部效果账本�
 | 模型调用保险能力的描述或参数 | [tools.py](../integrations/deerflow/tools.py) | config.example.yaml、Tool 测试、Agent tool group |
 | 保险 HTTP 接口 | [router.py](../integrations/deerflow/router.py) | InsuranceService、认证和错误映射测试 |
 | 客户字段、校验或事实来源 | [insurance/models.py](../verticals/insurance/models.py)、[profile.py](../verticals/insurance/profile.py) | Subject Memory 兼容性、迁移、测试 |
-| DAG 拓扑或步骤绑定 | [coverage_review/workflow.py](../verticals/insurance/coverage_review/workflow.py) | 发布新的 definition version，不要悄悄改历史步骤 ID |
-| 计算公式或报告 | [calculator.py](../verticals/insurance/coverage_review/calculator.py)、[workflow.py](../verticals/insurance/coverage_review/workflow.py) | 完整资料和缺失资料测试 |
+| 当前保险方案 DAG 拓扑或步骤绑定 | [plan_recommendation/workflow.py](../verticals/insurance/plan_recommendation/workflow.py) | 按当前断代策略同步定义、子 Workflow 和服务输出合同 |
+| 历史保障检视计算或 Workflow | `coverage_review/` 历史模块 | 已无产品入口，不再常规修改或作为新实现模板 |
 | 通用交互、状态汇总 | [control.py](control.py)、[models.py](models.py) | engine.py、历史快照兼容性 |
 | CAS、租约或任务树 | [engine.py](engine.py)、[repository.py](repository.py)、[orchestration.py](orchestration.py) | SQL 与内存仓储一致性、外部副作用安全 |
 | 启动、存储选择或路由挂载 | [extension.py](../integrations/deerflow/extension.py)、[runtime.py](../integrations/deerflow/runtime.py) | Gateway extension 生命周期和迁移 |

@@ -40,8 +40,9 @@
 `StepAgentMode.DISABLED` 直接 Handler，研究、写作和审阅步骤继续使用强制唯一 Tool 的
 LLM 协议；缺少主题时 Tool 返回带真实 `task_id + interaction_id` 的精简
 `WAITING_INPUT` 摘要。`TutorialService` 将该 Catalog 接入 Gateway 的持久化和模型
-工厂，但固定使用空的主体记忆目录；Lead Agent 只有在用户明确要求启动编码为 10086
-的教学指导任务时才应调用 `tutorial_guidance_task`。默认 Lead Agent 也会自动发现
+工厂，但固定使用空的主体记忆目录；Lead Agent 只有在用户明确要求启动或继续编码为
+10086 的教学指导任务时才应调用 `tutorial_guidance_service`，并且只传用户原话。具体
+`start/respond/status` 等强类型命令、真实 Run 和 Interaction 由教学服务内部决定。默认 Lead Agent 也会自动发现
 [`/business-workflow-tutorial`](../skills/public/business-workflow-tutorial/SKILL.md)，用于在
 解释或创建 `TaskDefinition` / `WorkflowPipeline` DAG 时定位并遵循这个示例。
 
@@ -71,7 +72,7 @@ Handler/Agent 收到未接受原因和修改意见；关闭时反馈仍完整持
 Producer。
 
 保险方案推荐使用这一能力完成档案、保额和保费的多轮确认；真实档案只在档案 Review
-接受后的独立写入步骤更新。方案推荐 V8 延续 V3 的单平衡档口径，把档案八维目标作为
+接受后的独立写入步骤更新。方案推荐 V9 延续 V3 的单平衡档口径，把档案八维目标作为
 调整前基线，当前只生成一套 `balanced` 平衡档。模型提交责任、计划新增和可选调整依据，
 Handler 计算调整后维度目标、已有保障、缺口、顺序、成员姓名及保费合计。档案与有效
 保单差异、成员或维度未覆盖、调整说明缺失、产品/理赔覆盖不足和预算偏差都进入
@@ -79,22 +80,84 @@ Handler 计算调整后维度目标、已有保障、缺口、顺序、成员姓
 调整后目标均不会被方案 Workflow 自动写回档案；不存在的成员/分配行等不安全引用仍会
 失败，产品公司仍硬性限定为“中国平安”。阶段 4 Review 从规范化产品结果按成员逐项
 展示产品名称、关联维度/责任、保额、保费和期限，并按产品实际引用的分配行计算覆盖
-状态。V8 还把“保额分配 → 保费试算”提取为独立 Subworkflow：保额分配使用 Node
+状态。V9 保留“保额分配 → 保费试算”的独立 Subworkflow：保额分配使用 Node
 Convergence，完整产品/保费 Review 使用 Workflow Convergence，正式结果由
 `CoveragePricingResult` 同时提交同一 Run 的保额表和保费方案。V2 的单次三档完整输出
 因 Provider 长度截断而停止使用；以后恢复多档必须分步生成。
 
-V8 保留 V4 的阶段 1 约束：只修改用户明确点名的档案字段；活动档案 Review 会阻断独立
-`insurance_update_customer_profile` 写库。归档时如检测到档案版本变化，系统保留
-乐观锁并展示顶层三方合并候选，用户针对最新版本再次确认后才写入，不再因可恢复的版本
-变化直接终止整项方案任务。
+V9 保留 V4 的阶段 1 约束：只修改用户明确点名的档案字段；活动档案 Review 会由领域层
+`PlanReviewCustomerProfileWritePolicy` 阻断同一客户的全部独立正式写入，而不是只在某个
+Tool 中检查。归档时如检测到档案版本变化，系统保留乐观锁并展示顶层三方合并候选，用户
+针对最新版本再次确认后才写入，不再因可恢复的版本变化直接终止整项方案任务。
+
+垂直服务层位于 `business_platform.services`。Lead Agent 每个服务只挂一个 Gateway Tool；
+服务自己的 `ServiceAgent` 再从局部 Capability 中选择完整 Handler 或 Workflow。客户档案
+使用 `insurance_customer_profile_service`，方案推荐使用 `insurance_plan_service`，教学
+指导使用 `tutorial_guidance_service`。同一
+服务可以重复、并行和嵌套运行，运行实例、焦点、服务交互与路由决定均可持久化；Lead Agent
+不需要选择服务内部 action、Node 或 Workflow ID。
+随时 Capability 若改变了已有主结果的事实基础，会用持久化 `ServiceCoordinationPlan`
+对真实 Run 记录 `MARK_STALE`；主能力从正常入口重算完成后再记录 `CLEAR_STALE`。旧结果和
+审计历史不会被删除，服务层也不会用跳转方式回到某个 Workflow Node。
+
+Capability 如果同时包含业务 Action 和服务实例目标，可以声明执行前 `target_policy`。
+`ServiceCapabilityTargetPolicy` 会在创建 `ServiceInvocation`、取得租约、创建 Run 和调用
+Handler 之前重新读取当前状态，并返回六种判别式 `TargetPolicyDecision`。只有带真实候选的
+Repair 会回到 `ServiceAgent` 做有界修正；Input、Selection、NoAction 和拒绝都由 Runtime
+确定性结束。取得写租约后还会按最新 revision/state 再次只读决策，状态变化时不会使用旧
+候选执行。Handler、Repository 或外部操作异常不会被当成协议错误自动重试。保险方案用这项
+机制保证只有 `start` 能创建实例，`respond` 必须命中当前真实待答项和已有 Primary Run。
+
+需要主体的主 Workflow 使用 `TaskDefinition.requires_subject=True`，必须在 Task 创建前由
+Service 层收集并解析非空 `subject_id`。公共 Runtime 只核对输入、TargetPolicy、Invocation、
+Run 和 Task 的主体一致，不假设该 ID 必须对应某一种数据库文档；客户档案是否存在是保险
+方案自己的领域前置条件。`subject_id` 写入 Task 后是创建期常量，Workflow Node 和 Handler
+不能后绑定或换绑。保险方案缺少客户编码时先创建无 Invocation 的服务级 Input；编码存在但
+当前 owner 无法读取正式档案时也在创建任务前请用户核对，不会先启动一个无主体 Workflow。
+
+不需要模型选择实例的 Capability 应设置 `model_selects_target=False`。这会从 Tool Schema
+中移除实例、Run、确认和“是否新建”等目标字段，模型只填写业务参数，`target_policy` 独占
+目标决定；策略拒绝时可以用 `ServiceCapabilityTargetCandidate` 给出真实候选，而不是要求
+模型猜 ID。一次只能执行一个 Workflow Lifecycle Action 的 Primary Capability 可以设置
+`CapabilityCompletionPolicy.RETURN_IMMEDIATELY`；允许读取后继续组合的能力使用
+`CONTINUE_UNTIL_EXPLICIT_FINISH`，普通推理文字不能冒充成功结果。
+
+DeerFlow 业务 Adapter 不再生成额外等待 `AIMessage`，也不再用 `Command(goto=END)` 改变宿主
+固定图。服务结果通过普通 `ToolMessage.content + artifact` 返回，Lead Agent 仍按原有
+`model → tools → model` 整理。Artifact 保存判别式 Continuation、Receipt 和最小定位信息；
+下一轮只读取紧邻上一用户轮次、属于同一服务的 Artifact，再由服务端实时复核 Interaction
+仍为 `PENDING`。同一 Lead Run 的持久化 `ServiceRequestReceipt` 会重放第一次稳定结果，
+避免 Lead 偶尔重复 Tool Call 时再次创建任务、回答 Interaction 或写入外部状态。
+
+每个 Capability Tool Call 另有短期 `ServiceCapabilityAttempt`，记录输入校验、目标判断、
+Handler、Workflow 提交和结果校验阶段。长期 `ServiceCapabilityRun` 不再因一次模型参数错误
+直接失败；Primary Workflow 执行后异常会先通过只读 Probe 对账真实 Task，结果不确定时只把
+Attempt 标成 `INDETERMINATE` 并阻止自动重放。
+如果模型第一次生成的嵌套业务参数没有通过 Capability 的完整 `input_model` 校验，Handler
+不会开始执行。Runtime 会记录一条完整诊断 `WARNING`，其中包括用户原话、完整请求、模型
+收到的完整消息历史、生成的完整 `AIMessage`、Tool Call 和嵌套业务输入、业务 Schema、
+Pydantic 原始错误正文/明细及堆栈。模型可见的 Capability Tool 统一使用
+`capability_input` 保存业务输入、使用根字段 `selection_reason` 保存选择理由，不再接受旧的
+`arguments` / `reason` 外壳。返回的 `REPAIR_REQUIRED` 会给出绝对 `path`、`json_pointer`、
+业务相对路径、稳定 `code`、`required_action`、必须保留的字段、父对象字段白名单、最小正确
+结构和通俗建议；失败 `ToolMessage` 明确标为 `error`。连续错误只按“路径 + 错误码 + 修正
+动作”判断是否重复，不会被变化的文字或随机 ID 干扰。下一轮模型必须据此重新提交同一个
+Capability 的完整 Tool 参数，而不是局部补丁。
+
+Capability 可以注册 `model_input_schema_projector`。当受控 Continuation 已经唯一确定当前要
+回答的 Workflow Interaction 时，保险方案服务只向模型展示对应的 `respond`、Interaction
+类型、Input 字段和真实 `interaction_id`，不再同时展示所有 Action 分支；Runtime 仍用完整
+`input_model` 和真实 Repository 状态复核。`strict_tool_schema` 只是 Provider 可选参数，只有
+确认模型支持时才打开，不能替代本地校验。上述完整日志会包含客户业务数据，应通过日志读取
+权限、保存时长和外发管理控制使用范围，代码不在此节点做脱敏。
 
 产品说明、架构分析及开发进度记录统一收录在 [`docs/`](docs/README.md)，不放入
 `src/business_platform` Python 包目录。
 
 需要从零收集明确资料并创建保险客户家庭档案时，默认 Lead Agent 还会发现
 [`/insurance-customer-onboarding`](../skills/public/insurance-customer-onboarding/SKILL.md)。
-该 skill 使用受认证用户上下文保护的建档 Tool；它不会把推断或未知事实写入客户档案。
+该 skill 使用受认证用户上下文保护的客户档案服务 Tool；它不会把推断或未知事实直接写入
+正式客户档案。
 
 ## 数据库迁移
 

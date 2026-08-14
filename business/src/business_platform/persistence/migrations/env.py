@@ -14,6 +14,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from business_platform.observability.json_logging import json_log
 from business_platform.persistence.base import Base
 from business_platform.persistence.bootstrap import VERSION_TABLE
 
@@ -51,7 +52,13 @@ try:
     _ = models
 except ImportError:
     logging.getLogger(__name__).warning(
-        "Could not import business persistence models; Alembic metadata may be incomplete"
+        json_log(
+            "business_persistence_models_import_failed",
+            message=(
+                "Could not import business persistence models; "
+                "Alembic metadata may be incomplete"
+            ),
+        )
     )
 
 target_metadata = Base.metadata

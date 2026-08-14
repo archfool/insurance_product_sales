@@ -5,11 +5,13 @@
 * ``SubjectMemoryRow`` 是某个 ``(owner_id, subject_id, memory_type)``
   scope 的当前物化快照；
 * ``SubjectMemoryRevisionRow`` 是每次成功提交后的追加式审计记录；
-* ``SubjectMemoryCandidateRow`` 是尚未获人工确认的推断变更。
+* ``SubjectMemoryDraftRow`` 是可跨多轮修改、尚未提交的完整工作副本；
+* ``SubjectMemoryDraftRevisionRow`` 是草稿每一版正文的追加式快照。
 
 Repository 负责 owner 过滤、乐观并发控制、JSON 数据的防御性复制和审计写入。默认
-写入策略会将模型推断拦截在候选区；它仍不认识具体领域 schema 或调用者身份，领域服务
-必须在调用前验证完整文档并从可信上下文确定其他来源的授权。
+正式文档的直接写入策略仍会拒绝未经确认的模型推断；草稿专门承接这些未确认内容。Repository
+不认识具体领域 schema 或调用者身份，领域服务必须在调用前验证完整文档并从可信上下文
+确定其他来源的授权。
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from sqlalchemy import (
     and_,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.exc import IntegrityError
@@ -43,14 +46,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from business_platform.persistence.base import Base
 from business_platform.subject_memory.models import (
-    CandidateStatus,
     DeletedSubjectMemoryDocument,
     MemoryDocumentStatus,
     MemoryRevisionOperation,
     MemoryUpdateSource,
     MemoryWritePolicy,
-    SubjectMemoryCandidate,
     SubjectMemoryDocument,
+    SubjectMemoryDraft,
+    SubjectMemoryDraftOperation,
+    SubjectMemoryDraftRevision,
+    SubjectMemoryDraftStatus,
     SubjectMemoryRevision,
 )
 
@@ -69,7 +74,7 @@ MAX_MEMORY_PAGE_SIZE = 500
 # ``+1`` 和 ``01``，这些值不应成为外部持久化 API 的长期契约。
 _ARRAY_INDEX = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 
-# 接受候选前由领域层执行的同步完整文档校验。scope 一并提供，使领域服务可验证
+# 提交 Draft 前由领域层执行的同步完整文档校验。scope 一并提供，使领域服务可验证
 # 文档内不可变 ID 与 subject_id 的对应关系。
 MemoryDocumentValidator = Callable[[str, str, str, dict[str, Any]], None]
 
@@ -84,7 +89,7 @@ class MemoryConflictError(RuntimeError):
     """文档不存在、scope 已存在或比较并交换（CAS）失败时抛出。
 
     对调用方而言，这表示“以当前读取版本为前提的写入已不再安全”。应重新读取
-    文档或候选项，并按领域规则决定重试、合并还是要求人工处理，而不是盲目重放
+    文档或 Draft，并按领域规则决定重试、合并还是要求人工处理，而不是盲目重放
     旧 Patch。
     """
 
@@ -346,7 +351,7 @@ def _validate_direct_source(
 ) -> None:
     """执行 Repository 级模型推断写入策略，不替代领域授权与 Schema 校验。
 
-    默认策略下，``MODEL_INFERENCE`` 只能通过候选区进入系统；其他来源是否可信、
+    默认策略下，``MODEL_INFERENCE`` 只能先进入草稿；其他来源是否可信、
     是否有权写入指定字段仍由调用方和领域服务负责判定。
     """
 
@@ -359,7 +364,7 @@ def _validate_direct_source(
         and write_policy is MemoryWritePolicy.REQUIRE_MODEL_REVIEW
     ):
         raise ValueError(
-            "model inference must be staged with propose_candidate(); "
+            "model inference must be staged as a subject memory draft; "
             "use MemoryWritePolicy.ALLOW_DIRECT_MODEL_INFERENCE only for "
             "an explicit repository-level exception"
         )
@@ -383,14 +388,14 @@ def _validate_write_request(
     _validate_direct_source(source, write_policy=write_policy)
 
 
-def _cursor_is_valid(created_at: datetime | None, candidate_id: str | None) -> bool:
-    """判断候选分页游标是否同时提供时间与稳定 ID，防止不完整游标改变排序语义。"""
+def _cursor_is_valid(created_at: datetime | None, record_id: str | None) -> bool:
+    """判断分页游标是否同时提供时间与稳定 ID，防止不完整游标改变排序语义。"""
 
-    return (created_at is None and candidate_id is None) or (
+    return (created_at is None and record_id is None) or (
         created_at is not None
-        and candidate_id is not None
-        and isinstance(candidate_id, str)
-        and bool(candidate_id)
+        and record_id is not None
+        and isinstance(record_id, str)
+        and bool(record_id)
     )
 
 
@@ -483,7 +488,7 @@ class SubjectMemoryRow(Base):
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
     memory_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    # 每次成功更新、接受候选项或逻辑删除都恰好加一，用于数据库层 CAS。
+    # 每次成功更新、提交 Draft 或逻辑删除都恰好加一，用于数据库层 CAS。
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     data_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     # 逻辑删除保留最后完整 data_json，但普通读取只选择 ACTIVE；这让删除审计可以
@@ -505,7 +510,7 @@ class SubjectMemoryRevisionRow(Base):
     新建文档会产生从 0 到 1 的 CREATE 记录，其 ``patch_json`` 使用
     ``{"": data}`` 保存完整初始快照；更新记录保存可由
     ``apply_json_pointer_patch`` 验证的 Patch；DELETE 记录不保存 Patch，只记录状态
-    变化的版本边和原因。这个表不承载可变的“当前状态”，候选被拒绝时也不会改写它。
+    变化的版本边和原因。这个表不承载可变的“当前状态”，Draft 被放弃时也不会改写它。
     """
 
     __tablename__ = "business_subject_memory_revisions"
@@ -536,36 +541,30 @@ class SubjectMemoryRevisionRow(Base):
     )
 
 
-class SubjectMemoryCandidateRow(Base):
-    """等待所有者决策、尚未提交的推断 Patch。
+class SubjectMemoryDraftRow(Base):
+    """主体记忆草稿的当前物化快照。
 
-    候选项保留创建时的 ``base_version``。它可以在此后变得陈旧，但不会自动合并：
-    ``accept_candidate`` 会再次比较该版本，保证人工确认不会覆盖新的权威资料。
+    草稿保存完整文档，而不是一次性的字段 Patch。部分唯一索引保证同一工作区只有一个
+    ``ACTIVE`` 草稿；终态草稿可以长期保留，供审核和故障回放使用。
     """
 
-    __tablename__ = "business_subject_memory_candidates"
+    __tablename__ = "business_subject_memory_drafts"
     __table_args__ = (
         Index(
-            "ix_business_subject_memory_candidate_scope",
+            "ux_business_subject_memory_draft_active_scope",
             "owner_id",
             "subject_id",
             "memory_type",
-            "status",
+            "draft_scope_id",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
         ),
         Index(
-            "ix_business_subject_memory_candidate_page",
+            "ix_business_subject_memory_draft_page",
             "owner_id",
             "subject_id",
             "memory_type",
-            "created_at",
-            "id",
-        ),
-        Index(
-            "ix_business_subject_memory_candidate_pending_page",
-            "owner_id",
-            "subject_id",
-            "memory_type",
-            "status",
             "created_at",
             "id",
         ),
@@ -575,24 +574,65 @@ class SubjectMemoryCandidateRow(Base):
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
     memory_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    base_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    patch_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    draft_scope_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    base_document_version: Mapped[int | None] = mapped_column(Integer)
+    data_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     thread_id: Mapped[str | None] = mapped_column(String(64))
     task_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    committed_document_version: Mapped[int | None] = mapped_column(Integer)
+
+
+class SubjectMemoryDraftRevisionRow(Base):
+    """一份草稿每次修订后的完整、不可变正文。"""
+
+    __tablename__ = "business_subject_memory_draft_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "draft_id",
+            "revision",
+            name="uq_business_subject_memory_draft_revision",
+        ),
+        Index(
+            "ix_business_subject_memory_draft_revision_page",
+            "draft_id",
+            "revision",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    draft_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    owner_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    subject_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    memory_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    draft_scope_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    data_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    thread_id: Mapped[str | None] = mapped_column(String(64))
+    task_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 
 
 class SubjectMemoryRepository(ABC):
     """SQL 与纯内存部署共用的存储契约。
 
     每个读取和写入方法都显式接收 ``owner_id``。这是接口的一部分而非可选过滤
-    条件：仅知道 subject、memory type 或 candidate ID 不能获得跨 owner 的访问。
+    条件：仅知道 subject、memory type 或 draft ID 不能获得跨 owner 的访问。
     实现应返回与内部存储脱离的值对象，并把并发失败统一表示为
     :class:`MemoryConflictError`。
     """
@@ -689,71 +729,140 @@ class SubjectMemoryRepository(ABC):
         ...
 
     @abstractmethod
-    async def propose_candidate(
+    async def create_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        base_version: int,
-        patch: dict[str, Any],
+        draft_scope_id: str,
+        operation: SubjectMemoryDraftOperation,
+        base_document_version: int | None,
+        data: dict[str, Any],
         source: MemoryUpdateSource,
         reason: str = "",
         thread_id: str | None = None,
         task_id: str | None = None,
-    ) -> SubjectMemoryCandidate:
-        """验证当前快照后暂存一个尚未影响文档的候选补丁。
+    ) -> SubjectMemoryDraft:
+        """原子建立 revision 1 的完整草稿。
 
-        候选只能来自模型推断，并固定其 ``base_version``。创建操作只验证补丁能应用
-        于当前快照，不更新正式文档；用户接受时会重新执行版本比较与可选领域校验。
+        CREATE 要求正式文档不存在；UPDATE 要求活动正式文档版本与
+        ``base_document_version`` 一致。同一 draft scope 已有活动草稿时必须冲突。
         """
 
         ...
 
     @abstractmethod
-    async def list_candidates(
+    async def get_active_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        pending_only: bool = False,
+        draft_scope_id: str,
+    ) -> SubjectMemoryDraft | None:
+        """读取精确工作区的唯一活动草稿；没有时返回 ``None``。"""
+
+        ...
+
+    @abstractmethod
+    async def get_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+    ) -> SubjectMemoryDraft | None:
+        """按完整 owner/subject/type scope 读取任意状态的草稿。"""
+
+        ...
+
+    @abstractmethod
+    async def list_drafts(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        active_only: bool = False,
         after_created_at: datetime | None = None,
         after_id: str | None = None,
         limit: int = DEFAULT_MEMORY_PAGE_SIZE,
-    ) -> list[SubjectMemoryCandidate]:
-        """按 ``(created_at, id)`` 返回一个有上限的候选历史页。
+    ) -> list[SubjectMemoryDraft]:
+        """按 ``(created_at, id)`` 返回一个有上限的草稿历史页。
 
-        两字段共同构成排他 seek cursor，确保多个候选拥有相同创建时间时翻页仍稳定。
-        ``pending_only`` 只影响结果筛选，不改变候选状态。
+        两字段共同构成排他 seek cursor，确保同一时间创建的草稿也能稳定翻页。
         """
 
         ...
 
     @abstractmethod
-    async def accept_candidate(
+    async def replace_draft(
         self,
-        candidate_id: str,
+        draft_id: str,
         *,
         owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+        data: dict[str, Any],
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> SubjectMemoryDraft:
+        """以完整文档替换活动草稿并追加一个草稿 revision。"""
+
+        ...
+
+    @abstractmethod
+    async def list_draft_revisions(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        after_revision: int = 0,
+        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
+    ) -> list[SubjectMemoryDraftRevision]:
+        """按 revision 升序读取一份草稿的完整历史快照。"""
+
+        ...
+
+    @abstractmethod
+    async def commit_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
         validator: MemoryDocumentValidator | None = None,
     ) -> SubjectMemoryDocument:
-        """接受仍为 pending 且 ``base_version`` 未过期的候选项，并提交对应补丁。
+        """提交一个精确 revision 的活动草稿并原子写入正式文档。
 
-        实现必须在同一原子边界内应用补丁、递增文档版本、追加审计记录并将候选标为
-        已接受。``validator`` 可由领域层注入，用于重新验证完整文档和不可变字段。
+        CREATE 再次检查正式文档不存在；UPDATE 使用 ``base_document_version`` 做 CAS。
+        正式快照、正式 revision 和 Draft 终态必须在同一个原子边界完成。
         """
 
         ...
 
     @abstractmethod
-    async def reject_candidate(
-        self, candidate_id: str, *, owner_id: str
-    ) -> SubjectMemoryCandidate:
-        """拒绝 pending 候选项而不修改当前文档或创建 revision。
+    async def discard_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+    ) -> SubjectMemoryDraft:
+        """把精确 revision 的活动草稿标为 ``DISCARDED``。
 
-        拒绝只是候选审核记录的终态迁移；它不回滚其他操作，也不会改变当前快照的
-        版本号。不存在、非 pending 或无权访问的候选应统一以不可用语义处理。
+        放弃草稿不修改正式文档，也不创建正式文档 revision。
         """
 
         ...
@@ -762,8 +871,8 @@ class SubjectMemoryRepository(ABC):
 class SqlSubjectMemoryRepository(SubjectMemoryRepository):
     """同时兼容 SQLite 和 PostgreSQL 的 SQLAlchemy Repository。
 
-    每次公共写入均在一个 AsyncSession 事务中提交：快照、revision 和（接受时）
-    candidate 状态不会只写入其中一部分。读取 ORM JSON 字段后立即深拷贝为
+    每次公共写入均在一个 AsyncSession 事务中提交：正式快照、正式 revision、草稿
+    快照和草稿 revision 不会只写入其中一部分。读取 ORM JSON 字段后立即深拷贝为
     Pydantic 值对象，避免 Session 生命周期或调用方的可变引用影响存储状态。
     """
 
@@ -818,30 +927,57 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
         )
 
     @staticmethod
-    def _candidate(row: SubjectMemoryCandidateRow) -> SubjectMemoryCandidate:
-        """把候选 Row 转换为公开值对象，同时隔离其可变 Patch。"""
+    def _draft(row: SubjectMemoryDraftRow) -> SubjectMemoryDraft:
+        """把 Draft Row 转换为脱离 Session 的完整草稿值对象。"""
 
-        return SubjectMemoryCandidate(
+        return SubjectMemoryDraft(
             id=row.id,
             owner_id=row.owner_id,
             subject_id=row.subject_id,
             memory_type=row.memory_type,
-            base_version=row.base_version,
-            patch=deepcopy(row.patch_json),
+            draft_scope_id=row.draft_scope_id,
+            operation=SubjectMemoryDraftOperation(row.operation),
+            status=SubjectMemoryDraftStatus(row.status),
+            revision=row.revision,
+            base_document_version=row.base_document_version,
+            data=deepcopy(row.data_json),
             source=MemoryUpdateSource(row.source),
-            status=CandidateStatus(row.status),
             reason=row.reason,
             thread_id=row.thread_id,
             task_id=row.task_id,
             created_at=row.created_at,
+            updated_at=row.updated_at,
             resolved_at=row.resolved_at,
+            committed_document_version=row.committed_document_version,
+        )
+
+    @staticmethod
+    def _draft_revision(
+        row: SubjectMemoryDraftRevisionRow,
+    ) -> SubjectMemoryDraftRevision:
+        """把草稿历史 Row 转换为不可变的完整正文快照。"""
+
+        return SubjectMemoryDraftRevision(
+            id=row.id,
+            draft_id=row.draft_id,
+            owner_id=row.owner_id,
+            subject_id=row.subject_id,
+            memory_type=row.memory_type,
+            draft_scope_id=row.draft_scope_id,
+            revision=row.revision,
+            data=deepcopy(row.data_json),
+            source=MemoryUpdateSource(row.source),
+            reason=row.reason,
+            thread_id=row.thread_id,
+            task_id=row.task_id,
+            created_at=row.created_at,
         )
 
     @staticmethod
     def _scope(owner_id: str, subject_id: str, memory_type: str):
         """生成当前快照表的完整 tenant/subject/type 过滤条件。
 
-        集中定义该条件可降低遗漏 owner filter 的风险。revision 和 candidate 表
+        集中定义该条件可降低遗漏 owner filter 的风险。revision 和 draft 表
         使用各自字段构造同样的逻辑 scope，因为它们不是当前快照表的外键代理。
         """
 
@@ -1169,277 +1305,569 @@ class SqlSubjectMemoryRepository(SubjectMemoryRepository):
             rows = (await session.execute(stmt)).scalars().all()
             return [self._revision(row) for row in rows]
 
-    async def propose_candidate(
+    async def create_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        base_version: int,
-        patch: dict[str, Any],
+        draft_scope_id: str,
+        operation: SubjectMemoryDraftOperation,
+        base_document_version: int | None,
+        data: dict[str, Any],
         source: MemoryUpdateSource,
         reason: str = "",
         thread_id: str | None = None,
         task_id: str | None = None,
-    ) -> SubjectMemoryCandidate:
-        """暂存模型推断，并在展示前验证其针对当前快照可应用。
-
-        此方法只接受 ``MODEL_INFERENCE``，以防候选表被用作普通写入的旁路。验证
-        与插入之间允许其他事务推进文档；那会使候选项自然变旧，而接受时的 CAS
-        会阻止它覆盖新版本。这比在候选创建时长时间锁住业务文档更适合对话场景。
-        """
+    ) -> SubjectMemoryDraft:
+        """建立草稿和 revision 1，并在同一事务核对正式基线与活动草稿。"""
 
         _validate_scope(
             owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
         )
+        _validate_identifier("draft_scope_id", draft_scope_id, limit=64)
         _validate_metadata(reason=reason, thread_id=thread_id, task_id=task_id)
-        _validate_version(base_version, name="base_version")
-        if source is not MemoryUpdateSource.MODEL_INFERENCE:
-            raise ValueError("candidate staging is reserved for model inference")
-        document = await self.get(
-            owner_id=owner_id,
-            subject_id=subject_id,
-            memory_type=memory_type,
-        )
-        if document is None or document.version != base_version:
-            raise MemoryConflictError("candidate base version is stale")
-        # 在创建候选项时即校验路径，避免把不可应用的候选项展示给用户，
-        # 并在用户批准后才失败。这里只验证结构，不提交任何文档状态。
-        apply_json_pointer_patch(document.data, patch)
-        row = SubjectMemoryCandidateRow(
+        if not isinstance(operation, SubjectMemoryDraftOperation):
+            raise InvalidMemoryPayload(
+                "operation must be a SubjectMemoryDraftOperation"
+            )
+        if not isinstance(source, MemoryUpdateSource):
+            raise InvalidMemoryPayload("source must be a MemoryUpdateSource")
+        validated_data = _validate_document_data(data)
+        if operation is SubjectMemoryDraftOperation.CREATE:
+            if base_document_version is not None:
+                raise InvalidMemoryPayload("create draft cannot have base version")
+        else:
+            if base_document_version is None:
+                raise InvalidMemoryPayload("update draft requires base version")
+            _validate_version(base_document_version, name="base_document_version")
+
+        now = _now()
+        row = SubjectMemoryDraftRow(
             id=str(uuid4()),
             owner_id=owner_id,
             subject_id=subject_id,
             memory_type=memory_type,
-            base_version=base_version,
-            patch_json=deepcopy(patch),
+            draft_scope_id=draft_scope_id,
+            operation=operation.value,
+            status=SubjectMemoryDraftStatus.ACTIVE.value,
+            revision=1,
+            base_document_version=base_document_version,
+            data_json=deepcopy(validated_data),
             source=source.value,
-            status=CandidateStatus.PENDING.value,
             reason=reason,
             thread_id=thread_id,
             task_id=task_id,
-            created_at=_now(),
+            created_at=now,
+            updated_at=now,
         )
-        async with self._sf() as session:
-            session.add(row)
-            await session.commit()
-            return self._candidate(row)
+        history = SubjectMemoryDraftRevisionRow(
+            id=str(uuid4()),
+            draft_id=row.id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=memory_type,
+            draft_scope_id=draft_scope_id,
+            revision=1,
+            data_json=deepcopy(validated_data),
+            source=source.value,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
+            created_at=now,
+        )
+        try:
+            async with self._sf() as session:
+                active = await session.scalar(
+                    select(SubjectMemoryDraftRow).where(
+                        SubjectMemoryDraftRow.owner_id == owner_id,
+                        SubjectMemoryDraftRow.subject_id == subject_id,
+                        SubjectMemoryDraftRow.memory_type == memory_type,
+                        SubjectMemoryDraftRow.draft_scope_id == draft_scope_id,
+                        SubjectMemoryDraftRow.status
+                        == SubjectMemoryDraftStatus.ACTIVE.value,
+                    )
+                )
+                if active is not None:
+                    raise MemoryConflictError(
+                        "active subject memory draft already exists"
+                    )
+                document = await session.scalar(
+                    select(SubjectMemoryRow).where(
+                        *self._scope(owner_id, subject_id, memory_type),
+                    )
+                )
+                if operation is SubjectMemoryDraftOperation.CREATE:
+                    if document is not None:
+                        raise MemoryConflictError("subject memory already exists")
+                elif (
+                    document is None
+                    or document.status != MemoryDocumentStatus.ACTIVE.value
+                    or document.version != base_document_version
+                ):
+                    raise MemoryConflictError("draft base document version is stale")
+                session.add_all((row, history))
+                await session.commit()
+                return self._draft(row)
+        except IntegrityError as exc:
+            raise MemoryConflictError(
+                "active subject memory draft already exists"
+            ) from exc
 
-    async def list_candidates(
+    async def get_active_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        pending_only: bool = False,
-        after_created_at: datetime | None = None,
-        after_id: str | None = None,
-        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
-    ) -> list[SubjectMemoryCandidate]:
-        """按稳定 ``(created_at, id)`` 游标返回候选审计历史。"""
+        draft_scope_id: str,
+    ) -> SubjectMemoryDraft | None:
+        """读取精确工作区的活动草稿。"""
 
         _validate_scope(
             owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
         )
-        if not isinstance(pending_only, bool):
-            raise InvalidMemoryPayload("pending_only must be a boolean")
+        _validate_identifier("draft_scope_id", draft_scope_id, limit=64)
+        async with self._sf() as session:
+            row = await session.scalar(
+                select(SubjectMemoryDraftRow).where(
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.subject_id == subject_id,
+                    SubjectMemoryDraftRow.memory_type == memory_type,
+                    SubjectMemoryDraftRow.draft_scope_id == draft_scope_id,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
+                )
+            )
+            return None if row is None else self._draft(row)
+
+    async def get_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+    ) -> SubjectMemoryDraft | None:
+        """按完整 scope 读取任意状态草稿。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        async with self._sf() as session:
+            row = await session.scalar(
+                select(SubjectMemoryDraftRow).where(
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.subject_id == subject_id,
+                    SubjectMemoryDraftRow.memory_type == memory_type,
+                )
+            )
+            return None if row is None else self._draft(row)
+
+    async def list_drafts(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        active_only: bool = False,
+        after_created_at: datetime | None = None,
+        after_id: str | None = None,
+        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
+    ) -> list[SubjectMemoryDraft]:
+        """按稳定游标读取草稿历史。"""
+
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        if not isinstance(active_only, bool):
+            raise InvalidMemoryPayload("active_only must be a boolean")
         if not _cursor_is_valid(after_created_at, after_id):
             raise InvalidMemoryPayload(
-                "after_created_at and after_id must either both be set or both be omitted"
+                "after_created_at and after_id must both be set or both be omitted"
             )
-        if after_created_at is not None and not isinstance(after_created_at, datetime):
-            raise InvalidMemoryPayload("after_created_at must be a datetime")
         _validate_page_size(limit)
-
         conditions = [
-            SubjectMemoryCandidateRow.owner_id == owner_id,
-            SubjectMemoryCandidateRow.subject_id == subject_id,
-            SubjectMemoryCandidateRow.memory_type == memory_type,
+            SubjectMemoryDraftRow.owner_id == owner_id,
+            SubjectMemoryDraftRow.subject_id == subject_id,
+            SubjectMemoryDraftRow.memory_type == memory_type,
         ]
-        if pending_only:
+        if active_only:
             conditions.append(
-                SubjectMemoryCandidateRow.status == CandidateStatus.PENDING.value
+                SubjectMemoryDraftRow.status == SubjectMemoryDraftStatus.ACTIVE.value
             )
         if after_created_at is not None and after_id is not None:
             conditions.append(
                 or_(
-                    SubjectMemoryCandidateRow.created_at > after_created_at,
+                    SubjectMemoryDraftRow.created_at > after_created_at,
                     and_(
-                        SubjectMemoryCandidateRow.created_at == after_created_at,
-                        SubjectMemoryCandidateRow.id > after_id,
+                        SubjectMemoryDraftRow.created_at == after_created_at,
+                        SubjectMemoryDraftRow.id > after_id,
                     ),
                 )
             )
-
         stmt = (
-            select(SubjectMemoryCandidateRow)
+            select(SubjectMemoryDraftRow)
             .where(*conditions)
             .order_by(
-                SubjectMemoryCandidateRow.created_at.asc(),
-                SubjectMemoryCandidateRow.id.asc(),
+                SubjectMemoryDraftRow.created_at.asc(), SubjectMemoryDraftRow.id.asc()
             )
             .limit(limit)
         )
         async with self._sf() as session:
             rows = (await session.execute(stmt)).scalars().all()
-            return [self._candidate(row) for row in rows]
+            return [self._draft(row) for row in rows]
 
-    async def accept_candidate(
+    async def replace_draft(
         self,
-        candidate_id: str,
+        draft_id: str,
         *,
         owner_id: str,
-        validator: MemoryDocumentValidator | None = None,
-    ) -> SubjectMemoryDocument:
-        """在单个事务中把有效候选提交为下一版当前快照。
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+        data: dict[str, Any],
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> SubjectMemoryDraft:
+        """CAS 替换草稿正文，并追加完整 DraftRevision。"""
 
-        查询 candidate 时带 owner 条件，因此猜到 ID 也不能跨租户接受它。候选的
-        ``base_version`` 同时是当前文档 UPDATE 的 CAS 条件；成功后快照更新、
-        revision 追加和 candidate 状态切换会一起提交。
-        """
-
-        if not isinstance(candidate_id, str) or not candidate_id:
-            raise InvalidMemoryPayload("candidate_id must be a non-empty string")
-        _validate_identifier("owner_id", owner_id, limit=64)
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
+        _validate_metadata(reason=reason, thread_id=thread_id, task_id=task_id)
+        if not isinstance(source, MemoryUpdateSource):
+            raise InvalidMemoryPayload("source must be a MemoryUpdateSource")
+        validated_data = _validate_document_data(data)
         async with self._sf() as session:
-            candidate = await session.scalar(
-                select(SubjectMemoryCandidateRow).where(
-                    SubjectMemoryCandidateRow.id == candidate_id,
-                    SubjectMemoryCandidateRow.owner_id == owner_id,
+            row = await session.scalar(
+                select(SubjectMemoryDraftRow).where(
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.subject_id == subject_id,
+                    SubjectMemoryDraftRow.memory_type == memory_type,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
                 )
             )
-            if candidate is None or candidate.status != CandidateStatus.PENDING.value:
-                raise KeyError("pending candidate not found")
-            document = await session.scalar(
-                select(SubjectMemoryRow).where(
-                    *self._scope(owner_id, candidate.subject_id, candidate.memory_type),
-                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
-                )
-            )
-            if document is None or document.version != candidate.base_version:
-                raise MemoryConflictError("candidate base version is stale")
-            # 再次验证 Patch，因为候选创建与人工接受之间可能隔了很长时间，甚至
-            # 有管理员已修改文档。版本检查和路径验证共同防止旧推断被静默合并。
-            new_data = apply_json_pointer_patch(
-                document.data_json, candidate.patch_json
-            )
-            if validator is not None:
-                validator(
-                    owner_id,
-                    candidate.subject_id,
-                    candidate.memory_type,
-                    deepcopy(new_data),
-                )
+            if row is None:
+                raise KeyError("active subject memory draft not found")
+            if row.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
+            if deepcopy(row.data_json) == validated_data:
+                raise ValueError("draft replacement does not contain any changes")
             now = _now()
+            next_revision = expected_revision + 1
             result = await session.execute(
-                update(SubjectMemoryRow)
+                update(SubjectMemoryDraftRow)
                 .where(
-                    SubjectMemoryRow.id == document.id,
-                    SubjectMemoryRow.version == candidate.base_version,
-                    SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
+                    SubjectMemoryDraftRow.revision == expected_revision,
                 )
                 .values(
-                    data_json=new_data,
-                    version=candidate.base_version + 1,
+                    revision=next_revision,
+                    data_json=deepcopy(validated_data),
+                    source=source.value,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
                     updated_at=now,
                 )
             )
             if result.rowcount != 1:
                 await session.rollback()
                 raise MemoryConflictError(
-                    "subject memory changed while accepting candidate"
+                    "subject memory draft changed during replacement"
                 )
-            # 候选终态同样使用条件更新。若审核人并发拒绝了它，整笔事务会回滚，
-            # 因而不会留下“文档已更新、候选已拒绝”的审计矛盾。
+            session.add(
+                SubjectMemoryDraftRevisionRow(
+                    id=str(uuid4()),
+                    draft_id=draft_id,
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    draft_scope_id=row.draft_scope_id,
+                    revision=next_revision,
+                    data_json=deepcopy(validated_data),
+                    source=source.value,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
+                    created_at=now,
+                )
+            )
+            await session.commit()
+            return self._draft(row).model_copy(
+                update={
+                    "revision": next_revision,
+                    "data": deepcopy(validated_data),
+                    "source": source,
+                    "reason": reason,
+                    "thread_id": thread_id,
+                    "task_id": task_id,
+                    "updated_at": now,
+                }
+            )
+
+    async def list_draft_revisions(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        after_revision: int = 0,
+        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
+    ) -> list[SubjectMemoryDraftRevision]:
+        """读取一份草稿的完整 revision 历史。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        if (
+            not isinstance(after_revision, int)
+            or isinstance(after_revision, bool)
+            or after_revision < 0
+        ):
+            raise InvalidMemoryPayload("after_revision must be a non-negative integer")
+        _validate_page_size(limit)
+        stmt = (
+            select(SubjectMemoryDraftRevisionRow)
+            .where(
+                SubjectMemoryDraftRevisionRow.draft_id == draft_id,
+                SubjectMemoryDraftRevisionRow.owner_id == owner_id,
+                SubjectMemoryDraftRevisionRow.subject_id == subject_id,
+                SubjectMemoryDraftRevisionRow.memory_type == memory_type,
+                SubjectMemoryDraftRevisionRow.revision > after_revision,
+            )
+            .order_by(SubjectMemoryDraftRevisionRow.revision.asc())
+            .limit(limit)
+        )
+        async with self._sf() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._draft_revision(row) for row in rows]
+
+    async def commit_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+        validator: MemoryDocumentValidator | None = None,
+    ) -> SubjectMemoryDocument:
+        """原子提交 Draft、正式快照和正式 revision。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
+        async with self._sf() as session:
+            draft = await session.scalar(
+                select(SubjectMemoryDraftRow).where(
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.subject_id == subject_id,
+                    SubjectMemoryDraftRow.memory_type == memory_type,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
+                )
+            )
+            if draft is None:
+                raise KeyError("active subject memory draft not found")
+            if draft.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
+            new_data = _validate_document_data(draft.data_json)
+            if validator is not None:
+                validator(owner_id, subject_id, memory_type, deepcopy(new_data))
+            now = _now()
+            source = MemoryUpdateSource(draft.source)
+            committed_source = (
+                MemoryUpdateSource.MODEL_INFERENCE_CONFIRMED
+                if source is MemoryUpdateSource.MODEL_INFERENCE
+                else source
+            )
+            document = await session.scalar(
+                select(SubjectMemoryRow).where(
+                    *self._scope(owner_id, subject_id, memory_type)
+                )
+            )
+            if draft.operation == SubjectMemoryDraftOperation.CREATE.value:
+                if document is not None:
+                    raise MemoryConflictError("subject memory already exists")
+                document_version = 1
+                document_created_at = now
+                document = SubjectMemoryRow(
+                    id=str(uuid4()),
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    version=1,
+                    data_json=deepcopy(new_data),
+                    status=MemoryDocumentStatus.ACTIVE.value,
+                    deleted_at=None,
+                    deletion_reason="",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(document)
+                revision_operation = MemoryRevisionOperation.CREATE
+                revision_patch = {"": deepcopy(new_data)}
+                from_version = 0
+            else:
+                base_version = draft.base_document_version
+                if (
+                    document is None
+                    or document.status != MemoryDocumentStatus.ACTIVE.value
+                    or document.version != base_version
+                ):
+                    raise MemoryConflictError("draft base document version is stale")
+                document_version = base_version + 1
+                document_created_at = document.created_at
+                # 草稿本身保存完整正文，提交 UPDATE 时也用根替换记录正式 revision，
+                # 避免 Repository 再根据领域未知结构猜测字段级差异。
+                revision_patch = {"": deepcopy(new_data)}
+                result = await session.execute(
+                    update(SubjectMemoryRow)
+                    .where(
+                        SubjectMemoryRow.id == document.id,
+                        SubjectMemoryRow.version == base_version,
+                        SubjectMemoryRow.status == MemoryDocumentStatus.ACTIVE.value,
+                    )
+                    .values(
+                        data_json=deepcopy(new_data),
+                        version=document_version,
+                        updated_at=now,
+                    )
+                )
+                if result.rowcount != 1:
+                    await session.rollback()
+                    raise MemoryConflictError(
+                        "subject memory changed while committing draft"
+                    )
+                revision_operation = MemoryRevisionOperation.UPDATE
+                from_version = base_version
+
             decision = await session.execute(
-                update(SubjectMemoryCandidateRow)
+                update(SubjectMemoryDraftRow)
                 .where(
-                    SubjectMemoryCandidateRow.id == candidate.id,
-                    SubjectMemoryCandidateRow.owner_id == owner_id,
-                    SubjectMemoryCandidateRow.status == CandidateStatus.PENDING.value,
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
+                    SubjectMemoryDraftRow.revision == expected_revision,
                 )
                 .values(
-                    status=CandidateStatus.ACCEPTED.value,
+                    status=SubjectMemoryDraftStatus.COMMITTED.value,
                     resolved_at=now,
+                    committed_document_version=document_version,
+                    updated_at=now,
                 )
             )
             if decision.rowcount != 1:
                 await session.rollback()
-                raise MemoryConflictError(
-                    "candidate decision changed during acceptance"
-                )
+                raise MemoryConflictError("subject memory draft changed during commit")
             session.add(
                 SubjectMemoryRevisionRow(
                     id=str(uuid4()),
                     owner_id=owner_id,
-                    subject_id=candidate.subject_id,
-                    memory_type=candidate.memory_type,
-                    from_version=candidate.base_version,
-                    to_version=candidate.base_version + 1,
-                    operation=MemoryRevisionOperation.UPDATE.value,
-                    patch_json=deepcopy(candidate.patch_json),
-                    source=candidate.source,
-                    reason=candidate.reason,
-                    thread_id=candidate.thread_id,
-                    task_id=candidate.task_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    from_version=from_version,
+                    to_version=document_version,
+                    operation=revision_operation.value,
+                    patch_json=revision_patch,
+                    source=committed_source.value,
+                    reason=draft.reason,
+                    thread_id=draft.thread_id,
+                    task_id=draft.task_id,
                     created_at=now,
                 )
             )
             await session.commit()
             return SubjectMemoryDocument(
                 owner_id=owner_id,
-                subject_id=candidate.subject_id,
-                memory_type=candidate.memory_type,
-                version=candidate.base_version + 1,
-                data=new_data,
+                subject_id=subject_id,
+                memory_type=memory_type,
+                version=document_version,
+                data=deepcopy(new_data),
                 status=MemoryDocumentStatus.ACTIVE,
                 deleted_at=None,
                 deletion_reason="",
-                created_at=document.created_at,
+                created_at=document_created_at,
                 updated_at=now,
             )
 
-    async def reject_candidate(
-        self, candidate_id: str, *, owner_id: str
-    ) -> SubjectMemoryCandidate:
-        """标记候选被拒绝；当前快照和 revision 历史均保持不变。"""
+    async def discard_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+    ) -> SubjectMemoryDraft:
+        """CAS 放弃活动草稿，不触碰正式文档。"""
 
-        if not isinstance(candidate_id, str) or not candidate_id:
-            raise InvalidMemoryPayload("candidate_id must be a non-empty string")
-        _validate_identifier("owner_id", owner_id, limit=64)
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
         async with self._sf() as session:
             row = await session.scalar(
-                select(SubjectMemoryCandidateRow).where(
-                    SubjectMemoryCandidateRow.id == candidate_id,
-                    SubjectMemoryCandidateRow.owner_id == owner_id,
+                select(SubjectMemoryDraftRow).where(
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.owner_id == owner_id,
+                    SubjectMemoryDraftRow.subject_id == subject_id,
+                    SubjectMemoryDraftRow.memory_type == memory_type,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
                 )
             )
-            if row is None or row.status != CandidateStatus.PENDING.value:
-                raise KeyError("pending candidate not found")
+            if row is None:
+                raise KeyError("active subject memory draft not found")
+            if row.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
             now = _now()
-            rejected = self._candidate(row).model_copy(
-                update={
-                    "status": CandidateStatus.REJECTED,
-                    "resolved_at": now,
-                }
-            )
-            decision = await session.execute(
-                update(SubjectMemoryCandidateRow)
+            result = await session.execute(
+                update(SubjectMemoryDraftRow)
                 .where(
-                    SubjectMemoryCandidateRow.id == candidate_id,
-                    SubjectMemoryCandidateRow.owner_id == owner_id,
-                    SubjectMemoryCandidateRow.status == CandidateStatus.PENDING.value,
+                    SubjectMemoryDraftRow.id == draft_id,
+                    SubjectMemoryDraftRow.status
+                    == SubjectMemoryDraftStatus.ACTIVE.value,
+                    SubjectMemoryDraftRow.revision == expected_revision,
                 )
                 .values(
-                    status=CandidateStatus.REJECTED.value,
+                    status=SubjectMemoryDraftStatus.DISCARDED.value,
                     resolved_at=now,
+                    updated_at=now,
                 )
             )
-            if decision.rowcount != 1:
+            if result.rowcount != 1:
                 await session.rollback()
-                raise MemoryConflictError("candidate decision changed during rejection")
+                raise MemoryConflictError("subject memory draft changed during discard")
+            discarded = self._draft(row).model_copy(
+                update={
+                    "status": SubjectMemoryDraftStatus.DISCARDED,
+                    "resolved_at": now,
+                    "updated_at": now,
+                }
+            )
             await session.commit()
-            return rejected
+            return discarded
 
 
 class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
@@ -1447,7 +1875,7 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
 
     此实现主要服务于 ``database.backend=memory`` 和单进程测试。一个
     ``asyncio.Lock`` 保护同一事件循环内的直接读改写，并尽量与 SQL Repository
-    的 owner、版本、revision 和候选审核语义保持一致；它不提供跨进程持久化或
+    的 owner、版本、正式 revision 和草稿生命周期保持一致；它不提供跨进程持久化或
     分布式锁保证。
     """
 
@@ -1456,12 +1884,13 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
         *,
         write_policy: MemoryWritePolicy = MemoryWritePolicy.REQUIRE_MODEL_REVIEW,
     ) -> None:
-        """初始化与 SQL 语义对齐的内存索引、审计列表、候选表和异步互斥锁。"""
+        """初始化与 SQL 语义对齐的文档、草稿、审计列表和异步互斥锁。"""
 
-        # 文档按逻辑 scope 索引；revision 保留追加顺序，候选按全局 UUID 查询。
+        # 文档按逻辑 scope 索引；正式和草稿 revision 都保留追加顺序。
         self._documents: dict[tuple[str, str, str], SubjectMemoryDocument] = {}
         self._revisions: list[SubjectMemoryRevision] = []
-        self._candidates: dict[str, SubjectMemoryCandidate] = {}
+        self._drafts: dict[str, SubjectMemoryDraft] = {}
+        self._draft_revisions: list[SubjectMemoryDraftRevision] = []
         self._lock = asyncio.Lock()
         if not isinstance(write_policy, MemoryWritePolicy):
             raise InvalidMemoryPayload("write_policy must be a MemoryWritePolicy")
@@ -1758,91 +2187,186 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                 and item.to_version > after_version
             ][:limit]
 
-    async def propose_candidate(
+    async def create_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        base_version: int,
-        patch: dict[str, Any],
+        draft_scope_id: str,
+        operation: SubjectMemoryDraftOperation,
+        base_document_version: int | None,
+        data: dict[str, Any],
         source: MemoryUpdateSource,
         reason: str = "",
         thread_id: str | None = None,
         task_id: str | None = None,
-    ) -> SubjectMemoryCandidate:
-        """验证模型推断 Patch 后保存为 pending 候选项。
-
-        当前文档检查与候选写入分属两个短锁区间，避免等待锁时阻塞其他读写。若其间
-        文档前进，候选只是变旧；接受操作的 version CAS 会拒绝它，而不会覆盖新值。
-        """
+    ) -> SubjectMemoryDraft:
+        """在同一锁内核对正式基线、活动工作区并创建 Draft revision 1。"""
 
         _validate_scope(
             owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
         )
+        _validate_identifier("draft_scope_id", draft_scope_id, limit=64)
         _validate_metadata(reason=reason, thread_id=thread_id, task_id=task_id)
-        _validate_version(base_version, name="base_version")
-        if source is not MemoryUpdateSource.MODEL_INFERENCE:
-            raise ValueError("candidate staging is reserved for model inference")
+        if not isinstance(operation, SubjectMemoryDraftOperation):
+            raise InvalidMemoryPayload(
+                "operation must be a SubjectMemoryDraftOperation"
+            )
+        if not isinstance(source, MemoryUpdateSource):
+            raise InvalidMemoryPayload("source must be a MemoryUpdateSource")
+        validated_data = _validate_document_data(data)
+        if operation is SubjectMemoryDraftOperation.CREATE:
+            if base_document_version is not None:
+                raise InvalidMemoryPayload("create draft cannot have base version")
+        else:
+            if base_document_version is None:
+                raise InvalidMemoryPayload("update draft requires base version")
+            _validate_version(base_document_version, name="base_document_version")
+        key = self._key(owner_id, subject_id, memory_type)
         async with self._lock:
-            document = self._documents.get(self._key(owner_id, subject_id, memory_type))
-            if (
-                document is None
-                or document.status is not MemoryDocumentStatus.ACTIVE
-                or document.version != base_version
+            current = self._documents.get(key)
+            if operation is SubjectMemoryDraftOperation.CREATE:
+                if current is not None:
+                    raise MemoryConflictError("subject memory already exists")
+            elif (
+                current is None
+                or current.status is not MemoryDocumentStatus.ACTIVE
+                or current.version != base_document_version
             ):
-                raise MemoryConflictError("candidate base version is stale")
-            apply_json_pointer_patch(document.data, patch)
-            candidate = SubjectMemoryCandidate(
+                raise MemoryConflictError("draft base document version is stale")
+            if any(
+                item.owner_id == owner_id
+                and item.subject_id == subject_id
+                and item.memory_type == memory_type
+                and item.draft_scope_id == draft_scope_id
+                and item.status is SubjectMemoryDraftStatus.ACTIVE
+                for item in self._drafts.values()
+            ):
+                raise MemoryConflictError("active subject memory draft already exists")
+            now = _now()
+            draft = SubjectMemoryDraft(
                 id=str(uuid4()),
                 owner_id=owner_id,
                 subject_id=subject_id,
                 memory_type=memory_type,
-                base_version=base_version,
-                patch=deepcopy(patch),
+                draft_scope_id=draft_scope_id,
+                operation=operation,
+                status=SubjectMemoryDraftStatus.ACTIVE,
+                revision=1,
+                base_document_version=base_document_version,
+                data=deepcopy(validated_data),
                 source=source,
-                status=CandidateStatus.PENDING,
                 reason=reason,
                 thread_id=thread_id,
                 task_id=task_id,
-                created_at=_now(),
+                created_at=now,
+                updated_at=now,
             )
-            self._candidates[candidate.id] = candidate
-        return candidate.model_copy(deep=True)
+            self._drafts[draft.id] = draft
+            self._draft_revisions.append(
+                SubjectMemoryDraftRevision(
+                    id=str(uuid4()),
+                    draft_id=draft.id,
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    draft_scope_id=draft_scope_id,
+                    revision=1,
+                    data=deepcopy(validated_data),
+                    source=source,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
+                    created_at=now,
+                )
+            )
+            return draft.model_copy(deep=True)
 
-    async def list_candidates(
+    async def get_active_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
         memory_type: str,
-        pending_only: bool = False,
-        after_created_at: datetime | None = None,
-        after_id: str | None = None,
-        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
-    ) -> list[SubjectMemoryCandidate]:
-        """按稳定 ``(created_at, id)`` 游标返回候选历史的一页副本。"""
+        draft_scope_id: str,
+    ) -> SubjectMemoryDraft | None:
+        """读取精确工作区的活动草稿副本。"""
 
         _validate_scope(
             owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
         )
-        if not isinstance(pending_only, bool):
-            raise InvalidMemoryPayload("pending_only must be a boolean")
+        _validate_identifier("draft_scope_id", draft_scope_id, limit=64)
+        async with self._lock:
+            for draft in self._drafts.values():
+                if (
+                    draft.owner_id == owner_id
+                    and draft.subject_id == subject_id
+                    and draft.memory_type == memory_type
+                    and draft.draft_scope_id == draft_scope_id
+                    and draft.status is SubjectMemoryDraftStatus.ACTIVE
+                ):
+                    return draft.model_copy(deep=True)
+            return None
+
+    async def get_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+    ) -> SubjectMemoryDraft | None:
+        """按完整 scope 返回任意状态草稿副本。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        async with self._lock:
+            draft = self._drafts.get(draft_id)
+            if draft is None or (
+                draft.owner_id,
+                draft.subject_id,
+                draft.memory_type,
+            ) != (owner_id, subject_id, memory_type):
+                return None
+            return draft.model_copy(deep=True)
+
+    async def list_drafts(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        active_only: bool = False,
+        after_created_at: datetime | None = None,
+        after_id: str | None = None,
+        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
+    ) -> list[SubjectMemoryDraft]:
+        """按稳定游标返回草稿历史副本。"""
+
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        if not isinstance(active_only, bool):
+            raise InvalidMemoryPayload("active_only must be a boolean")
         if not _cursor_is_valid(after_created_at, after_id):
             raise InvalidMemoryPayload(
-                "after_created_at and after_id must either both be set or both be omitted"
+                "after_created_at and after_id must both be set or both be omitted"
             )
-        if after_created_at is not None and not isinstance(after_created_at, datetime):
-            raise InvalidMemoryPayload("after_created_at must be a datetime")
         _validate_page_size(limit)
         async with self._lock:
-            candidates = sorted(
+            drafts = sorted(
                 (
                     item
-                    for item in self._candidates.values()
+                    for item in self._drafts.values()
                     if (item.owner_id, item.subject_id, item.memory_type)
                     == (owner_id, subject_id, memory_type)
-                    and (not pending_only or item.status is CandidateStatus.PENDING)
+                    and (
+                        not active_only
+                        or item.status is SubjectMemoryDraftStatus.ACTIVE
+                    )
                     and (
                         after_created_at is None
                         or after_id is None
@@ -1851,86 +2375,247 @@ class InMemorySubjectMemoryRepository(SubjectMemoryRepository):
                 ),
                 key=lambda item: (item.created_at, item.id),
             )
-            return [item.model_copy(deep=True) for item in candidates[:limit]]
+            return [item.model_copy(deep=True) for item in drafts[:limit]]
 
-    async def accept_candidate(
+    async def replace_draft(
         self,
-        candidate_id: str,
+        draft_id: str,
         *,
         owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+        data: dict[str, Any],
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> SubjectMemoryDraft:
+        """在锁内替换完整草稿并追加 revision。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
+        _validate_metadata(reason=reason, thread_id=thread_id, task_id=task_id)
+        if not isinstance(source, MemoryUpdateSource):
+            raise InvalidMemoryPayload("source must be a MemoryUpdateSource")
+        validated_data = _validate_document_data(data)
+        async with self._lock:
+            draft = self._drafts.get(draft_id)
+            if (
+                draft is None
+                or (draft.owner_id, draft.subject_id, draft.memory_type)
+                != (owner_id, subject_id, memory_type)
+                or draft.status is not SubjectMemoryDraftStatus.ACTIVE
+            ):
+                raise KeyError("active subject memory draft not found")
+            if draft.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
+            if draft.data == validated_data:
+                raise ValueError("draft replacement does not contain any changes")
+            now = _now()
+            updated = draft.model_copy(
+                deep=True,
+                update={
+                    "revision": expected_revision + 1,
+                    "data": validated_data,
+                    "source": source,
+                    "reason": reason,
+                    "thread_id": thread_id,
+                    "task_id": task_id,
+                    "updated_at": now,
+                },
+            )
+            self._drafts[draft_id] = updated
+            self._draft_revisions.append(
+                SubjectMemoryDraftRevision(
+                    id=str(uuid4()),
+                    draft_id=draft_id,
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    draft_scope_id=draft.draft_scope_id,
+                    revision=updated.revision,
+                    data=deepcopy(validated_data),
+                    source=source,
+                    reason=reason,
+                    thread_id=thread_id,
+                    task_id=task_id,
+                    created_at=now,
+                )
+            )
+            return updated.model_copy(deep=True)
+
+    async def list_draft_revisions(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        after_revision: int = 0,
+        limit: int = DEFAULT_MEMORY_PAGE_SIZE,
+    ) -> list[SubjectMemoryDraftRevision]:
+        """按 revision 升序返回一份草稿的完整历史。"""
+
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        if (
+            not isinstance(after_revision, int)
+            or isinstance(after_revision, bool)
+            or after_revision < 0
+        ):
+            raise InvalidMemoryPayload("after_revision must be a non-negative integer")
+        _validate_page_size(limit)
+        async with self._lock:
+            items = [
+                item
+                for item in self._draft_revisions
+                if item.draft_id == draft_id
+                and (item.owner_id, item.subject_id, item.memory_type)
+                == (owner_id, subject_id, memory_type)
+                and item.revision > after_revision
+            ]
+            return [
+                item.model_copy(deep=True)
+                for item in sorted(items, key=lambda item: item.revision)[:limit]
+            ]
+
+    async def commit_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
         validator: MemoryDocumentValidator | None = None,
     ) -> SubjectMemoryDocument:
-        """在同一锁内原子提交文档、revision 和 accepted 候选终态。"""
+        """在一个锁边界内提交草稿、正式文档和正式 revision。"""
 
-        if not isinstance(candidate_id, str) or not candidate_id:
-            raise InvalidMemoryPayload("candidate_id must be a non-empty string")
-        _validate_identifier("owner_id", owner_id, limit=64)
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
+        key = self._key(owner_id, subject_id, memory_type)
         async with self._lock:
-            candidate = self._candidates.get(candidate_id)
+            draft = self._drafts.get(draft_id)
             if (
-                candidate is None
-                or candidate.owner_id != owner_id
-                or candidate.status is not CandidateStatus.PENDING
+                draft is None
+                or (draft.owner_id, draft.subject_id, draft.memory_type)
+                != (owner_id, subject_id, memory_type)
+                or draft.status is not SubjectMemoryDraftStatus.ACTIVE
             ):
-                raise KeyError("pending candidate not found")
-            current = self._documents.get(
-                self._key(owner_id, candidate.subject_id, candidate.memory_type)
-            )
-            if (
-                current is None
-                or current.status is not MemoryDocumentStatus.ACTIVE
-                or current.version != candidate.base_version
-            ):
-                raise MemoryConflictError("candidate base version is stale")
-            new_data = apply_json_pointer_patch(current.data, candidate.patch)
+                raise KeyError("active subject memory draft not found")
+            if draft.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
+            new_data = _validate_document_data(draft.data)
             if validator is not None:
-                validator(
-                    owner_id,
-                    candidate.subject_id,
-                    candidate.memory_type,
-                    deepcopy(new_data),
-                )
-            document = self._apply_patch_locked(
-                owner_id=owner_id,
-                subject_id=candidate.subject_id,
-                memory_type=candidate.memory_type,
-                expected_version=candidate.base_version,
-                patch=candidate.patch,
-                source=candidate.source,
-                reason=candidate.reason,
-                thread_id=candidate.thread_id,
-                task_id=candidate.task_id,
-                new_data=new_data,
+                validator(owner_id, subject_id, memory_type, deepcopy(new_data))
+            now = _now()
+            source = (
+                MemoryUpdateSource.MODEL_INFERENCE_CONFIRMED
+                if draft.source is MemoryUpdateSource.MODEL_INFERENCE
+                else draft.source
             )
-            self._candidates[candidate_id] = candidate.model_copy(
+            current = self._documents.get(key)
+            if draft.operation is SubjectMemoryDraftOperation.CREATE:
+                if current is not None:
+                    raise MemoryConflictError("subject memory already exists")
+                version = 1
+                created_at = now
+                operation = MemoryRevisionOperation.CREATE
+                from_version = 0
+            else:
+                if (
+                    current is None
+                    or current.status is not MemoryDocumentStatus.ACTIVE
+                    or current.version != draft.base_document_version
+                ):
+                    raise MemoryConflictError("draft base document version is stale")
+                version = current.version + 1
+                created_at = current.created_at
+                operation = MemoryRevisionOperation.UPDATE
+                from_version = current.version
+            document = SubjectMemoryDocument(
+                owner_id=owner_id,
+                subject_id=subject_id,
+                memory_type=memory_type,
+                version=version,
+                data=deepcopy(new_data),
+                status=MemoryDocumentStatus.ACTIVE,
+                deleted_at=None,
+                deletion_reason="",
+                created_at=created_at,
+                updated_at=now,
+            )
+            self._documents[key] = document
+            self._revisions.append(
+                SubjectMemoryRevision(
+                    id=str(uuid4()),
+                    owner_id=owner_id,
+                    subject_id=subject_id,
+                    memory_type=memory_type,
+                    from_version=from_version,
+                    to_version=version,
+                    operation=operation,
+                    patch={"": deepcopy(new_data)},
+                    source=source,
+                    reason=draft.reason,
+                    thread_id=draft.thread_id,
+                    task_id=draft.task_id,
+                    created_at=now,
+                )
+            )
+            self._drafts[draft_id] = draft.model_copy(
                 update={
-                    "status": CandidateStatus.ACCEPTED,
-                    "resolved_at": _now(),
+                    "status": SubjectMemoryDraftStatus.COMMITTED,
+                    "resolved_at": now,
+                    "updated_at": now,
+                    "committed_document_version": version,
                 }
             )
             return document.model_copy(deep=True)
 
-    async def reject_candidate(
-        self, candidate_id: str, *, owner_id: str
-    ) -> SubjectMemoryCandidate:
-        """在锁内拒绝候选，不触碰当前文档和 revision 列表。"""
+    async def discard_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        memory_type: str,
+        expected_revision: int,
+    ) -> SubjectMemoryDraft:
+        """在锁内把活动草稿移到 ``DISCARDED`` 终态。"""
 
-        if not isinstance(candidate_id, str) or not candidate_id:
-            raise InvalidMemoryPayload("candidate_id must be a non-empty string")
-        _validate_identifier("owner_id", owner_id, limit=64)
+        _validate_identifier("draft_id", draft_id, limit=36)
+        _validate_scope(
+            owner_id=owner_id, subject_id=subject_id, memory_type=memory_type
+        )
+        _validate_version(expected_revision, name="expected_revision")
         async with self._lock:
-            candidate = self._candidates.get(candidate_id)
+            draft = self._drafts.get(draft_id)
             if (
-                candidate is None
-                or candidate.owner_id != owner_id
-                or candidate.status is not CandidateStatus.PENDING
+                draft is None
+                or (draft.owner_id, draft.subject_id, draft.memory_type)
+                != (owner_id, subject_id, memory_type)
+                or draft.status is not SubjectMemoryDraftStatus.ACTIVE
             ):
-                raise KeyError("pending candidate not found")
-            rejected = candidate.model_copy(
+                raise KeyError("active subject memory draft not found")
+            if draft.revision != expected_revision:
+                raise MemoryConflictError("subject memory draft revision changed")
+            now = _now()
+            discarded = draft.model_copy(
                 update={
-                    "status": CandidateStatus.REJECTED,
-                    "resolved_at": _now(),
+                    "status": SubjectMemoryDraftStatus.DISCARDED,
+                    "resolved_at": now,
+                    "updated_at": now,
                 }
             )
-            self._candidates[candidate_id] = rejected
-            return rejected.model_copy(deep=True)
+            self._drafts[draft_id] = discarded
+            return discarded.model_copy(deep=True)

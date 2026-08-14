@@ -100,9 +100,9 @@ class WorkflowTaskService:
         """冻结任务领域，并一次性接入当前服务关联的主体记忆目录。
 
         ``memory_catalog`` 只在应用装配期传入一次。存在目录时，本构造函数创建通用
-        ``TaskMemoryCoordinator`` 并注册到 Engine；之后根任务启动或可信 Handler 后绑定
-        主体都会自动采集全部模块。具体服务不需要再调用 ``snapshot_all()``、拼装
-        ``memory_modules`` 或修改任务数据库结构。
+        ``TaskMemoryCoordinator`` 并注册到 Engine；之后带主体的根任务会在创建前自动
+        采集全部模块。具体服务不需要再调用 ``snapshot_all()``、拼装 ``memory_modules``
+        或修改任务数据库结构，Workflow Handler 也不能在任务开始后补写主体。
 
         ``None`` 表示这个任务领域没有声明主体记忆能力；显式
         ``SubjectMemoryCatalog(())`` 则表示领域已经声明能力边界，但当前模块集合为空，
@@ -151,28 +151,6 @@ class WorkflowTaskService:
             thread_id=thread_id,
             input_data=input_data,
             definition_version=definition_version,
-        )
-
-    async def bind_subject(
-        self,
-        task_id: str,
-        *,
-        owner_id: str,
-        subject_id: str,
-    ) -> TaskInstance:
-        """在领域代码确认真实主体后，为根任务一次性绑定并冻结全部记忆。
-
-        本方法不会从任务输入猜测客户、患者或订单字段。若主体由 Workflow Handler
-        验证，优先让直接只读 Handler 返回 ``SkillExecutionResult.bind_subject_id``，这样绑定
-        与步骤完成可原子提交；本入口只适合在 Workflow 外部已经完成验证、但任务尚未
-        开始执行的启动流程。已经运行过的任务不能通过本方法更换事实主体。
-        """
-
-        return await self._engine.bind_subject(
-            task_id,
-            owner_id=owner_id,
-            task_domain=self._task_domain,
-            subject_id=subject_id,
         )
 
     async def refresh_memory_context(

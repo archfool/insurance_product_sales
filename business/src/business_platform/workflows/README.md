@@ -52,12 +52,12 @@ tasks = WorkflowTaskService(
 )
 ```
 
-之后，`start_task(subject_id=...)` 会在创建根任务前自动采集全部模块。任务一开始尚无
-可信主体且尚未执行时，Workflow 外的领域代码可调用 `tasks.bind_subject(...)`；已经
-运行过的任务不能通过该入口补绑或换绑。确定性只读 Handler 则可返回
-`SkillNeedsInput(bind_subject_id=...)` 或
-`SkillCandidate(bind_subject_id=...)`，让绑定与本次步骤提交使用同一个 revision/lease
-边界。Engine 不从 `input_data` 猜测哪个字段是主体，也不允许 child 或已有任务换绑。
+之后，`start_task(subject_id=...)` 会在创建根任务前自动采集全部模块。需要主体的定义应
+声明 `TaskDefinition.requires_subject=True`；统一 Task 工厂会同时约束根任务、Subworkflow
+child 和 Workflow Convergence Run，空主体在持久化和节点执行前就被拒绝。`subject_id`
+写入后是创建期身份，Workflow 外没有 `bind_subject()` 特殊入口，`SkillNeedsInput` 和
+`SkillCandidate` 也不能要求后绑定或换绑。Engine 不从 `input_data` 猜测哪个字段是主体；
+领域 Service 必须在启动前完成身份型字段收集，并把解析后的主体显式传给 `start_task()`。
 
 普通 `advance` 始终使用冻结快照。正式记忆经过领域规则提交成功后，调用
 `tasks.refresh_memory_context(...)` 才会显式生成新快照。该入口只接受根

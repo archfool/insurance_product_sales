@@ -181,8 +181,11 @@ from business_platform.workflows.effects import (
 )
 from business_platform.workflows.engine import WorkflowEngine, WorkflowStateError
 from business_platform.workflows.errors import (
+    SkillOutputProtocolError,
     WorkflowAgentPreparationTimeoutError,
     WorkflowAgentProtocolError,
+    WorkflowExecutionIssue,
+    WorkflowHandlerExecutionError,
 )
 from business_platform.workflows.evaluation import (
     AIEvaluatorProtocolError,
@@ -205,6 +208,7 @@ from business_platform.workflows.models import (
     EvaluationContext,
     EvaluationIssue,
     EvaluationIssueSeverity,
+    EvaluationRubric,
     EvaluationOutcome,
     EvaluationVerdict,
     EvaluatorDefinition,
@@ -255,6 +259,8 @@ from business_platform.workflows.models import (
     TaskStatus,
     WorkflowAgentDefinition,
     WorkflowAgentMessage,
+    WorkflowFailure,
+    WorkflowFailureIssue,
     WorkflowInteraction,
     WorkflowInteractionResponse,
     WorkflowStep,
@@ -320,6 +326,7 @@ __all__ = [
     "EvaluationDispatch",
     "EvaluationIssue",
     "EvaluationIssueSeverity",
+    "EvaluationRubric",
     "EvaluationLease",
     "EvaluationLeaseHeartbeat",
     "EvaluationLeaseRenewal",
@@ -403,6 +410,7 @@ __all__ = [
     "TaskRegistration",
     "TaskRepository",
     "TaskStatus",
+    "SkillOutputProtocolError",
     "WorkflowAgent",
     "WorkflowAgentDefinition",
     "WorkflowAgentMessage",
@@ -411,7 +419,11 @@ __all__ = [
     "WorkflowAgentRegistry",
     "WorkflowCatalog",
     "WorkflowEngine",
+    "WorkflowExecutionIssue",
     "WorkflowExternalEffectRow",
+    "WorkflowFailure",
+    "WorkflowFailureIssue",
+    "WorkflowHandlerExecutionError",
     "WorkflowInteraction",
     "WorkflowInteractionResponse",
     "WorkflowModelFactory",

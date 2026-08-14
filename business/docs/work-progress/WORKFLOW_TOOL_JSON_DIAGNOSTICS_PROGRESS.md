@@ -34,6 +34,10 @@ Tool Call 或交给 Handler 执行。
 
 ## 三、已经确认的设计
 
+> 2026-08-12 后续决定：用户把日志的最高准则改为“尽可能恢复出错现场”。因此下面第 2 条
+> 原先“不记录 malformed arguments”的历史决定已经被新决定替换。当前实现以本文第七节为
+> 准：完整坏参数进入专用诊断日志，但仍不进入模型修正提示、任务错误或 Handler。
+
 用户已确认以下实现方案：
 
 1. 从 `invalid_tool_call["args"]` 读取 LangChain 保存的原始参数字符串，并使用
@@ -252,3 +256,33 @@ Tool Call 或交给 Handler 执行。
 如果上述行为异常，应优先检查 `InvalidToolCall.args` 的 Provider 适配器形状和
 LangChain 版本，不要添加 JSON 自动修复、Provider 专属 strict 模式、测试改动或旧错误
 格式兼容。
+
+## 七、2026-08-12 后续变更：完整记录损坏的原始 JSON
+
+状态：**已完成；源码、现行技术文档和静态检查均已完成，未运行测试**
+
+### 为什么修改原方案
+
+后续真实测试需要比较“LLM 实际生成的 Tool arguments”和“Tool 实际绑定的 Schema”。旧
+方案只保存参数长度和错误位置，进程结束后无法还原第几个引号、逗号或括号损坏，也无法判断
+根因更接近模型能力、Prompt、Tool description 还是 Schema。用户因此重新确认：日志以尽可能
+恢复故障现场为最高准则，允许记录完整业务数据。
+
+### 已经做了什么
+
+- `WorkflowAgent._log_model_response()` 在发现 `AIMessage.invalid_tool_calls` 时，新增
+  `WorkflowAgent damaged original Tool JSON` WARNING；
+- 专用日志完整记录 `damaged_original_json`、原始 `InvalidToolCall`、LangChain 错误、
+  `JSONDecodeError` 位置、送给模型的完整消息、完整 `AIMessage` 和真正绑定的 Tool Schema；
+- `ServiceAgent._invalid_tool_call_diagnostic()` 增加直观的 `damaged_original_json` 字段；
+  客户档案 ServiceAgent 再出现无效 Tool Call 时，可以直接从该字段复制原始 arguments；
+- 普通 INFO 摘要、任务失败字符串和协议修正提示仍不携带完整坏参数。模型下一轮只收到固定
+  错误和位置，Handler 仍不会执行损坏输入；
+- 已同步 `AGENTS.md`、`workflows/TECHNICAL_GUIDE.md` 和
+  `workflows/QUERY_PROCESSING_GUIDE.md`。
+
+### 还要做什么
+
+- 后续获得明确测试请求后，再从 `backend/debug.log` 检查专用日志是否包含完整现场；
+- 本轮已对目标 Python 文件执行 Ruff check 和 format check，并通过 `git diff --check`；没有
+  执行单元、集成或真实模型测试。

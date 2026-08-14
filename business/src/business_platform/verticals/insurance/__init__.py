@@ -10,6 +10,24 @@ from business_platform.verticals.insurance.models import (
     CoverageNeedAmounts,
     CoverageNeeds,
     CustomerProfile,
+    CustomerProfileFacts,
+)
+from business_platform.verticals.insurance.customer_profile_service import (
+    ActiveCustomerProfileReview,
+    AllowCustomerProfileWritePolicy,
+    CustomerProfileDraftView,
+    CustomerProfileReader,
+    CustomerProfileRecord,
+    CustomerProfileService,
+    CustomerProfileStore,
+    CustomerProfileWriteBlockedError,
+    CustomerProfileWriteContext,
+    CustomerProfileWriteOperation,
+    CustomerProfileWritePolicy,
+    CustomerProfileWritePurpose,
+    CustomerProfileWriter,
+    INSURANCE_CUSTOMER_PROFILE_SERVICE_ID,
+    build_customer_profile_service_registration,
 )
 from business_platform.verticals.insurance.plan_recommendation import (
     PLAN_RECOMMENDATION_TASK_NAME,
@@ -19,12 +37,28 @@ from business_platform.verticals.insurance.profile import CustomerProfileMemoryM
 from business_platform.verticals.insurance.service import InsuranceService
 
 __all__ = [
+    "ActiveCustomerProfileReview",
+    "AllowCustomerProfileWritePolicy",
     "CoverageDimension",
     "CoverageNeedAmounts",
     "CoverageNeeds",
     "CustomerProfile",
+    "CustomerProfileFacts",
+    "CustomerProfileDraftView",
     "CustomerProfileMemoryModule",
+    "CustomerProfileReader",
+    "CustomerProfileRecord",
+    "CustomerProfileService",
+    "CustomerProfileStore",
+    "CustomerProfileWriteBlockedError",
+    "CustomerProfileWriteContext",
+    "CustomerProfileWriteOperation",
+    "CustomerProfileWritePolicy",
+    "CustomerProfileWritePurpose",
+    "CustomerProfileWriter",
+    "INSURANCE_CUSTOMER_PROFILE_SERVICE_ID",
     "InsuranceService",
     "PLAN_RECOMMENDATION_TASK_NAME",
     "PLAN_RECOMMENDATION_TASK_VERSION",
+    "build_customer_profile_service_registration",
 ]

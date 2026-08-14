@@ -13,6 +13,8 @@ Agent Tool 或脚本只需要调用本服务，不必了解 `WorkflowEngine` 的
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 from business_platform.subject_memory import SubjectMemoryCatalog
 from business_platform.verticals.tutorial.constants import (
     TUTORIAL_TASK_DOMAIN,
@@ -94,6 +96,7 @@ class TutorialService:
         thread_id: str | None = None,
         topic: str | None = None,
         writing_requirements: str | None = None,
+        on_task_created: Callable[[TaskInstance], Awaitable[None]] | None = None,
     ) -> TaskInstance:
         """启动教学指导任务，并推进到当前输入能够达到的稳定状态。
 
@@ -116,6 +119,12 @@ class TutorialService:
             thread_id=thread_id,
             input_data=input_data,
         )
+        if on_task_created is not None:
+            # 垂直服务 Runtime 必须在第一次 ``advance_task`` 前取得真实 Task ID。否则
+            # 任务已经创建、推进却因进程中断没有回写 Service Run 时，异常对账无法定位
+            # 真实 Workflow，下一次调用便可能误建第二份任务。回调只上报定位信息，不
+            # 修改教学输入，也不接管 Workflow 的推进。
+            await on_task_created(task)
         return await self.tasks.advance_task(task.id, owner_id=owner_id)
 
     async def advance_task(self, task_id: str, *, owner_id: str) -> TaskInstance:

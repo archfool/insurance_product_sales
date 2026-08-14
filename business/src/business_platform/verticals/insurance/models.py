@@ -13,6 +13,18 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+class _StrictInsuranceProfileModel(BaseModel):
+    """客户档案所有模型可见嵌套对象共用的封闭边界。
+
+    顶层 ``CustomerProfileFacts`` 即使设置了 ``extra="forbid"``，也不会自动约束
+    ``members``、``financial``、``policies`` 内部对象。若这些嵌套 Model 仍采用 Pydantic
+    默认的 ``extra="ignore"``，模型把 ``annual_premium`` 拼错后会被静默丢弃，整份档案
+    却看似校验成功。统一基类让任意层级的未知字段都在 Handler 执行前形成可修正错误。
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class Gender(StrEnum):
     """家庭成员的性别信息；未披露与未知值必须区别于具体性别。"""
 
@@ -107,7 +119,7 @@ class CoverageDimension(StrEnum):
     LEGACY_RESERVE = "legacy_reserve"
 
 
-class CoverageNeedAmounts(BaseModel):
+class CoverageNeedAmounts(_StrictInsuranceProfileModel):
     """一个家庭保障维度的现有、目标和缺口金额。
 
     三个金额均以人民币“元”为数据库和领域模型的唯一计量单位；“万元”只是展示换算，
@@ -162,7 +174,7 @@ class CoverageNeedAmounts(BaseModel):
         }
 
 
-class CoverageNeeds(BaseModel):
+class CoverageNeeds(_StrictInsuranceProfileModel):
     """客户家庭在八个保障维度上的完整汇总需求。
 
     ``CustomerProfile.coverage_needs`` 本身允许为 ``None``，表示尚未完成保障需求录入；
@@ -198,7 +210,7 @@ class CoverageNeeds(BaseModel):
         }
 
 
-class FieldEvidence(BaseModel):
+class FieldEvidence(_StrictInsuranceProfileModel):
     """正式客户档案中单个字段的来源、确认状态与置信信息。
 
     此模型服务于内部诊断和审计，不直接向客户展示。``confirmed`` 为 ``False`` 或
@@ -213,7 +225,7 @@ class FieldEvidence(BaseModel):
     observed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
-class FamilyMember(BaseModel):
+class FamilyMember(_StrictInsuranceProfileModel):
     """家庭成员的身份、收入、健康与退休规划事实。
 
     多数业务字段允许为 ``None``，表示尚未收集而非数值为零。保障计算器会根据
@@ -240,7 +252,7 @@ class FamilyMember(BaseModel):
     existing_commercial_retirement_monthly: Decimal | None = Field(default=None, ge=0)
 
 
-class Liability(BaseModel):
+class Liability(_StrictInsuranceProfileModel):
     """家庭需要清偿的一笔负债余额，例如房贷或经营贷。"""
 
     id: str
@@ -248,21 +260,21 @@ class Liability(BaseModel):
     balance: Decimal = Field(ge=0)
 
 
-class EducationPlan(BaseModel):
+class EducationPlan(_StrictInsuranceProfileModel):
     """针对指定子女的教育资金目标，金额为家庭承担的目标责任。"""
 
     child_member_id: str
     target_amount: Decimal = Field(ge=0)
 
 
-class ParentSupportPlan(BaseModel):
+class ParentSupportPlan(_StrictInsuranceProfileModel):
     """针对指定父母成员的赡养资金目标，金额为家庭承担的目标责任。"""
 
     parent_member_id: str
     target_amount: Decimal = Field(ge=0)
 
 
-class FinancialProfile(BaseModel):
+class FinancialProfile(_StrictInsuranceProfileModel):
     """家庭层面的收入、资产、负债和保费预算事实。
 
     该模型的数值均按家庭汇总；当计算器需要分配到经济支柱时，会使用成员的
@@ -282,7 +294,7 @@ class FinancialProfile(BaseModel):
     income_structure: str | None = None
 
 
-class InsurancePolicy(BaseModel):
+class InsurancePolicy(_StrictInsuranceProfileModel):
     """客户已持有的一份商业保单及其可用于测算的责任信息。
 
     保单是否计入当前保障并非只看保额：必须同时满足状态为有效、尚未生效日期不在
@@ -317,15 +329,21 @@ class InsurancePolicy(BaseModel):
         return self.expiry_date is None or self.expiry_date >= as_of
 
 
-class CustomerProfile(BaseModel):
-    """以单份主体记忆快照持久化的权威家庭客户档案。
+class CustomerProfileFacts(_StrictInsuranceProfileModel):
+    """客户档案中可由业务调用方提交的完整事实正文。
 
     ``customer_id`` 是档案与工作流任务关联的不可变主体标识。模型验证成员引用、
     保单和规划数据的完整性，但不把未知事实补成零或空集合；只有来源明确且确认过
     的资料才应写入本模型。
-    """
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    本模型有意不包含 ``field_evidence``。它用于客户档案 create Tool 等“提交正文”的
+    边界，让 Pydantic 生成的 Tool Schema 从机器层面就不向 LLM 暴露系统维护字段。如果
+    create Tool 直接使用 ``CustomerProfile``，Prompt 即使写了“不要填写”，模型仍会看见
+    该字段并可能生成它，随后又必然被 ``CustomerProfileMemoryModule`` 拒绝。
+
+    ``CustomerProfile`` 在本模型之上增加持久化审计字段，因此创建正文和正式文档共用
+    同一套业务字段、成员引用校验与辅助方法，不会因复制两份 Schema 而逐渐漂移。
+    """
 
     customer_id: str = Field(min_length=1)
     household_name: str = Field(min_length=1)
@@ -341,10 +359,9 @@ class CustomerProfile(BaseModel):
     coverage_needs: CoverageNeeds | None = None
     education_plans: list[EducationPlan] | None = None
     parent_support_plans: list[ParentSupportPlan] | None = None
-    field_evidence: dict[str, FieldEvidence] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_references(self) -> CustomerProfile:
+    def validate_references(self) -> CustomerProfileFacts:
         """验证家庭成员标识唯一，且所有跨对象引用均指向已知成员。
 
         此校验在档案创建、局部更新和候选记忆确认时都会执行，确保计算器无需处理
@@ -384,3 +401,16 @@ class CustomerProfile(BaseModel):
         """返回在给定测算日有效的保单，供各保障维度统一复用。"""
 
         return [policy for policy in self.policies or [] if policy.is_effective(as_of)]
+
+
+class CustomerProfile(CustomerProfileFacts):
+    """持久化到主体记忆中的权威客户档案。
+
+    业务正文继承自 ``CustomerProfileFacts``；``field_evidence`` 只由
+    ``CustomerProfileMemoryModule`` 根据可信写入来源和真实文档差异生成。读取和整文档
+    更新仍使用本模型，以便完整保留已有审计信息；创建 Tool 则只接收
+    ``CustomerProfileFacts``。如果把这两种边界混成一个模型，系统字段会再次出现在模型
+    可写 Schema 中，Prompt、Pydantic 和 Handler 的所有权便会互相冲突。
+    """
+
+    field_evidence: dict[str, FieldEvidence] = Field(default_factory=dict)

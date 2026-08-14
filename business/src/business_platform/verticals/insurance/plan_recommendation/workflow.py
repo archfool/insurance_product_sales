@@ -26,26 +26,32 @@ import json
 from decimal import Decimal
 from enum import StrEnum
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from business_platform.subject_memory import (
     MemoryConflictError,
     MemoryUpdateSource,
-    apply_json_pointer_patch,
 )
 from business_platform.verticals.insurance.constants import (
     INSURANCE_WORKFLOW_NAMESPACE,
+)
+from business_platform.verticals.insurance.customer_profile_service import (
+    CustomerProfileStore,
+    CustomerProfileWriteContext,
+    CustomerProfileWritePurpose,
 )
 from business_platform.verticals.insurance.models import (
     CoverageDimension,
     CoverageNeeds,
     CustomerProfile,
+    EducationPlan,
+    FamilyMember,
+    FinancialProfile,
+    InsurancePolicy,
+    ParentSupportPlan,
     PolicyCategory,
-)
-from business_platform.verticals.insurance.profile import (
-    CustomerProfileMemoryModule,
 )
 from business_platform.workflows import (
     ConvergencePolicy,
@@ -66,6 +72,8 @@ from business_platform.workflows import (
     TaskDefinition,
     TaskRegistration,
     WorkflowAgentDefinition,
+    WorkflowExecutionIssue,
+    WorkflowHandlerExecutionError,
     bind_evaluator,
     bind_skill,
     skill,
@@ -79,15 +87,54 @@ PLAN_RECOMMENDATION_TASK_NAME = "insurance-plan-recommendation"
 PLAN_RECOMMENDATION_PRICING_TASK_NAME = "insurance-plan-pricing-convergence"
 # 本任务是新工作流，不注册任何旧版本定义，也不解析旧持久化 payload。步骤拓扑、
 # Skill Schema 或业务语义变化时应发布新版本，不能原地改写已持久化任务的恢复契约。
-PLAN_RECOMMENDATION_TASK_VERSION = "8"
-PLAN_RECOMMENDATION_SKILL_VERSION = "8"
+# 保费试算的模型输入合同在本次断代中收窄：旧版本要求模型同时填写多层说明文字，
+# 新版本只让模型提交必要的产品事实，说明、合计和固定档位由 Handler 生成。
+# 不兼容旧的持久化输入，直接发布新版本，避免恢复旧任务时把旧字段误当成新合同。
+PLAN_RECOMMENDATION_TASK_VERSION = "10"
+PLAN_RECOMMENDATION_SKILL_VERSION = "10"
+
+# 该示例会同时放入 Workflow Prompt 和保费 Skill description。它只展示当前 Tool
+# 的最小合法层级，避免模型把 recommendation_reason、budget_adjustment_summary 等
+# 已经移除的说明字段重新塞回 plan。示例中的成员和分配行 ID 是占位说明，实际调用
+# 必须逐字复制当前 dependency_outputs 中的真实值，不能把占位文本原样提交。
+_PREMIUM_CALCULATION_MINIMAL_JSON_EXAMPLE = """
+保费计算 Tool 的最小合法结构如下（只生成产品必要字段）：
+```json
+{
+  "action": "execute",
+  "skill_input": {
+    "plan": {
+      "products": [
+        {
+          "insurer": "中国平安",
+          "product_name": "示例产品",
+          "product_category": "定期寿险",
+          "insured_member_id": "M001",
+          "allocation_line_ids": ["line-id-from-dependency-output"],
+          "insured_amount": 1000000,
+          "first_year_premium": 5000,
+          "renewal_annual_premium": 5000,
+          "payment_term_years": 20,
+          "coverage_term": "20年"
+        }
+      ]
+    }
+  },
+  "decision_reason": "根据已接受的 balanced 保额分配生成具体产品组合"
+}
+```
+`recommendation_reason`、`budget_adjustment_summary`、`price_comparison_notes`、
+`long_term_affordability_analysis`、`product_role` 和 `pricing_basis` 不属于模型输入，
+不要添加。示例中的 `M001` 和 `line-id-from-dependency-output` 仅表示字段位置；真正调用时
+必须从当前依赖输出逐字复制真实 ID，不能提交占位文本。
+""".strip()
 
 _LOAD_PROFILE_STEP = "load-customer-profile"
 _PROFILE_DRAFT_STEP = "review-profile-draft"
 # `PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID` 是集成层识别“当前用户正在方案推荐中
-# 审阅档案”的稳定边界。`insurance_update_customer_profile` 会使用它阻止同一客户的
-# 独立更新 Tool 绕过 Review 直接写库；若集成层复制字符串而这里又调整步骤 ID，保护
-# 会悄然失效并再次制造档案版本冲突，因此对外只读导出同一个常量。
+# 审阅档案”的稳定边界。`PlanReviewCustomerProfileWritePolicy` 会使用它阻止同一客户的
+# 独立档案服务调用绕过 Review 直接写库；若领域策略复制字符串而这里又调整步骤 ID，
+# 保护会悄然失效并再次制造档案版本冲突，因此对外只读导出同一个常量。
 PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID = _PROFILE_DRAFT_STEP
 _ARCHIVE_PROFILE_STEP = "archive-profile"
 _PREMIUM_BUDGET_STEP = "confirm-premium-budget"
@@ -98,6 +145,11 @@ _PRICING_RESULT_STEP = "assemble-pricing-result"
 _PRICING_SUBWORKFLOW_STEP = "converge-coverage-and-premiums"
 _CLAIMS_VERIFICATION_STEP = "verify-claims"
 _FINAL_REPORT_STEP = "assemble-final-plan"
+# 主 Workflow 的全部步骤结果保存在 `TaskInstance.output_data`，但垂直服务对外只允许
+# 暴露 `FinalPlanReportOutput`。`PLAN_RECOMMENDATION_RESULT_STEP_ID` 把正式结果来源共享给
+# `plan_service`，避免 Adapter 再复制一个可能与 DAG 漂移的字符串。若没有这个稳定边界，
+# 服务层容易把整张 DAG 输出表误当成最终方案，直到完成态才触发 Pydantic 校验失败。
+PLAN_RECOMMENDATION_RESULT_STEP_ID = _FINAL_REPORT_STEP
 
 # 三处人工审核虽然都使用 HumanEvaluator，但展示的数据、风险说明和 Loop 范围不同，
 # 因此使用三个独立的版本化定义。把它们合并成一个按 step_id 分支的大 Handler，会让
@@ -330,11 +382,95 @@ class ExistingCoverageConfirmation(_ClosedModel):
         return self
 
 
+class _HouseholdNameChange(_ClosedModel):
+    field: Literal["household_name"]
+    value: str = Field(min_length=1)
+
+
+class _MaritalStatusChange(_ClosedModel):
+    field: Literal["marital_status"]
+    value: str | None
+
+
+class _EducationPlanningIntentChange(_ClosedModel):
+    field: Literal["education_planning_intent"]
+    value: bool | None
+
+
+class _MembersChange(_ClosedModel):
+    field: Literal["members"]
+    value: list[FamilyMember]
+
+
+class _FinancialChange(_ClosedModel):
+    field: Literal["financial"]
+    value: FinancialProfile
+
+
+class _PoliciesChange(_ClosedModel):
+    field: Literal["policies"]
+    value: list[InsurancePolicy] | None
+
+
+class _CoverageNeedsChange(_ClosedModel):
+    field: Literal["coverage_needs"]
+    value: CoverageNeeds
+
+
+class _EducationPlansChange(_ClosedModel):
+    field: Literal["education_plans"]
+    value: list[EducationPlan] | None
+
+
+class _ParentSupportPlansChange(_ClosedModel):
+    field: Literal["parent_support_plans"]
+    value: list[ParentSupportPlan] | None
+
+
+ProfileBusinessFieldChange = Annotated[
+    _HouseholdNameChange
+    | _MaritalStatusChange
+    | _EducationPlanningIntentChange
+    | _MembersChange
+    | _FinancialChange
+    | _PoliciesChange
+    | _CoverageNeedsChange
+    | _EducationPlansChange
+    | _ParentSupportPlansChange,
+    Field(discriminator="field"),
+]
+
+
+class ProfileBusinessFieldsUpdate(_ClosedModel):
+    """档案 Review 允许提交的类型化顶层字段替换集合。
+
+    每个分支的 ``field`` 是固定 Literal，``value`` 使用该领域字段的真实 Model。模型
+    无法再通过任意 JSON Pointer 修改 ``customer_id``、``field_evidence`` 或构造未知
+    路径；修改一个嵌套字段时，必须提交所属顶层字段的完整新值，并保留其中未修改内容。
+    Handler 会再次构造完整 ``CustomerProfile``，因此成员和保单引用仍经过领域校验。
+    """
+
+    changes: list[ProfileBusinessFieldChange] = Field(
+        default_factory=list,
+        description=(
+            "本轮明确修改的顶层字段；同一 field 最多出现一次。初次展示或接受现有"
+            "候选时保持空数组。修改嵌套值时提交该顶层字段的完整 value。"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_fields(self) -> ProfileBusinessFieldsUpdate:
+        fields = [change.field for change in self.changes]
+        if len(fields) != len(set(fields)):
+            raise ValueError("profile changes must not repeat field")
+        return self
+
+
 class ProfileConflictResolution(_ClosedModel):
     """并发版本冲突后，用户对最新合并候选作出的结构化确认。
 
     提交本对象即表示接受 ``reviewed_profile_version`` 对应的最新候选；若还需修改，
-    ``patch`` 只包含相对于该候选的增量。若数据库版本再次变化，Handler 会忽略旧确认
+    ``profile_update`` 只包含相对于该候选的类型化顶层字段替换。若数据库版本再次变化，Handler 会忽略旧确认
     并展示新的候选，防止延迟回答覆盖更新后的档案。
     """
 
@@ -344,12 +480,11 @@ class ProfileConflictResolution(_ClosedModel):
             "本次确认所针对的最新正式档案版本；必须与 Handler 重新读取的版本一致。"
         ),
     )
-    patch: dict[str, Any] = Field(
-        default_factory=dict,
+    profile_update: ProfileBusinessFieldsUpdate = Field(
+        default_factory=ProfileBusinessFieldsUpdate,
         description=(
-            "相对于系统展示的合并候选、且由用户明确指定仍需修改的绝对 JSON Pointer"
-            "增量；接受候选时保持为空。不得增加收入联动保障目标等派生修改，禁止修改"
-            "customer_id 和 field_evidence。"
+            "相对于系统展示的合并候选、且由用户明确指定仍需修改的类型化顶层字段；"
+            "接受候选时 changes 保持为空。"
         ),
     )
     change_summary: str = Field(
@@ -361,13 +496,17 @@ class ProfileConflictResolution(_ClosedModel):
 class PlanRecommendationTaskInput(_ClosedModel):
     """方案推荐任务跨轮累积的客户编码、八维补充资料和保费预算。
 
-    ``customer_id`` 允许为空，是为了让任务在用户尚未提供编码时先创建并产生
-    ``InputRequest``；它不是创建新客户的授权。``coverage_needs`` 只在真实档案对应
-    字段为空时作为待确认草稿使用，最终仍须经过阶段 1 Review 后写入档案。
+    ``customer_id`` 是 Service Runtime 在创建任务前已经解析并完成领域校验的身份快照，
+    必须与 ``TaskInstance.subject_id`` 完全一致。它不再承担“先留空、再由 Workflow
+    InputRequest 补齐”的语义。``coverage_needs`` 只在真实档案对应字段为空时作为待确认
+    草稿使用，最终仍须经过阶段 1 Review 后写入档案。
     ``profile_conflict_resolution`` 只在档案 Review 后发生并发版本变化时出现。
     """
 
-    customer_id: str | None = None
+    customer_id: str = Field(
+        min_length=1,
+        description="创建 TaskInstance 前已经确定、且必须与任务 subject_id 一致的客户编码",
+    )
     coverage_needs: CoverageNeeds | None = None
     premium_budget: AnnualPremiumBudget | None = None
     existing_coverage_confirmation: ExistingCoverageConfirmation | None = None
@@ -436,22 +575,22 @@ class EmptySkillInput(_ClosedModel):
 
 
 class ProfileDraftSkillInput(_ClosedModel):
-    """LLM 根据最新 Review 意见生成的受限 JSON Pointer Patch。
+    """LLM 根据最新 Review 意见生成的类型化顶层字段替换。
 
-    初次展示必须返回空 ``patch``；只有 ``iteration_feedback`` 存在时才可生成修改。
-    Handler 会在上一版草稿上应用 Patch、重新校验完整 ``CustomerProfile``，并拒绝
-    修改 ``customer_id`` 或 ``field_evidence``。Patch 只能对应用户在本轮
+    初次展示必须返回空 ``profile_update.changes``；只有 ``iteration_feedback`` 存在时
+    才可生成修改。
+    Handler 会在上一版草稿上应用字段替换、重新校验完整 ``CustomerProfile``；Tool
+    Schema 根本不暴露 ``customer_id`` 或 ``field_evidence``。变更只能对应用户在本轮
     ``iteration_feedback.instructions`` 中明确点名的字段；例如用户只修改年收入时，
     不得自动联动身故、伤残或其它保障目标，派生调整应留给后续保额分配阶段。这里不让
-    LLM 直接提交整份 Profile，可以减少无关字段被重新措辞、推断或丢失的风险。
+    LLM 直接提交整份 Profile，可以减少无关顶层字段被重新措辞、推断或丢失的风险。
     """
 
-    patch: dict[str, Any] = Field(
-        default_factory=dict,
+    profile_update: ProfileBusinessFieldsUpdate = Field(
+        default_factory=ProfileBusinessFieldsUpdate,
         description=(
-            "绝对 JSON Pointer 到新值的映射；初次展示必须为空，收到修改意见后只写"
-            "用户明确指定要变化的字段。禁止根据收入等字段自动推导并修改其它档案"
-            "字段，也禁止修改 /customer_id 和 /field_evidence。"
+            "初次展示时 changes 必须为空；收到修改意见后只提交用户明确指定变化的"
+            "顶层字段。嵌套字段变化要提交所属顶层字段的完整新值并保留其它内容。"
         ),
     )
     change_summary: str = Field(
@@ -461,10 +600,10 @@ class ProfileDraftSkillInput(_ClosedModel):
 
 
 class CoverageTier(StrEnum):
-    """当前 V8 流程唯一生成和向下游传递的平衡档。
+    """当前 V9 流程唯一生成和向下游传递的平衡档。
 
     V2 一次要求模型输出三个完整档次，实际 Provider 会在两万余字符处以
-    `finish_reason=length` 截断 Tool arguments。V3 引入单平衡档，V4 至 V8 保持该分配
+    `finish_reason=length` 截断 Tool arguments。V3 引入单平衡档，V4 至 V9 保持该分配
     契约，继续用 `CoverageTier` 关联保额、保费和最终报告，但只暴露 `BALANCED`，从
     Schema 根源阻止模型继续生成基础档或充分档。后续若重新引入多档，应先设计分步
     生成机制，不能只恢复枚举值。
@@ -800,24 +939,55 @@ class CoverageAllocationTable(_ClosedModel):
 class PingAnProductPremiumDraft(_ClosedModel):
     """Workflow Model 提交的一项中国平安产品与保费建议。
 
-    `PingAnProductPremiumDraft` 保留用户明确要求的
-    `insurer: Literal["中国平安"]` 硬约束。模型只提交 `insured_member_id`，不再复制
-    成员姓名；`_premium_calculation_handler` 会从已确认档案注入姓名。产品覆盖不完整、
-    引用无新增行或成员不匹配会成为警告，但未知成员或未知分配行仍因无法安全解析而失败。
+    这个 Model 是故意收窄后的 LLM 输入合同，只保留 Handler 无法可靠推导的产品事实：
+    产品名称和类别、被保险人、保额分配行、首年/续期保费以及缴费和保障期限。成员姓名、
+    方案档位、产品作用、定价依据和各种摘要由 `_premium_calculation_handler` 确定性
+    生成，不再让模型重复填写。这样既减少 JSON 长度，也避免同一事实在多个层级出现。
+
+    `insurer: Literal["中国平安"]` 仍然保留，因为它是本业务对模型输出的硬约束。产品
+    覆盖不完整、引用无新增行或成员不匹配会成为警告，但未知成员或未知分配行仍因无法
+    安全解释而失败。
     """
 
-    insurer: Literal["中国平安"]
-    product_name: str = Field(min_length=1)
-    product_category: str = Field(default="未说明产品类别")
-    insured_member_id: str = Field(min_length=1)
-    allocation_line_ids: list[str] = Field(default_factory=list)
-    insured_amount: Decimal = Field(ge=0)
-    first_year_premium: Decimal = Field(ge=0)
-    renewal_annual_premium: Decimal = Field(ge=0)
-    payment_term_years: int = Field(default=1, ge=1)
-    coverage_term: str = Field(default="未说明保障期限")
-    product_role: str = Field(default="未说明产品作用")
-    pricing_basis: str = Field(default="未说明定价依据")
+    insurer: Literal["中国平安"] = Field(
+        description="固定填写中国平安；本节点不允许推荐其它保险公司。"
+    )
+    product_name: str = Field(
+        min_length=1,
+        description="具体中国平安产品名称，不要填写产品数量或泛化险种名称。",
+    )
+    product_category: str = Field(
+        min_length=1,
+        description="该产品的具体类别，例如定期寿险、医疗险或重疾险。",
+    )
+    insured_member_id: str = Field(
+        min_length=1,
+        description="被保险人 ID，必须逐字复制已确认客户档案中的成员 ID。",
+    )
+    allocation_line_ids: list[str] = Field(
+        description="该产品对应的保额分配行 ID 列表，必须逐字复制 dependency_outputs。"
+    )
+    insured_amount: Decimal = Field(
+        ge=0,
+        description="该产品对应的保额或领取目标，单位为人民币元，不得为负数。",
+    )
+    first_year_premium: Decimal = Field(
+        ge=0,
+        description="首年预计保费，单位为人民币元，不得为负数。",
+    )
+    renewal_annual_premium: Decimal = Field(
+        ge=0,
+        description="续期年度预计保费，单位为人民币元，不得为负数。",
+    )
+    payment_term_years: int = Field(
+        default=1,
+        ge=1,
+        description="缴费年限；不确定时可以使用 1，但不要填写 0 或负数。",
+    )
+    coverage_term: str = Field(
+        min_length=1,
+        description="保障期限，例如 20年、终身；这是客户审核产品时需要看到的事实。",
+    )
 
 
 class PingAnProductPremium(_ClosedModel):
@@ -852,32 +1022,34 @@ class PingAnProductPremium(_ClosedModel):
 
 
 class PremiumPlanDraft(_ClosedModel):
-    """LLM 生成的一档具体中国平安产品组合，合计金额由 Handler 计算。
+    """LLM 生成的一档具体中国平安产品组合，合计和说明由 Handler 计算。
 
-    `products` 允许为空，既可以表达已有保障已经满足本档目标的零新增方案，也允许模型
-    暂时没有给出产品。`_premium_calculation_handler` 会对照本档
-    `planned_new_amount`，将覆盖不足写入 `validation_warnings`。若仍要求至少一个
-    产品，系统就会被迫虚构产品和保费，或因模型少输出一项而终止整条流程。
+    当前只有一个固定的 `balanced` 档位，所以 `plan_label` 和 `tier` 不再让模型填写；
+    `price_comparison_notes`、`long_term_affordability_analysis` 也由 Handler 根据产品、
+    预算和已确认快照生成。`products` 允许为空，既可以表达已有保障已经满足本档目标的
+    零新增方案，也允许模型暂时没有给出产品；Handler 会把覆盖不足写入
+    `validation_warnings`，不会为了形式完整强迫模型虚构产品。
     """
 
-    plan_label: str = Field(default="平衡档")
-    tier: CoverageTier = CoverageTier.BALANCED
-    products: list[PingAnProductPremiumDraft] = Field(default_factory=list)
-    price_comparison_notes: str = Field(default="未说明价格比较")
-    long_term_affordability_analysis: str = Field(default="未说明长期负担分析")
+    products: list[PingAnProductPremiumDraft] = Field(
+        default_factory=list,
+        description="本轮需要生成的中国平安产品列表；没有新增产品时提交空列表。",
+    )
 
 
 class PremiumCalculationDraft(_ClosedModel):
     """阶段 4 的唯一平衡档 Tool 参数。
 
-    当前只有一个方案，因此 V6 用单个 `plan` 取代 `plan_options` 与
-    `recommended_plan_label`。删除重复选择字段后，模型不可能再出现“唯一方案标签与
-    推荐标签不一致”的形式错误。
+    模型现在只提交 `plan.products`。档位、推荐理由、预算摘要、价格比较和长期负担说明
+    都是服务端可以根据固定输入确定性计算的结果，不再出现在模型可见 Schema 中。这样
+    `skill_input` 只有一条清晰路径，模型不会把同名说明字段放进 `plan` 或反复复制到
+    外层。`plan` 仍保留对象层级，便于正式结果与阶段 4 的业务含义对应。
     """
 
-    plan: PremiumPlanDraft = Field(default_factory=PremiumPlanDraft)
-    recommendation_reason: str = Field(default="当前仅生成一套平衡档")
-    budget_adjustment_summary: str = Field(default="未说明预算调整")
+    plan: PremiumPlanDraft = Field(
+        default_factory=PremiumPlanDraft,
+        description="唯一的 balanced 平衡档产品组合，只包含 products。",
+    )
 
 
 class PremiumPlanOption(_ClosedModel):
@@ -953,12 +1125,14 @@ class ProductClaimExplanation(_ClosedModel):
     required_claim_documents: list[str] = Field(default_factory=list)
 
 
-class ClaimsVerification(_ClosedModel):
-    """阶段 5 输出的可不完整理赔说明及其警告。
+class ClaimsVerificationDraft(_ClosedModel):
+    """阶段 5 只允许模型填写的理赔判断草稿。
 
     V6 不再用必填文案阻止流程。`product_explanations` 可以只覆盖部分产品，
     `_claims_verification_handler` 会比较实际产品并把缺失或多余说明加入
-    `validation_warnings`。如果没有该字段，理赔资料缺失会在最终汇总时被静默隐藏。
+    正式 `ClaimsVerification.validation_warnings`。警告字段不属于模型输入：它依赖
+    已确认产品和服务端比较结果，若让模型填写再由 Handler 覆盖，同一个字段就会同时有
+    两个所有者，Prompt 和 Schema 也会互相矛盾。
     """
 
     product_explanations: list[ProductClaimExplanation] = Field(default_factory=list)
@@ -966,6 +1140,11 @@ class ClaimsVerification(_ClosedModel):
     possible_underwriting_outcomes: list[str] = Field(default_factory=list)
     manual_underwriting_items: list[str] = Field(default_factory=list)
     overall_risk_summary: str = Field(default="未说明整体理赔与核保风险")
+
+
+class ClaimsVerification(ClaimsVerificationDraft):
+    """Handler 规范化后的正式理赔结果，额外包含确定性校验警告。"""
+
     validation_warnings: list[str] = Field(default_factory=list)
 
 
@@ -989,6 +1168,63 @@ class FinalPlanNarrative(_ClosedModel):
         ),
     )
     implementation_steps: list[str] = Field(default_factory=list)
+
+
+class LoadedProfileOutput(_ClosedModel):
+    """档案读取成功后供 Review 和并发合并共同使用的正式快照。"""
+
+    lookup_status: Literal["found"]
+    customer_id: str = Field(min_length=1)
+    profile_version: int = Field(ge=1)
+    profile: CustomerProfile
+    stored_profile: CustomerProfile
+
+
+class ProfileDraftOutput(_ClosedModel):
+    """每轮档案 Review 实际评价的完整草稿 Candidate。"""
+
+    customer_id: str = Field(min_length=1)
+    base_profile_version: int = Field(ge=1)
+    profile: CustomerProfile
+    change_summary: str = Field(min_length=1)
+
+
+class CoverageAllocationOutput(_ClosedModel):
+    """保额分配节点写入依赖输出的稳定外壳。"""
+
+    allocation_table: CoverageAllocationTable
+
+
+class PremiumCalculationOutput(_ClosedModel):
+    """保费试算节点写入依赖输出的稳定外壳。"""
+
+    premium_calculation: PremiumCalculationResult
+
+
+class ClaimsVerificationOutput(_ClosedModel):
+    """理赔说明节点写入依赖输出的稳定外壳。"""
+
+    claims_verification: ClaimsVerification
+
+
+class FinalPlanReportOutput(_ClosedModel):
+    """主 Workflow 对外提交的完整保险方案结果。
+
+    该 Model 不让 Handler 用任意字典拼接最终结果。若上游字段改名、漏传或把错误轮次的
+    子结果接进来，``SkillRegistry`` 会在 Candidate 提交前拒绝；否则任务可能表面标记
+    完成，消费者直到读取某个深层字段时才发现结果损坏。
+    """
+
+    customer_id: str = Field(min_length=1)
+    profile_version: int = Field(ge=1)
+    narrative: FinalPlanNarrative
+    confirmed_profile: CustomerProfile
+    premium_budget: AnnualPremiumBudget
+    confirmed_existing_coverage: PricingExistingCoverage
+    allocation_table: CoverageAllocationTable
+    premium_calculation: PremiumCalculationResult
+    claims_verification: ClaimsVerification
+    validation_warnings: list[str] = Field(default_factory=list)
 
 
 def _dependency_output(
@@ -1106,20 +1342,29 @@ def _profile_review_request(context: EvaluationContext) -> ReviewRequest:
     )
 
 
-def _validate_profile_revision_patch(patch: dict[str, Any]) -> None:
-    """拒绝档案 Review 和并发确认修改受保护字段。"""
+def _apply_profile_business_update(
+    profile: CustomerProfile,
+    update: ProfileBusinessFieldsUpdate,
+) -> CustomerProfile:
+    """把类型化顶层字段替换应用到完整档案并重新执行领域校验。
 
-    for path in patch:
-        if (
-            path == ""
-            or path == "/customer_id"
-            or path.startswith("/customer_id/")
-            or path == "/field_evidence"
-            or path.startswith("/field_evidence/")
-        ):
-            raise ValueError(
-                f"profile review patch cannot modify protected path: {path!r}"
-            )
+    ``ProfileBusinessFieldsUpdate`` 已从 Schema 中排除了身份和审计字段。本函数仍不原地
+    修改 ``profile``，而是基于完整 JSON 副本逐项替换，再重新构造
+    ``CustomerProfile``。这样成员、保单、教育计划和父母支持计划之间的引用约束会在
+    每轮 Review 中重新验证；若直接 ``model_copy(update=...)``，Pydantic 不会保证所有
+    跨字段 Validator 再次运行。
+    """
+
+    profile_data = profile.model_dump(mode="json")
+    for change in update.changes:
+        change_data = change.model_dump(mode="json")
+        profile_data[change.field] = change_data["value"]
+    candidate = CustomerProfile.model_validate(profile_data)
+    if candidate.customer_id != profile.customer_id:
+        raise ValueError("customer_id is immutable during profile review")
+    if candidate.coverage_needs is None:
+        raise ValueError("profile review cannot remove coverage_needs")
+    return candidate
 
 
 def _rebase_profile_candidate(
@@ -1193,9 +1438,10 @@ def _profile_conflict_input_result(
                     f"{prompt}\n\n确认无误时，请提交 "
                     '{"profile_conflict_resolution": {'
                     f'"reviewed_profile_version": {latest_version}, '
-                    '"patch": {}, "change_summary": "接受最新合并档案"}}。'
-                    "如仍需修改，请只把用户明确指定、相对于上述候选的 JSON Pointer "
-                    "增量放入 patch；不得自动联动或推导其它档案字段。"
+                    '"profile_update": {"changes": []}, '
+                    '"change_summary": "接受最新合并档案"}}。'
+                    "如仍需修改，请只把用户明确指定的顶层字段及其完整类型化新值放入 "
+                    "profile_update.changes；不得自动联动或推导其它档案字段。"
                 ),
                 reason=(
                     "数据库版本已变化，旧 expected_version 不能写入；必须基于最新版本"
@@ -1216,9 +1462,9 @@ def _apply_profile_conflict_resolution(
     """把用户针对最新版本确认的增量应用到三方合并候选。
 
     `_rebase_profile_candidate()` 负责把任务草稿相对 `original` 的顶层字段变化叠加到
-    `latest`，`ProfileConflictResolution.patch` 则表达用户看过合并候选后仍要求的精确
-    修正。二者必须按这个顺序配合：若先把 Patch 应用到旧草稿，再做顶层合并，最新正式
-    档案中与本任务无关的字段可能被旧对象覆盖；若完全忽略 Patch，用户在冲突 Review
+    `latest`，`ProfileConflictResolution.profile_update` 则表达用户看过合并候选后仍
+    要求的类型化修正。二者必须按这个顺序配合：若先把修改应用到旧草稿，再做顶层合并，
+    最新正式档案中与本任务无关的字段可能被旧对象覆盖；若完全忽略修改，用户在冲突 Review
     中提出的修正又不会进入最终归档。
 
     本函数只构造并校验候选，不写数据库。`_archive_profile_handler()` 会在确认版本仍
@@ -1231,14 +1477,7 @@ def _apply_profile_conflict_resolution(
         desired=desired,
         latest=latest,
     )
-    _validate_profile_revision_patch(resolution.patch)
-    candidate_data = candidate.model_dump(mode="json")
-    if resolution.patch:
-        candidate_data = apply_json_pointer_patch(
-            candidate_data,
-            resolution.patch,
-        )
-    resolved = CustomerProfile.model_validate(candidate_data)
+    resolved = _apply_profile_business_update(candidate, resolution.profile_update)
     if resolved.customer_id != latest.customer_id:
         raise ValueError("customer_id is immutable during profile conflict resolution")
     if resolved.coverage_needs is None:
@@ -1247,43 +1486,44 @@ def _apply_profile_conflict_resolution(
 
 
 def _load_profile_handler(
-    profiles: CustomerProfileMemoryModule,
+    profiles: CustomerProfileStore,
 ):
-    """创建读取真实客户档案并处理客户编码/八维缺失的直接 Handler。"""
+    """创建只读真实客户档案、并处理八维缺失的直接 Handler。
+
+    客户编码已由 Service 层在创建 Task 前收集和校验。本 Handler 只核对任务身份没有
+    漂移，不再询问或后绑定主体；否则同一个 Task 的早期步骤和后续步骤可能读取不同客户。
+    """
 
     async def handler(context: SkillExecutionContext) -> SkillExecutionResult:
         customer_id = str(context.input_data.get("customer_id") or "").strip()
-        if not customer_id:
-            return SkillNeedsInput(
-                requests=(
-                    InputRequest(
-                        path="/customer_id",
-                        prompt="请提供需要制定保险方案的客户编码。",
-                        reason="方案推荐只读取已有客户档案，必须先定位客户编码。",
-                    ),
-                ),
+        task_subject_id = str(context.task.subject_id or "").strip()
+        if not customer_id or not task_subject_id:
+            raise ValueError(
+                "insurance plan task requires customer_id and subject_id at creation"
+            )
+        if customer_id != task_subject_id:
+            raise ValueError(
+                "insurance plan task customer_id does not match task subject_id"
             )
 
-        found = await profiles.get(
+        found = await profiles.read_profile(
             owner_id=context.task.owner_id,
             customer_id=customer_id,
         )
         if found is None:
-            # 不区分“确实不存在”和“属于其他 owner”，避免客户编码成为跨租户探测器。
-            return SkillNeedsInput(
-                requests=(
-                    InputRequest(
-                        path="/customer_id",
-                        prompt=(
-                            "未找到该客户档案或当前账号无权访问，请核对并提供正确的"
-                            "客户编码。系统不会自动创建新客户。"
-                        ),
-                        reason="客户编码无法在当前所有者的真实客户档案中定位。",
-                    ),
-                ),
+            # TargetPolicy 与 ``InsuranceService.start_plan_recommendation()`` 已在创建前
+            # 两次核对档案。若执行到这里仍消失，说明发生了并发删除或存储异常；同一
+            # Task 不能再通过 Input 换客户，只能明确失败并由用户为正确主体重新启动。
+            raise ValueError(
+                "bound customer profile disappeared after insurance plan task creation"
             )
 
-        profile, profile_version = found
+        profile = found.profile
+        if profile.customer_id != customer_id:
+            raise ValueError(
+                "loaded customer profile does not match insurance plan task subject"
+            )
+        profile_version = found.version
         # ``stored_profile`` 保留本次读取到的真实数据库基线。若 coverage_needs 需要从
         # 任务输入补入，下面的 ``profile`` 会成为待确认候选；并发三方合并仍必须知道
         # 哪些字段相对于真实基线发生过变化，不能把补入值误当成数据库原值。
@@ -1292,9 +1532,6 @@ def _load_profile_handler(
             supplied_needs = context.input_data.get("coverage_needs")
             if supplied_needs is None:
                 return SkillNeedsInput(
-                    # 客户编码已经通过当前 owner 的真实档案查询；虽然八维需求仍需补充，
-                    # Engine 也可以先把根任务绑定到这个可信主体并自动冻结全部记忆。
-                    bind_subject_id=customer_id,
                     requests=(
                         InputRequest(
                             path="/coverage_needs",
@@ -1317,10 +1554,6 @@ def _load_profile_handler(
             )
 
         return SkillCandidate(
-            # 该字段是通用 Workflow 状态请求，不进入业务 output。初始 customer_id 已在
-            # start 阶段绑定时 Engine 会幂等忽略；用户在 Input 中补正编码时则在本步骤
-            # 结果提交的同一 revision 内完成首次绑定和全部模块采集。
-            bind_subject_id=customer_id,
             output={
                 "lookup_status": "found",
                 "customer_id": customer_id,
@@ -1351,12 +1584,12 @@ def _profile_draft_handler(
         )
 
     prepared = ProfileDraftSkillInput.model_validate(context.prepared_input)
-    patch = prepared.patch if feedback is not None else {}
-    _validate_profile_revision_patch(patch)
-    candidate_data = base_profile.model_dump(mode="json")
-    if patch:
-        candidate_data = apply_json_pointer_patch(candidate_data, patch)
-    candidate = CustomerProfile.model_validate(candidate_data)
+    profile_update = (
+        prepared.profile_update
+        if feedback is not None
+        else ProfileBusinessFieldsUpdate()
+    )
+    candidate = _apply_profile_business_update(base_profile, profile_update)
     if candidate.customer_id != loaded["customer_id"]:
         raise ValueError("customer_id is immutable during profile review")
     if candidate.coverage_needs is None:
@@ -1377,7 +1610,7 @@ def _profile_draft_handler(
 
 
 def _archive_profile_handler(
-    profiles: CustomerProfileMemoryModule,
+    profiles: CustomerProfileStore,
 ):
     """创建在 Review 接受后归档档案并恢复并发冲突的写入 Handler。
 
@@ -1386,7 +1619,7 @@ def _archive_profile_handler(
     revision；若正式档案在 Review 期间变化，则通过 `_profile_conflict_input_result()`
     展示顶层三方合并候选，等待 `ProfileConflictResolution` 后再尝试写入。
 
-    如果没有这一恢复层，任何其它请求——包括误调用独立档案更新 Tool——都会把任务
+    如果没有这一恢复层，任何其它请求——包括独立档案服务的并发更新——都会把任务
     直接推进终态 `FAILED`；如果反过来删除版本校验，旧草稿又会覆盖并发写入。本 Handler
     因此同时依赖 Review、乐观锁和 effect ledger：Review 决定业务内容，乐观锁保护最新
     数据，effect ledger 防止写库成功但任务提交失败后重复增加档案 revision。
@@ -1438,13 +1671,14 @@ def _archive_profile_handler(
             merge_original = original
             merge_desired = draft_candidate
 
-        found = await profiles.get(
+        found = await profiles.read_profile(
             owner_id=context.task.owner_id,
             customer_id=draft_candidate.customer_id,
         )
         if found is None:
             raise KeyError(f"customer profile not found: {draft_candidate.customer_id}")
-        current, current_version = found
+        current = found.profile
+        current_version = found.version
         accepted = draft_candidate
         expected_version = draft_base_version
         accepted_business = _profile_business_data(accepted)
@@ -1453,7 +1687,7 @@ def _archive_profile_handler(
         # 如果进程在数据库写入成功、任务结果提交前中断，重入时档案可能已经等于接受
         # 草稿。此时直接复用当前版本，不能再递增一次客户档案 revision。
         # 已经展示过冲突候选时不能走这个捷径：用户可能在
-        # `ProfileConflictResolution.patch` 中对候选增加修正，必须先消费该确认。
+        # `ProfileConflictResolution.profile_update` 中对候选增加修正，必须先消费该确认。
         if current_business == accepted_business and not has_previous_conflict:
             return SkillCandidate(
                 output={
@@ -1493,15 +1727,7 @@ def _archive_profile_handler(
                     }
                 )
 
-        current_data = current.model_dump(mode="json")
-        accepted_data = accepted.model_dump(mode="json")
-        patch = {
-            f"/{field_name}": accepted_data[field_name]
-            for field_name in type(accepted).model_fields
-            if field_name not in {"customer_id", "field_evidence"}
-            and current_data.get(field_name) != accepted_data.get(field_name)
-        }
-        if not patch:
+        if accepted_business == current_business:
             return SkillCandidate(
                 output={
                     "customer_id": current.customer_id,
@@ -1528,11 +1754,11 @@ def _archive_profile_handler(
             return SkillCandidate(output=effect.result)
 
         try:
-            updated, updated_version, candidate = await profiles.update(
+            update_result = await profiles.update_profile(
                 owner_id=context.task.owner_id,
                 customer_id=accepted.customer_id,
                 expected_version=expected_version,
-                patch=patch,
+                profile=accepted,
                 # 用户已经在 Review 中明确接受本草稿，或在冲突 InputRequest 中重新
                 # 确认合并候选，因此这里按明确事实归档，不再创建第二个主体记忆候选。
                 source=MemoryUpdateSource.USER_EXPLICIT,
@@ -1541,15 +1767,20 @@ def _archive_profile_handler(
                     if current_version != draft_base_version and resolution is not None
                     else "insurance plan recommendation profile review accepted"
                 ),
-                thread_id=context.task.thread_id,
-                task_id=context.task.id,
+                context=CustomerProfileWriteContext(
+                    owner_id=context.task.owner_id,
+                    purpose=CustomerProfileWritePurpose.WORKFLOW_REVIEW_COMMIT,
+                    thread_id=context.task.thread_id,
+                    task_id=context.task.id,
+                ),
             )
         except MemoryConflictError:
-            # 从 `profiles.get()` 到原子 `profiles.update()` 之间仍存在极小的 CAS 竞争
+            # 从 `profiles.read_profile()` 到原子 `profiles.update_profile()` 之间仍存在
+            # 极小的 CAS 竞争
             # 窗口。CAS 失败可以确定本次档案写入没有发生，因此重新读取并再次展示候选，
             # 而不是把可恢复并发升级成终态失败。effect ledger 中保留的是同一个逻辑
             # “归档客户档案”意图；后续成功仍使用相同幂等效果记录。
-            latest_found = await profiles.get(
+            latest_found = await profiles.read_profile(
                 owner_id=context.task.owner_id,
                 customer_id=accepted.customer_id,
             )
@@ -1557,7 +1788,8 @@ def _archive_profile_handler(
                 raise KeyError(
                     f"customer profile not found: {accepted.customer_id}"
                 ) from None
-            latest, latest_version = latest_found
+            latest = latest_found.profile
+            latest_version = latest_found.version
             if _profile_business_data(latest) == accepted_business:
                 result = {
                     "customer_id": latest.customer_id,
@@ -1577,8 +1809,8 @@ def _archive_profile_handler(
                 latest=latest,
                 latest_version=latest_version,
             )
-        if candidate is not None or updated is None or updated_version is None:
-            raise RuntimeError("accepted profile draft was not archived")
+        updated = update_result.profile
+        updated_version = update_result.version
         result = {
             "customer_id": updated.customer_id,
             "profile_version": updated_version,
@@ -2437,7 +2669,9 @@ def _premium_calculation_handler(
 
     `PingAnProductPremiumDraft` 与 `PingAnProductPremium` 的分离让姓名成为档案派生
     事实，而不是模型输入。没有这层转换，姓名标点或写法差异会再次把可审阅方案变成
-    终态错误。
+    终态错误。当前 Handler 还负责生成产品作用、定价依据、档位、价格比较和预算摘要，
+    因为这些内容都能从已经校验的产品、分配行和固定快照得到；如果继续让模型填写，
+    会扩大 Tool JSON，并产生多个字段所有者。
     """
 
     pricing_input = CoveragePricingWorkflowInput.model_validate(context.input_data)
@@ -2473,34 +2707,35 @@ def _premium_calculation_handler(
             validation_warnings.extend(str(item) for item in source_warnings)
 
     plan = draft.plan
-    missing_plan_descriptions = [
-        field_label
-        for field_label, field_value, default_value in (
-            (
-                "price_comparison_notes",
-                plan.price_comparison_notes,
-                "未说明价格比较",
-            ),
-            (
-                "long_term_affordability_analysis",
-                plan.long_term_affordability_analysis,
-                "未说明长期负担分析",
-            ),
-        )
-        if not field_value.strip() or field_value == default_value
-    ]
-    if missing_plan_descriptions:
-        validation_warnings.append(
-            "平衡档保费方案缺少说明字段：" + "、".join(missing_plan_descriptions) + "。"
-        )
     referenced_line_ids: set[str] = set()
     products: list[PingAnProductPremium] = []
-    for product in plan.products:
+    for product_index, product in enumerate(plan.products):
         member = members_by_id.get(product.insured_member_id)
         if member is None:
-            raise ValueError(
-                f"balanced product {product.product_name!r} references unknown "
-                f"insured member {product.insured_member_id!r}"
+            allowed_member_ids = tuple(sorted(members_by_id))
+            raise WorkflowHandlerExecutionError(
+                f"平衡档第 {product_index + 1} 项产品 {product.product_name!r} 引用了"
+                f"客户档案中不存在的被保险人 ID {product.insured_member_id!r}。",
+                reason_code="unknown_insured_member_reference",
+                issues=(
+                    WorkflowExecutionIssue(
+                        reason_code="unknown_insured_member_reference",
+                        path=(
+                            "$.skill_input.plan.products"
+                            f"[{product_index}].insured_member_id"
+                        ),
+                        message=(
+                            f"产品 {product.product_name!r} 的 insured_member_id "
+                            f"{product.insured_member_id!r} 不在已确认客户档案中。"
+                        ),
+                        actual_values=(product.insured_member_id,),
+                        allowed_values=allowed_member_ids,
+                        suggestion=(
+                            "重新生成本产品时，insured_member_id 必须从 allowed_values "
+                            "中选择；不要猜测、缩写或改写成员 ID。"
+                        ),
+                    ),
+                ),
             )
         # 重复 line_id 不会改变集合语义，但会扩大 JSON 并误导审计，因此稳定去重并警告。
         unique_line_ids = list(dict.fromkeys(product.allocation_line_ids))
@@ -2511,9 +2746,31 @@ def _premium_calculation_handler(
         product_line_ids = set(unique_line_ids)
         unknown_line_ids = product_line_ids - set(tier_lines)
         if unknown_line_ids:
-            raise ValueError(
-                f"balanced product {product.product_name!r} references unknown "
-                "allocation lines: " + ", ".join(sorted(unknown_line_ids))
+            invalid_line_ids = tuple(sorted(unknown_line_ids))
+            allowed_line_ids = tuple(sorted(tier_lines))
+            raise WorkflowHandlerExecutionError(
+                f"平衡档第 {product_index + 1} 项产品 {product.product_name!r} 引用了"
+                "不存在的保额分配行：" + "、".join(invalid_line_ids) + "。",
+                reason_code="unknown_allocation_line_reference",
+                issues=(
+                    WorkflowExecutionIssue(
+                        reason_code="unknown_allocation_line_reference",
+                        path=(
+                            "$.skill_input.plan.products"
+                            f"[{product_index}].allocation_line_ids"
+                        ),
+                        message=(
+                            f"产品 {product.product_name!r} 的 allocation_line_ids "
+                            "包含当前保额分配表中不存在的 ID。"
+                        ),
+                        actual_values=invalid_line_ids,
+                        allowed_values=allowed_line_ids,
+                        suggestion=(
+                            "重新生成本产品时，只能逐字复用 allowed_values 中的 line_id；"
+                            "不要自行拼接、缩写或根据维度名称猜测 line_id。"
+                        ),
+                    ),
+                ),
             )
         non_planned_line_ids = product_line_ids - planned_line_ids
         if non_planned_line_ids:
@@ -2539,26 +2796,25 @@ def _premium_calculation_handler(
             validation_warnings.append(
                 f"产品 {product.product_name} 的 insured_amount 为 0。"
             )
-        missing_product_descriptions = [
-            field_label
-            for field_label, field_value, default_value in (
-                (
-                    "product_category",
-                    product.product_category,
-                    "未说明产品类别",
-                ),
-                ("coverage_term", product.coverage_term, "未说明保障期限"),
-                ("product_role", product.product_role, "未说明产品作用"),
-                ("pricing_basis", product.pricing_basis, "未说明定价依据"),
+        # 产品作用和定价依据不是模型必须生成的事实。它们由已校验的分配行、产品名称
+        # 和本次保费字段确定性生成，避免模型再为同一产品重复编写两段长说明。
+        responsibility_texts = list(
+            dict.fromkeys(
+                tier_lines[line_id].coverage_responsibility
+                for line_id in unique_line_ids
+                if line_id in tier_lines
+                and tier_lines[line_id].coverage_responsibility.strip()
             )
-            if not field_value.strip() or field_value == default_value
-        ]
-        if missing_product_descriptions:
-            validation_warnings.append(
-                f"产品 {product.product_name} 缺少说明字段："
-                + "、".join(missing_product_descriptions)
-                + "。"
-            )
+        )
+        product_role = (
+            "覆盖" + "、".join(responsibility_texts)
+            if responsibility_texts
+            else "补充客户保障缺口"
+        )
+        pricing_basis = (
+            "依据已确认档案、保额分配行、保障期限及模型提交的首年/续期保费计算；"
+            "总额和预算状态由 Handler 汇总。"
+        )
         referenced_line_ids.update(product_line_ids)
         products.append(
             PingAnProductPremium(
@@ -2573,8 +2829,8 @@ def _premium_calculation_handler(
                 renewal_annual_premium=product.renewal_annual_premium,
                 payment_term_years=product.payment_term_years,
                 coverage_term=product.coverage_term,
-                product_role=product.product_role,
-                pricing_basis=product.pricing_basis,
+                product_role=product_role,
+                pricing_basis=pricing_basis,
             )
         )
 
@@ -2621,8 +2877,32 @@ def _premium_calculation_handler(
             f"{budget.maximum_amount} 元，超出 {over_budget_amount} 元。"
         )
     validation_warnings = list(dict.fromkeys(validation_warnings))
+    within_budget = budget_comparison_amount <= budget.maximum_amount
+    below_budget_minimum = budget_comparison_amount < budget.minimum_amount
+    if within_budget and not below_budget_minimum:
+        affordability_summary = (
+            "按当前预算口径，首年/续期保费及已有保费合计处于客户年度预算区间内。"
+        )
+    elif below_budget_minimum:
+        affordability_summary = (
+            "按当前预算口径，保费比较金额低于客户年度预算下限，需在 Review 中确认是否"
+            "需要增加保障或接受较低投入。"
+        )
+    else:
+        affordability_summary = (
+            "按当前预算口径，保费比较金额超过客户年度预算上限 "
+            f"{_format_cny_amount(over_budget_amount)}，需在 Review 中确认是否调整方案。"
+        )
+    price_comparison_notes = (
+        "本轮只生成一套 balanced 平衡档；价格比较基于 "
+        f"{len(products)} 款中国平安产品的首年及续期年度保费，由 Handler 计算合计。"
+    )
+    recommendation_reason = (
+        "根据本 Run 已接受的 balanced 保额分配、已确认预算和已有保障快照生成具体产品组合。"
+    )
+    budget_adjustment_summary = affordability_summary
     option = PremiumPlanOption(
-        plan_label=plan.plan_label,
+        plan_label="平衡档",
         tier=CoverageTier.BALANCED,
         products=products,
         first_year_premium=first_year,
@@ -2631,19 +2911,17 @@ def _premium_calculation_handler(
         budget_comparison_amount=budget_comparison_amount,
         total_payment_period_premium=total,
         premium_income_ratio_percent=ratio,
-        within_customer_budget=budget_comparison_amount <= budget.maximum_amount,
-        below_customer_budget_minimum=(
-            budget_comparison_amount < budget.minimum_amount
-        ),
+        within_customer_budget=within_budget,
+        below_customer_budget_minimum=below_budget_minimum,
         over_budget_amount=over_budget_amount,
-        price_comparison_notes=plan.price_comparison_notes,
-        long_term_affordability_analysis=plan.long_term_affordability_analysis,
+        price_comparison_notes=price_comparison_notes,
+        long_term_affordability_analysis=affordability_summary,
     )
     result = PremiumCalculationResult(
         plan_option=option,
         policies_missing_annual_premium=missing_policy_ids,
-        recommendation_reason=draft.recommendation_reason,
-        budget_adjustment_summary=draft.budget_adjustment_summary,
+        recommendation_reason=recommendation_reason,
+        budget_adjustment_summary=budget_adjustment_summary,
         validation_warnings=validation_warnings,
     )
     # 产品明细审核已经提升为子 Workflow 的 Workflow Convergence。当前 Handler 只返回
@@ -2726,14 +3004,14 @@ def _claims_verification_handler(
         pricing_output["premium_calculation"]
     )
     recommended = premium.plan_option
-    verification = ClaimsVerification.model_validate(context.prepared_input)
+    draft = ClaimsVerificationDraft.model_validate(context.prepared_input)
     expected_products = {
         (product.product_name, product.insured_member_name)
         for product in recommended.products
     }
     explained_products = {
         (explanation.product_name, explanation.insured_member_name)
-        for explanation in verification.product_explanations
+        for explanation in draft.product_explanations
     }
     validation_warnings = list(premium.validation_warnings)
     missing_products = sorted(expected_products - explained_products)
@@ -2750,9 +3028,9 @@ def _claims_verification_handler(
                 f"{product}/{member}" for product, member in unexpected_products
             )
         )
-    if len(verification.product_explanations) != len(set(explained_products)):
+    if len(draft.product_explanations) != len(set(explained_products)):
         validation_warnings.append("理赔说明中存在重复的产品/被保险人组合。")
-    for explanation in verification.product_explanations:
+    for explanation in draft.product_explanations:
         missing_claim_fields: list[str] = []
         if not explanation.claimable_events:
             missing_claim_fields.append("claimable_events")
@@ -2775,11 +3053,14 @@ def _claims_verification_handler(
                 f"产品 {explanation.product_name}/{explanation.insured_member_name} "
                 "的理赔说明缺少字段：" + "、".join(missing_claim_fields) + "。"
             )
-    if not verification.possible_underwriting_outcomes:
+    if not draft.possible_underwriting_outcomes:
         validation_warnings.append("没有提供 possible_underwriting_outcomes。")
     validation_warnings = list(dict.fromkeys(validation_warnings))
-    verification = verification.model_copy(
-        update={"validation_warnings": validation_warnings}
+    verification = ClaimsVerification.model_validate(
+        {
+            **draft.model_dump(mode="json"),
+            "validation_warnings": validation_warnings,
+        }
     )
     return SkillCandidate(
         output={"claims_verification": verification.model_dump(mode="json")}
@@ -2866,13 +3147,13 @@ def _final_report_handler(
 
 
 def _build_plan_recommendation_skill_bindings(
-    profiles: CustomerProfileMemoryModule,
+    profiles: CustomerProfileStore,
 ) -> tuple[SkillBinding, ...]:
     """构造方案推荐的全部局部 Skill 绑定。
 
-    ``profiles`` 是宿主已经按 SQLite/PostgreSQL 或内存模式装配的真实领域模块；本函数
-    只捕获同一实例供读取和更新 Handler 使用。若不显式注入而在这里创建 Repository，
-    方案推荐会与 Profile API 写到不同数据库或退化成 mock，违反真实交互要求。
+    ``profiles`` 是宿主已经按 SQLite/PostgreSQL 或内存模式装配的最小读写端口；本函数
+    只捕获同一实例供读取和归档 Handler 使用。若不显式注入而在这里创建 Repository，
+    方案推荐会与客户档案服务写到不同数据库或绕过统一写入策略。
     """
 
     return (
@@ -2882,6 +3163,7 @@ def _build_plan_recommendation_skill_bindings(
                 version=PLAN_RECOMMENDATION_SKILL_VERSION,
                 description="按 owner 和客户编码读取真实客户档案；不得创建客户。",
                 input_model=EmptySkillInput,
+                output_model=LoadedProfileOutput,
                 side_effect=SideEffectLevel.READ,
             ),
             _load_profile_handler(profiles),
@@ -2891,10 +3173,12 @@ def _build_plan_recommendation_skill_bindings(
                 name="insurance-plan-profile-draft",
                 version=PLAN_RECOMMENDATION_SKILL_VERSION,
                 description=(
-                    "初次执行返回空 patch；收到 iteration_feedback 后，仅根据用户修改"
-                    "意见在 previous_candidate.profile 上生成受限 JSON Pointer Patch。"
+                    "初次执行返回空 profile_update.changes；收到 iteration_feedback 后，"
+                    "仅根据用户修改意见在 previous_candidate.profile 上生成类型化顶层"
+                    "字段替换。修改嵌套值时必须保留该顶层字段内未修改的完整内容。"
                 ),
                 input_model=ProfileDraftSkillInput,
+                output_model=ProfileDraftOutput,
                 side_effect=SideEffectLevel.NONE,
             ),
             _profile_draft_handler,
@@ -2908,6 +3192,7 @@ def _build_plan_recommendation_skill_bindings(
                     "快照、已接受草稿和最新档案形成顶层三方合并候选，重新确认后再归档。"
                 ),
                 input_model=EmptySkillInput,
+                output_model=PricingArchivedProfile,
                 side_effect=SideEffectLevel.WRITE,
             ),
             _archive_profile_handler(profiles),
@@ -2918,6 +3203,7 @@ def _build_plan_recommendation_skill_bindings(
                 version=PLAN_RECOMMENDATION_SKILL_VERSION,
                 description="读取客户提交的年度保费区间；缺失时请求输入。",
                 input_model=EmptySkillInput,
+                output_model=PricingBudgetSnapshot,
                 side_effect=SideEffectLevel.NONE,
             ),
             _premium_budget_handler,
@@ -2933,6 +3219,7 @@ def _build_plan_recommendation_skill_bindings(
                     "提交确认则采用确认值；未知 member_id 仍拒绝。不自动回写客户档案。"
                 ),
                 input_model=EmptySkillInput,
+                output_model=PricingExistingCoverageSnapshot,
                 side_effect=SideEffectLevel.NONE,
             ),
             _existing_coverage_handler,
@@ -2952,6 +3239,7 @@ def _build_plan_recommendation_skill_bindings(
                     "分配行等无法安全解释的数据仍拒绝。"
                 ),
                 input_model=CoverageAllocationDraft,
+                output_model=CoverageAllocationOutput,
                 side_effect=SideEffectLevel.NONE,
                 # `CoverageAllocationDraft` 从 V3 起只生成一个平衡档，V6 继续保持该
                 # 输出规模约束，但允许缺失维度由 Handler 补为空结果并警告。这里把
@@ -2972,12 +3260,14 @@ def _build_plan_recommendation_skill_bindings(
                     "组合。insurer 必须填写“中国平安”，未知成员或未知 allocation_line_id"
                     " 会被拒绝。产品覆盖不足、引用零新增行、被保险人与分配行不一致、"
                     "保额为零或预算超限只生成 validation_warnings。Handler 注入成员"
-                    "姓名、去重引用并计算合计。结合客户年龄、健康、职业、期限和预算"
-                    "生成首年及续年保费；阶段 4 Review 必须逐项展示具体产品、被保险人、"
-                    "关联维度/责任、保额、保费和期限，不得只显示产品数量。不要联网或"
-                    "查询产品数据库。"
+                    "姓名、产品作用、定价依据、档位和说明，去重引用并计算合计。模型只"
+                    "填写产品名称、类别、被保险人 ID、分配行 ID、保额、首年/续期保费和"
+                    "期限；阶段 4 Review 必须逐项展示具体产品、被保险人、关联维度/责任、"
+                    "保额、保费和期限，不得只显示产品数量。不要联网或查询产品数据库。\n\n"
+                    + _PREMIUM_CALCULATION_MINIMAL_JSON_EXAMPLE
                 ),
                 input_model=PremiumCalculationDraft,
+                output_model=PremiumCalculationOutput,
                 side_effect=SideEffectLevel.NONE,
             ),
             _premium_calculation_handler,
@@ -2991,6 +3281,7 @@ def _build_plan_recommendation_skill_bindings(
                     "不生成新业务内容。"
                 ),
                 input_model=EmptySkillInput,
+                output_model=CoveragePricingResult,
                 side_effect=SideEffectLevel.NONE,
             ),
             _pricing_result_handler,
@@ -3006,7 +3297,8 @@ def _build_plan_recommendation_skill_bindings(
                     "产品时生成 validation_warnings，不终止流程。使用模型既有知识，"
                     "不联网、不查条款库。"
                 ),
-                input_model=ClaimsVerification,
+                input_model=ClaimsVerificationDraft,
+                output_model=ClaimsVerificationOutput,
                 side_effect=SideEffectLevel.NONE,
             ),
             _claims_verification_handler,
@@ -3022,6 +3314,7 @@ def _build_plan_recommendation_skill_bindings(
                     "说明，并汇总前序阶段全部 validation_warnings。"
                 ),
                 input_model=FinalPlanNarrative,
+                output_model=FinalPlanReportOutput,
                 side_effect=SideEffectLevel.NONE,
             ),
             _final_report_handler,
@@ -3047,6 +3340,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                 "读取并确认客户档案与已有保障，制定可调整目标的单平衡档保额分配、"
                 "中国平安产品保费方案和理赔说明。"
             ),
+            requires_subject=True,
             agent=WorkflowAgentDefinition(
                 system_prompt=(
                     "你负责中国家庭客户的保险方案推荐。每次必须调用当前 DAG 节点唯一"
@@ -3073,7 +3367,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                     "更新；本工作流不得自行写回方案目标。"
                 ),
                 model_name=None,
-                prompt_version="8",
+                prompt_version="10",
             ),
             input_model=PlanRecommendationTaskInput,
         )
@@ -3199,6 +3493,7 @@ def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
                 "根据已确认档案、预算和已有保障，反复收敛单平衡档保额分配与中国平安"
                 "产品保费方案。"
             ),
+            requires_subject=True,
             agent=WorkflowAgentDefinition(
                 system_prompt=(
                     "你负责保险方案推荐中的保额分配与保费试算。每次必须调用当前 DAG "
@@ -3216,10 +3511,13 @@ def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
                     "产品和保费阶段只能使用中国平安及具体产品名称，member_id 和 "
                     "allocation_line_id 必须引用 dependency_outputs 中真实对象；覆盖不足、"
                     "成员不匹配或预算偏差由 Handler 记录警告。产品、费率和条款使用既有"
-                    "知识生成，不联网、不查询产品库、费率库或条款库。"
+                    "知识生成，不联网、不查询产品库、费率库或条款库。当当前步骤是"
+                    "calculate-premiums 时，只生成产品必要字段，严格照抄下面的最小 JSON"
+                    "结构；不要添加说明字段或把字段移动到 plan 外。\n\n"
+                    + _PREMIUM_CALCULATION_MINIMAL_JSON_EXAMPLE
                 ),
                 model_name=None,
-                prompt_version="8",
+                prompt_version="10",
             ),
             input_model=CoveragePricingWorkflowInput,
             convergence=_human_convergence(_PRICING_REVIEW_EVALUATOR),
@@ -3244,7 +3542,12 @@ def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
                 PLAN_RECOMMENDATION_SKILL_VERSION,
             ),
             after=_ALLOCATION_STEP,
-            description="阶段4：根据本 Run 已接受的保额分配生成中国平安具体产品及保费。",
+            description=(
+                "阶段4：根据本 Run 已接受的保额分配生成中国平安具体产品及保费。"
+                "模型只提交必要产品字段；档位、推荐理由、预算摘要、产品作用、定价依据"
+                "和价格说明由 Handler 生成。\n\n"
+                + _PREMIUM_CALCULATION_MINIMAL_JSON_EXAMPLE
+            ),
         )
         .step(
             _PRICING_RESULT_STEP,
@@ -3261,7 +3564,7 @@ def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
 
 
 def build_plan_recommendation_task_registrations(
-    profiles: CustomerProfileMemoryModule,
+    profiles: CustomerProfileStore,
 ) -> tuple[TaskRegistration, TaskRegistration]:
     """返回主 Workflow 与保额保费 Subworkflow 的两份独立注册项。
 

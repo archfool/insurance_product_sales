@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Any
 
 from business_platform.workflows.control import TaskStateController
 from business_platform.workflows.errors import WorkflowStateError
@@ -89,6 +90,7 @@ class RouterCoordinator:
         *,
         suggestion: RouterSuggestion | None,
         memory_context: TaskMemoryContext | None,
+        business_input_data: dict[str, Any],
     ) -> RouterCandidate | None:
         """运行 Rule、校验 LLM 建议，并决定自动执行或等待用户选择。
 
@@ -111,17 +113,23 @@ class RouterCoordinator:
         recommended_id: str | None = None
         source: RouterDecisionSource | None = None
         if router.rule is not None:
+            # Rule 只能读取业务输入。完整 Task 快照仍由 Engine 持有并用于状态写回，
+            # 但其中的 ``__workflow_parent__`` 是编排层谱系字段，不属于业务 Rule 的
+            # 输入。若把它直接传入，领域 Rule 可能把内部字段当成业务事实，或触发
+            # ``extra=forbid`` 的模型校验错误。
+            business_task = task.model_copy(deep=True)
+            business_task.input_data = deepcopy(business_input_data)
             result = await self._routers.invoke(
                 router.rule,
                 RouterRuleContext(
-                    task=task.model_copy(deep=True),
+                    task=business_task,
                     memory_context=(
                         memory_context.model_copy(deep=True)
                         if memory_context is not None
                         else None
                     ),
                     step=step,
-                    input_data=deepcopy(task.input_data),
+                    input_data=deepcopy(business_input_data),
                     dependency_outputs=self._control.dependency_outputs(task, step),
                     candidates=router.candidates,
                 ),

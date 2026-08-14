@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -66,6 +67,19 @@ from business_platform.workflows import (
 )
 
 
+# 这些上限同时进入 Provider 可见的 Tool Schema 和服务端 Pydantic 校验。数值与垂直服务
+# 现有边界保持一致：主题 2,000 字符、写作要求 10,000 字符、一般研究/审阅文本 20,000
+# 字符、最终文章 100,000 字符。它们不是要求模型写满，而是防止一个节点无限生成正文，
+# 直到 Provider 截断出损坏 Tool JSON。确需超过 100,000 字符的业务不能继续放宽单次
+# Tool Call，应拆成分块生成并由 Python 确定性组装。
+_TUTORIAL_TOPIC_MAX_LENGTH = 2_000
+_TUTORIAL_REQUIREMENTS_MAX_LENGTH = 10_000
+_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH = 20_000
+_TUTORIAL_ARTICLE_MAX_LENGTH = 100_000
+_TUTORIAL_REVIEW_FIELD_MAX_LENGTH = 4_000
+_TUTORIAL_REVIEW_MAX_ISSUES = 12
+
+
 class ArticleTaskInput(BaseModel):
     """文章根任务跨对话轮次积累的业务事实。
 
@@ -86,11 +100,13 @@ class ArticleTaskInput(BaseModel):
     topic: str | None = Field(
         default=None,
         min_length=1,
+        max_length=_TUTORIAL_TOPIC_MAX_LENGTH,
         description="用户希望撰写文章的主题。",
     )
     writing_requirements: str | None = Field(
         default=None,
         min_length=1,
+        max_length=_TUTORIAL_REQUIREMENTS_MAX_LENGTH,
         description=(
             "用户对文章篇幅、语气、受众、结构或格式等方面的可选写作要求；"
             "没有提供时不得阻塞任务。"
@@ -117,11 +133,20 @@ class ArticleHandoffTaskInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    topic: str = Field(min_length=1, description="父任务已经确认的文章主题。")
-    article: str = Field(min_length=1, description="父任务交接的完整 Markdown 文章。")
+    topic: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_TOPIC_MAX_LENGTH,
+        description="父任务已经确认的文章主题。",
+    )
+    article: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_ARTICLE_MAX_LENGTH,
+        description="父任务交接的完整 Markdown 文章。",
+    )
     writing_requirements: str | None = Field(
         default=None,
         min_length=1,
+        max_length=_TUTORIAL_REQUIREMENTS_MAX_LENGTH,
         description=(
             "父任务已经收集的可选写作要求；没有提供时可省略，child 不得自行补写。"
         ),
@@ -135,6 +160,7 @@ class TextOutputInput(BaseModel):
 
     content: str = Field(
         min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
         description="当前写作步骤产出的完整文本，不得只返回占位符或执行说明。",
     )
 
@@ -146,6 +172,7 @@ class OutlineInput(BaseModel):
 
     outline: str = Field(
         min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
         description="文章标题与层级分明的详细大纲。",
     )
 
@@ -157,6 +184,7 @@ class ArticleOutputInput(BaseModel):
 
     article: str = Field(
         min_length=1,
+        max_length=_TUTORIAL_ARTICLE_MAX_LENGTH,
         description="可直接阅读的完整 Markdown 文章。",
     )
 
@@ -168,7 +196,179 @@ class EditorialFeedbackInput(BaseModel):
 
     feedback: str = Field(
         min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
         description="针对文章的具体编辑意见与可执行修改建议。",
+    )
+
+
+class ClarityReviewIssue(BaseModel):
+    """`tutorial-review-clarity` 发现的一项可定位问题。
+
+    该 Model 不与风格审阅共用。两个维度当前都需要位置、问题和建议，但它们允许的
+    `category` 不同；分开定义可以让 Tool Schema 直接阻止风格问题混入清晰度结果，也为
+    后续某一维度独立增加字段保留清楚的演进边界。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal[
+        "structure",
+        "reasoning",
+        "comprehensibility",
+        "requirement_compliance",
+    ] = Field(description="问题所属的清晰度审阅维度。")
+    location: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="问题在文章中的标题、段落、句子或“全文”等明确位置。",
+    )
+    problem: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="当前位置在结构、论证、可理解性或要求落实方面的具体问题。",
+    )
+    suggestion: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="针对该问题可以直接执行的修改建议。",
+    )
+
+
+class ClarityReviewResult(BaseModel):
+    """结构、论证与可理解性审阅的专用强类型结果。
+
+    如果没有本 Model，模型只需把任意字符串塞进 `content` 就能通过校验，重写后的文章、
+    普通说明和真正审阅意见在 Runtime 看来没有区别。`ClarityReviewResult` 把每个必须判断
+    的维度和最终修订结论直接写进 Schema，下游可以按字段消费，而不必重新理解自由文本。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="只从清晰度维度给出的总体评价，不得改写或续写文章正文。",
+    )
+    structure_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对文章层次、段落顺序、开头与结尾衔接的评价。",
+    )
+    reasoning_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对观点依据、论证连贯性和例子支撑作用的评价。",
+    )
+    comprehensibility_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对目标读者能否理解术语、句意和逻辑关系的评价。",
+    )
+    writing_requirements_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description=(
+            "核对用户明确提供的 writing_requirements；没有明确要求时只说明未提供，"
+            "不得自行编造要求。"
+        ),
+    )
+    meets_writing_requirements: bool | None = Field(
+        description=(
+            "文章是否满足用户明确提供的 writing_requirements；没有明确要求时必须为 null。"
+        )
+    )
+    needs_revision: bool = Field(description="从清晰度维度判断文章是否需要修改。")
+    issues: tuple[ClarityReviewIssue, ...] = Field(
+        max_length=_TUTORIAL_REVIEW_MAX_ISSUES,
+        description=(
+            "具体问题列表；没有问题时提交空数组，不得用一篇重写文章代替问题和建议。"
+        ),
+    )
+
+
+class StyleReviewIssue(BaseModel):
+    """`tutorial-review-style` 发现的一项可定位问题。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: Literal[
+        "language",
+        "rhythm",
+        "tone",
+        "readability",
+        "requirement_compliance",
+    ] = Field(description="问题所属的风格审阅维度。")
+    location: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="问题在文章中的标题、段落、句子或“全文”等明确位置。",
+    )
+    problem: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="当前位置在语言、节奏、语气、可读性或要求落实方面的具体问题。",
+    )
+    suggestion: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="针对该问题可以直接执行的修改建议。",
+    )
+
+
+class StyleReviewResult(BaseModel):
+    """语言、节奏、语气与可读性审阅的专用强类型结果。
+
+    `StyleReviewResult` 与 `ClarityReviewResult` 分开生成独立 Tool Schema。这样模型在
+    `review-style` 步骤看不到结构、论证等另一维度字段，也不能再用含义宽泛的 `content`
+    把整篇重写文章伪装成风格审阅成功结果。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="只从风格维度给出的总体评价，不得改写或续写文章正文。",
+    )
+    language_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对措辞准确性、重复表达、病句和语言自然程度的评价。",
+    )
+    rhythm_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对长短句搭配、段落节奏和阅读停顿的评价。",
+    )
+    tone_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对文章语气与主题、目标读者和明确写作要求是否一致的评价。",
+    )
+    readability_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description="对整体阅读流畅度、表达密度和阅读负担的评价。",
+    )
+    writing_requirements_assessment: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_REVIEW_FIELD_MAX_LENGTH,
+        description=(
+            "核对用户明确提供的 writing_requirements；没有明确要求时只说明未提供，"
+            "不得自行编造要求。"
+        ),
+    )
+    meets_writing_requirements: bool | None = Field(
+        description=(
+            "文章是否满足用户明确提供的 writing_requirements；没有明确要求时必须为 null。"
+        )
+    )
+    needs_revision: bool = Field(description="从风格维度判断文章是否需要修改。")
+    issues: tuple[StyleReviewIssue, ...] = Field(
+        max_length=_TUTORIAL_REVIEW_MAX_ISSUES,
+        description=(
+            "具体问题列表；没有问题时提交空数组，不得用一篇重写文章代替问题和建议。"
+        ),
     )
 
 
@@ -183,6 +383,87 @@ class EmptySkillInput(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+
+
+class CollectedTopicOutput(BaseModel):
+    """主题收集步骤正式完成时写入任务快照的结果。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_TOPIC_MAX_LENGTH,
+    )
+    writing_requirements: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_TUTORIAL_REQUIREMENTS_MAX_LENGTH,
+    )
+
+
+class AnalysisTextLengths(BaseModel):
+    """两项研究文本及其确定性合并长度。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    research_audience: int = Field(alias="research-audience", ge=0)
+    research_angle: int = Field(alias="research-angle", ge=0)
+    combined: int = Field(ge=0)
+
+
+class AnalysisTextLengthOutput(BaseModel):
+    """长度统计步骤的正式输出外壳。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    analysis_text_lengths: AnalysisTextLengths
+
+
+class WritingBriefOutput(BaseModel):
+    """用户确认时展示、下游大纲也实际消费的唯一写作简报。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
+    )
+    topic: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_TOPIC_MAX_LENGTH,
+    )
+    writing_requirements: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_TUTORIAL_REQUIREMENTS_MAX_LENGTH,
+    )
+    research_audience: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
+    )
+    research_angle: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH,
+    )
+    analysis_text_lengths: AnalysisTextLengths
+
+
+class ArticleConfirmationOutput(BaseModel):
+    """文章确认屏障保存的文章、写作要求和两份结构化评审。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    article: str = Field(
+        min_length=1,
+        max_length=_TUTORIAL_ARTICLE_MAX_LENGTH,
+    )
+    writing_requirements: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=_TUTORIAL_REQUIREMENTS_MAX_LENGTH,
+    )
+    review_clarity: ClarityReviewResult
+    review_style: StyleReviewResult
 
 
 def _tutorial_agent(*, system_prompt: str) -> WorkflowAgentDefinition:
@@ -314,57 +595,139 @@ def _writing_requirements_for_display(context: SkillExecutionContext) -> str:
     return writing_requirements
 
 
+def _requirements_result_for_display(value: bool | None) -> str:
+    """把三态写作要求结论转换成稳定展示文字。"""
+
+    if value is None:
+        return "未提供明确写作要求，不作符合性布尔判断"
+    return "符合" if value else "不符合"
+
+
+def _render_clarity_review(review: ClarityReviewResult) -> str:
+    """按固定顺序完整渲染 `ClarityReviewResult`。
+
+    模型负责提出审阅判断，Python 只负责展示，不总结或选择性省略字段。如果直接让
+    `confirm-article` 的模型重新整理结构化结果，它可能只保留总评而丢掉问题清单；固定渲染
+    让用户看到的内容与持久化审阅结果一一对应。
+    """
+
+    lines = [
+        f"总体评价：{review.overall_assessment}",
+        f"结构评价：{review.structure_assessment}",
+        f"论证评价：{review.reasoning_assessment}",
+        f"可理解性评价：{review.comprehensibility_assessment}",
+        f"写作要求核对：{review.writing_requirements_assessment}",
+        "写作要求符合结论："
+        + _requirements_result_for_display(review.meets_writing_requirements),
+        f"是否需要修改：{'是' if review.needs_revision else '否'}",
+        "具体问题与建议：",
+    ]
+    category_labels = {
+        "structure": "结构",
+        "reasoning": "论证",
+        "comprehensibility": "可理解性",
+        "requirement_compliance": "写作要求落实",
+    }
+    if not review.issues:
+        lines.append("- 未发现需要单独列出的清晰度问题。")
+    for index, issue in enumerate(review.issues, start=1):
+        lines.extend(
+            (
+                f"{index}. [{category_labels[issue.category]}] 位置：{issue.location}",
+                f"   问题：{issue.problem}",
+                f"   建议：{issue.suggestion}",
+            )
+        )
+    return "\n".join(lines)
+
+
+def _render_style_review(review: StyleReviewResult) -> str:
+    """按固定顺序完整渲染 `StyleReviewResult`。"""
+
+    lines = [
+        f"总体评价：{review.overall_assessment}",
+        f"语言评价：{review.language_assessment}",
+        f"节奏评价：{review.rhythm_assessment}",
+        f"语气评价：{review.tone_assessment}",
+        f"可读性评价：{review.readability_assessment}",
+        f"写作要求核对：{review.writing_requirements_assessment}",
+        "写作要求符合结论："
+        + _requirements_result_for_display(review.meets_writing_requirements),
+        f"是否需要修改：{'是' if review.needs_revision else '否'}",
+        "具体问题与建议：",
+    ]
+    category_labels = {
+        "language": "语言",
+        "rhythm": "节奏",
+        "tone": "语气",
+        "readability": "可读性",
+        "requirement_compliance": "写作要求落实",
+    }
+    if not review.issues:
+        lines.append("- 未发现需要单独列出的风格问题。")
+    for index, issue in enumerate(review.issues, start=1):
+        lines.extend(
+            (
+                f"{index}. [{category_labels[issue.category]}] 位置：{issue.location}",
+                f"   问题：{issue.problem}",
+                f"   建议：{issue.suggestion}",
+            )
+        )
+    return "\n".join(lines)
+
+
 def _store_llm_output_for_article_confirmation(
     context: SkillExecutionContext,
 ) -> SkillExecutionResult:
-    """逐字展示双维度评审、待发布文章和写作要求，再设置顺序确认屏障。
+    """完整展示双维度结构化评审、待发布文章和写作要求，再设置确认屏障。
 
     当前 `confirm-article` 仍是 `ConfirmationRequest`，不是 Router。批准表示用户同意
     DAG 继续执行 `archive-article`，归档完成后再由 `finish-article` 交付发布稿；拒绝
     沿用 Engine 的确认拒绝失败语义。该 Handler 只负责组合已经受检的模型文章、任务
-    输入和两个 review 输出，不重新生成或改写任何内容。若没有这个专用 Handler，通用
-    `_store_llm_output` 无法保证用户在归档前看到两项评审意见。
+    输入和两个 review 输出，不重新生成或改写审阅内容。若没有这个专用 Handler，通用
+    `_store_llm_output` 无法保证用户在归档前看到两项结构化评审的全部字段。
 
     `ConfirmationRequest.prompt` 最终还会由外层 Lead Agent 转成用户回复，因此展示
-    约束必须写在 prompt 本身，并把两份原文放在待发布文章之前。这样 Lead Agent 不能
-    再用“文章已通过评审”等结论替代原文，也不容易在先输出长文章后因回复预算省略评审。
+    约束必须写在 prompt 本身，并把两份确定性渲染文本放在待发布文章之前。这样 Lead Agent
+    不能再用“文章已通过评审”等结论替代具体维度和问题清单。
     """
 
     article = context.prepared_input.get("article")
     if not isinstance(article, str) or not article.strip():
         raise ValueError("confirm-article requires a non-empty prepared article")
     writing_requirements = _writing_requirements_for_display(context)
-    clarity_review = _required_dependency_text(
-        context.dependency_outputs,
-        step_id="review-clarity",
-        field="content",
-    )
-    style_review = _required_dependency_text(
-        context.dependency_outputs,
-        step_id="review-style",
-        field="content",
-    )
+    clarity_payload = context.dependency_outputs.get("review-clarity")
+    if not isinstance(clarity_payload, Mapping):
+        raise ValueError("missing structured review output from review-clarity")
+    clarity_review = ClarityReviewResult.model_validate(clarity_payload)
+    style_payload = context.dependency_outputs.get("review-style")
+    if not isinstance(style_payload, Mapping):
+        raise ValueError("missing structured review output from review-style")
+    style_review = StyleReviewResult.model_validate(style_payload)
+    clarity_display = _render_clarity_review(clarity_review)
+    style_display = _render_style_review(style_review)
 
     return SkillCandidate(
         output={
             **context.prepared_input,
             "writing_requirements": context.input_data.get("writing_requirements"),
-            "review_clarity": clarity_review,
-            "review_style": style_review,
+            "review_clarity": clarity_review.model_dump(mode="json"),
+            "review_style": style_review.model_dump(mode="json"),
         },
         post_accept_confirmation_request=ConfirmationRequest(
             prompt=(
                 "展示要求（必须遵守）：以下确认内容必须完整展示给用户。必须先逐字"
-                "复制 tutorial-review-clarity 和 tutorial-review-style 的原始文本，"
-                "不得总结、压缩、改写、截断或省略任何一句，也不得用“文章已通过评审”"
-                "或其他评审结论替代原文；两个开始/结束标记及其间的全部文本都必须"
+                "复制 tutorial-review-clarity 和 tutorial-review-style 的结构化审阅"
+                "展示文本，不得总结、压缩、改写、截断或省略任何字段，也不得用"
+                "“文章已通过评审”或其他结论替代具体维度与问题清单；两个开始/结束"
+                "标记及其间的全部文本都必须"
                 "出现在最终回复中。\n\n"
-                "===== tutorial-review-clarity 原始文本开始 =====\n"
-                f"{clarity_review}\n"
-                "===== tutorial-review-clarity 原始文本结束 =====\n\n"
-                "===== tutorial-review-style 原始文本开始 =====\n"
-                f"{style_review}\n"
-                "===== tutorial-review-style 原始文本结束 =====\n\n"
+                "===== tutorial-review-clarity 结构化审阅开始 =====\n"
+                f"{clarity_display}\n"
+                "===== tutorial-review-clarity 结构化审阅结束 =====\n\n"
+                "===== tutorial-review-style 结构化审阅开始 =====\n"
+                f"{style_display}\n"
+                "===== tutorial-review-style 结构化审阅结束 =====\n\n"
                 "待发布文章：\n"
                 f"{article}\n\n"
                 "writing_requirements：\n"
@@ -677,10 +1040,10 @@ def build_tutorial_definition() -> TaskDefinition:
             description=(
                 "综合初稿、渠道结果、tutorial-review-clarity、"
                 "tutorial-review-style 和 writing_requirements 准备待发布文章；"
-                "确认 prompt 必须先逐字复制 review-clarity.content 和 "
-                "review-style.content 的全部原始文本，不得总结、压缩、改写、截断、"
-                "省略或用“文章已通过评审”等结论替代，然后展示文章并询问是否确认"
-                "先归档、再发布。"
+                "Handler 必须分别按 ClarityReviewResult 和 StyleReviewResult 复核依赖"
+                "输出，再由 Python 按固定字段顺序完整渲染，不得总结、压缩、改写、"
+                "截断、省略或用“文章已通过评审”等结论替代，然后展示文章并询问"
+                "是否确认先归档、再发布。"
             ),
         )
         # 9. 用户批准 `confirm-article` 后再显式创建独立、可持久化的归档子任务。父
@@ -782,6 +1145,7 @@ def _skill_binding(
     description: str,
     handler: Callable[[SkillExecutionContext], SkillExecutionResult],
     input_model: type[BaseModel],
+    output_model: type[BaseModel],
 ):
     """减少教学示例中重复的 ``SkillDefinition`` 样板。
 
@@ -801,6 +1165,7 @@ def _skill_binding(
             version=TUTORIAL_VERSION,
             description=description,
             input_model=input_model,
+            output_model=output_model,
         ),
         handler=handler,
     )
@@ -825,26 +1190,29 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 ),
                 handler=_collect_topic,
                 input_model=EmptySkillInput,
+                output_model=CollectedTopicOutput,
             ),
             _skill_binding(
                 name="tutorial-research-audience",
                 description=(
                     "分析文章主题的目标读者、读者最关心的问题、应使用的语言风格和必要"
                     "背景；若提供了 writing_requirements，分析必须与其中的受众、语气、"
-                    "篇幅、结构和格式约束一致。在 arguments.content 中给出具体研究结论。"
+                    "篇幅、结构和格式约束一致。在 skill_input.content 中给出具体研究结论。"
                 ),
                 handler=_store_llm_output,
                 input_model=TextOutputInput,
+                output_model=TextOutputInput,
             ),
             _skill_binding(
                 name="tutorial-research-angle",
                 description=(
                     "为文章主题提出有价值的写作角度、核心论点和需要避免的空泛表述；"
                     "存在 writing_requirements 时不得提出与其冲突的方向。在 "
-                    "arguments.content 中给出具体研究结论。"
+                    "skill_input.content 中给出具体研究结论。"
                 ),
                 handler=_store_llm_output,
                 input_model=TextOutputInput,
+                output_model=TextOutputInput,
             ),
             _skill_binding(
                 name="tutorial-measure-analysis-text-length",
@@ -855,6 +1223,7 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 ),
                 handler=_measure_analysis_text_length,
                 input_model=EmptySkillInput,
+                output_model=AnalysisTextLengthOutput,
             ),
             _skill_binding(
                 name="tutorial-confirm-writing-brief",
@@ -867,80 +1236,98 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 ),
                 handler=_build_writing_brief_confirmation,
                 input_model=EmptySkillInput,
+                output_model=WritingBriefOutput,
             ),
             _skill_binding(
                 name="tutorial-create-outline",
                 description=(
                     "综合主题、前序研究和已提供的 writing_requirements，生成一个有标题、"
                     "层级和段落要点的详细文章大纲；存在要求时必须在大纲中落实。在 "
-                    "arguments.outline 中返回完整大纲。"
+                    "skill_input.outline 中返回完整大纲。"
                 ),
                 handler=_store_llm_output,
                 input_model=OutlineInput,
+                output_model=OutlineInput,
             ),
             _skill_binding(
                 name="tutorial-write-draft",
                 description=(
                     "根据主题、研究、大纲和已提供的 writing_requirements 撰写完整、连贯、"
                     "可阅读的 Markdown 文章初稿；没有要求时按当前上下文正常写作，不得"
-                    "虚构要求。在 arguments.article 中返回文章正文，不要返回摘要或"
+                    "虚构要求。在 skill_input.article 中返回文章正文，不要返回摘要或"
                     "占位文本。"
                 ),
                 handler=_store_llm_output,
                 input_model=ArticleOutputInput,
+                output_model=ArticleOutputInput,
             ),
             _skill_binding(
                 name="tutorial-review-clarity",
                 description=(
-                    "审阅文章初稿的结构、论证与可理解性，并检查其是否满足已提供的 "
-                    "writing_requirements，列出具体问题和对应修改建议。在 "
-                    "arguments.content 中返回审阅结果。"
+                    "只审阅文章初稿的结构、论证与可理解性，不得重写、续写或返回文章"
+                    "正文。必须在 skill_input 中分别填写 overall_assessment、"
+                    "structure_assessment、reasoning_assessment、"
+                    "comprehensibility_assessment、writing_requirements_assessment、"
+                    "meets_writing_requirements、needs_revision 和 issues。issues 的每项"
+                    "必须用允许的清晰度 category，并明确 location、problem、suggestion；"
+                    "没有具体问题时提交空数组。没有 writing_requirements 时，"
+                    "meets_writing_requirements 必须为 null，不得自行编造要求。"
                 ),
                 handler=_store_llm_output,
-                input_model=TextOutputInput,
+                input_model=ClarityReviewResult,
+                output_model=ClarityReviewResult,
             ),
             _skill_binding(
                 name="tutorial-review-style",
                 description=(
-                    "审阅文章初稿的语言、节奏、语气与可读性，并检查其是否满足已提供的 "
-                    "writing_requirements，列出具体问题和对应修改建议。在 "
-                    "arguments.content 中返回审阅结果。"
+                    "只审阅文章初稿的语言、节奏、语气与可读性，不得重写、续写或返回"
+                    "文章正文。必须在 skill_input 中分别填写 overall_assessment、"
+                    "language_assessment、rhythm_assessment、tone_assessment、"
+                    "readability_assessment、writing_requirements_assessment、"
+                    "meets_writing_requirements、needs_revision 和 issues。issues 的每项"
+                    "必须用允许的风格 category，并明确 location、problem、suggestion；"
+                    "没有具体问题时提交空数组。没有 writing_requirements 时，"
+                    "meets_writing_requirements 必须为 null，不得自行编造要求。"
                 ),
                 handler=_store_llm_output,
-                input_model=TextOutputInput,
+                input_model=StyleReviewResult,
+                output_model=StyleReviewResult,
             ),
             _skill_binding(
                 name="tutorial-publish-article",
                 description=(
                     "综合初稿与全部审阅意见，产出符合已提供 writing_requirements、可直接"
-                    "发布的最终 Markdown 文章。在 arguments.article 中返回完整成稿。"
+                    "发布的最终 Markdown 文章。在 skill_input.article 中返回完整成稿。"
                 ),
                 handler=_store_llm_output,
                 input_model=ArticleOutputInput,
+                output_model=ArticleOutputInput,
             ),
             _skill_binding(
                 name="tutorial-confirm-article",
                 description=(
                     "综合 draft-outline、draft-article、渠道处理结果、"
                     "tutorial-review-clarity、tutorial-review-style 和已提供的 "
-                    "writing_requirements，整理待发布的完整文章。在 arguments.article"
-                    " 中返回完整成稿；Handler 随后会在确认 prompt 中先逐字复制两项"
-                    "评审的全部原始 content，不得总结、压缩、改写、截断、省略或仅输出"
-                    "“文章已通过评审”等结论，再展示文章和写作要求，并询问是否确认"
-                    "先归档、再发布。"
+                    "writing_requirements，整理待发布的完整文章。在 skill_input.article"
+                    " 中返回完整成稿；Handler 随后会再次按两个专用 Result Model 校验"
+                    "审阅输出，并在确认 prompt 中按固定字段顺序完整展示，不得总结、"
+                    "压缩、改写、截断、省略或仅输出“文章已通过评审”等结论，再展示"
+                    "文章和写作要求，并询问是否确认先归档、再发布。"
                 ),
                 handler=_store_llm_output_for_article_confirmation,
                 input_model=ArticleOutputInput,
+                output_model=ArticleConfirmationOutput,
             ),
             _skill_binding(
                 name="tutorial-finish-article",
                 description=(
                     "用户确认且归档子任务完成后，结合已确认文章与归档结果，返回符合"
                     " writing_requirements 的最终可交付完整 Markdown 文章。在 "
-                    "arguments.article 中返回完整成稿。"
+                    "skill_input.article 中返回完整成稿。"
                 ),
                 handler=_store_llm_output,
                 input_model=ArticleOutputInput,
+                output_model=ArticleOutputInput,
             ),
         ),
         routers=(bind_router(name="tutorial-filter-channels", rule=_filter_channels),),
@@ -953,10 +1340,11 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 description=(
                     "根据父任务交接的文章和可选 writing_requirements，给出完整、具体且"
                     "可执行的编辑审阅意见；存在要求时必须检查文章是否满足，缺少时不得"
-                    "虚构。在 arguments.feedback 中返回审阅意见。"
+                    "虚构。在 skill_input.feedback 中返回审阅意见。"
                 ),
                 handler=_store_llm_output,
                 input_model=EditorialFeedbackInput,
+                output_model=EditorialFeedbackInput,
             ),
         ),
     )
@@ -968,10 +1356,11 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 description=(
                     "根据父任务交接的主题、文章和可选 writing_requirements，生成准确、"
                     "简洁的归档摘要；提供了要求时如实记录，缺少时不得虚构。在 "
-                    "arguments.content 中返回摘要。"
+                    "skill_input.content 中返回摘要。"
                 ),
                 handler=_store_llm_output,
                 input_model=TextOutputInput,
+                output_model=TextOutputInput,
             ),
         ),
     )
@@ -1176,10 +1565,10 @@ TEST_CONVERSATION_GUIDE = """
     writing_requirements，子 Agent 按这些要求生成编辑意见；没有写作要求时不得虚构。
   - 子任务完成后，review fan-out 的两个节点并行审阅。
   - confirm-article 综合草稿、渠道结果和两个 review 输出生成待发布文章，并在
-    ConfirmationRequest 中先用明确的开始/结束标记逐字展示
-    tutorial-review-clarity 与 tutorial-review-style 的全部原始评审文本，不做总结、
-    压缩、改写、截断或省略，也不能用“文章已通过评审”等结论替代；随后完整展示文章
-    和 writing_requirements，询问是否确认先归档、再发布。根任务进入
+    ConfirmationRequest 中先用明确的开始/结束标记展示 ClarityReviewResult 与
+    StyleReviewResult 的全部字段和问题清单。展示文本由 Python 确定性渲染，不做总结、
+    压缩、改写、截断或省略，也不能用“文章已通过评审”等结论替代；随后完整展示文章和
+    writing_requirements，询问是否确认先归档、再发布。根任务进入
     WAITING_CONFIRMATION，此时尚未创建归档 child。
 
 第 5 轮：用户说“确认先归档、再发布。”

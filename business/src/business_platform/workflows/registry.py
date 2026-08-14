@@ -14,6 +14,9 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from pydantic import ValidationError as PydanticValidationError
+
+from business_platform.workflows.errors import SkillOutputProtocolError
 
 from business_platform.workflows.evaluation import (
     AIEvaluator,
@@ -40,6 +43,7 @@ from business_platform.workflows.models import (
     RouterRuleContext,
     RouterRuleResult,
     SkillDefinition,
+    SkillCandidate,
     SkillExecutionContext,
     SkillExecutionResult,
     TaskDefinition,
@@ -281,6 +285,18 @@ class SkillRegistry:
             raise TypeError(
                 f"skill {definition.name}@{definition.version} returned {type(value).__name__}, expected SkillExecutionResult"
             )
+        if isinstance(value, SkillCandidate) and definition.output_model is not None:
+            try:
+                normalized_output = definition.normalize_output(value.output)
+            except PydanticValidationError as exc:
+                # Handler 已经执行完毕；这里只拒绝错误输出，绝不重新调用 Handler。
+                # 对外写入步骤尤其不能把结果校验失败误当成可修复输入错误，否则同一
+                # 业务写入可能被重复提交。完整 Pydantic 明细保留在异常链和任务日志中。
+                raise SkillOutputProtocolError(
+                    f"skill {definition.name}@{definition.version} output violates "
+                    f"{definition.output_model.__name__}: {exc}"
+                ) from exc
+            value = value.model_copy(update={"output": normalized_output})
         return value
 
 

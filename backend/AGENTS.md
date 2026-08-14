@@ -598,26 +598,36 @@ has initialized.
   module, coverage review can still produce a limited report from other memory
   modules but plan recommendation is unavailable.
 - Gateway endpoints remain at `/api/insurance`; model-visible tools remain in
-  the `insurance` tool group. `insurance_plan_recommendation` must be registered
-  in the active `config.yaml` as well as `config.example.yaml`; adding the
-  Python Tool alone does not expose it to an already-created Lead Agent, and
-  tool-configuration changes require rebuilding/restarting that Agent.
-- The `insurance_plan_recommendation` docstring is part of the LangChain routing
-  contract, not merely API prose. It tells the Lead Agent to start the durable
-  Workflow for an explicit plan-recommendation request, preserve returned
-  `task_id` / `interaction_id` / `reviewed_revision`, and stop at INPUT or
-  Review barriers for a real user response. Keep JSON examples outside its
-  Google-style `Args:` section so `@tool(parse_docstring=True)` cannot interpret
-  example keys as function parameters.
-- The same Tool is also the model-context budget boundary for in-progress plan
-  recommendation tasks. Waiting `TaskInstance` results and explicit
-  `interactions` / `focused_interactions` reads must project only the current
-  pending interaction fields, with real `task_id`, `interaction_id`, and
-  `reviewed_revision` keys serialized before potentially large prompts. Do not
-  fix oversized snapshots by increasing `ToolOutputBudgetMiddleware` previews
-  or by relaxing the Engine's exact interaction lookup: historical audit data
-  belongs in persistence, while the Lead Agent needs only the current
-  actionable projection.
+  the `insurance` tool group. Lead sees one Tool per vertical service:
+  `insurance_customer_profile_service` and `insurance_plan_service`. Both must
+  be registered in the active `config.yaml` as well as `config.example.yaml`;
+  adding a Python Tool alone does not expose it to an already-created Lead
+  Agent, and tool-configuration changes require rebuilding/restarting that
+  Agent.
+- These service Tool docstrings are part of the LangChain routing contract, not
+  merely API prose. Lead selects only the service and passes the user's original
+  request. A service-local `ServiceAgent` selects document operations or the
+  complete Primary Workflow and owns `ServiceInvocation`, Capability, run, task,
+  and interaction IDs. Do not move those choices back into Lead Tool parameters.
+  Keep JSON examples outside Google-style `Args:` sections so
+  `@tool(parse_docstring=True)` cannot interpret example keys as parameters.
+- `insurance_plan_service` and its Primary Capability remain the model-context
+  budget boundary for an in-progress plan Workflow. Waiting results project only
+  current actionable interactions; full `TaskInstance`, step outputs, messages,
+  and resolved history remain in persistence. Do not fix oversized snapshots by
+  increasing `ToolOutputBudgetMiddleware` previews or relaxing exact interaction
+  lookup.
+- Capability target selection is validated before any invocation, lease, run, or
+  Handler side effect. The insurance plan target policy permits only `start` to
+  create an invocation and resolves `respond` to the existing Primary Run whose
+  current pending interaction owns the supplied ID. Only the dedicated preflight
+  target-policy error is repairable by `ServiceAgent`; never auto-retry Handler,
+  repository, or external-operation failures.
+- 保险方案的 Primary Capability 使用 `model_selects_target=False`，因此 ServiceAgent 的
+  Tool Schema 不公开 `invocation_id`、`run_id` 或 `start_new_invocation`；真实目标只由
+  `ServiceCapabilityTargetPolicy` 选择，拒绝时通过 `ServiceCapabilityTargetCandidate`
+  返回结构化候选。该能力还使用 `stop_agent_after_execution=True`，而 DeerFlow Adapter
+  在待答结果上以 `Command(goto=END)` 结束 Lead 轮次，防止同一条用户消息重复 start。
 - `WorkflowStateError` remains the Engine's fail-closed response to stale,
   resolved, or invented interaction IDs. The plan-recommendation Tool may
   translate that expected conflict into a structured recovery result that
@@ -828,6 +838,18 @@ fixed `debug-thread-001` retains conversation context for the lifetime of that
 Python process only; restarting the script starts with an empty history. It
 also initializes installed Gateway extensions through the same generic entry
 point mechanism as the Gateway, using their embedded/in-memory lifecycle.
+
+To reproduce the cross-service insurance conversation with the same embedded
+entry path, run
+`RUN_INSURANCE_PLAN_CONVERSATION_LIVE=1 PYTHONPATH=. .venv/bin/python -m pytest
+../business/tests/test_insurance_plan_conversation_live.py -vv -s` from
+`backend/`. The file deliberately lives in `business/tests/`, while the command
+uses the exact interpreter used by `backend/debug.py`. This explicit real-model
+test is skipped by default and in CI, uses unique thread/owner IDs with in-memory
+business repositories, prints and persists every turn, and sends runtime logs
+to `backend/debug.log` through `debug._setup_logging`. It must stop at the first
+failed assertion; do not add automatic retries that would hide duplicate Tool
+calls or incorrect interaction routing.
 
 Direct access (without nginx):
 - Gateway: `http://localhost:8001`

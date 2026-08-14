@@ -1,10 +1,10 @@
-"""为主体记忆候选项添加游标分页索引。
+"""为主体记忆草稿添加游标分页索引。
 
 修订 ID：0004_subject_memory_hardening
 前序修订：0003_workflow_task_focuses
 创建日期：2026-07-17
 
-候选历史改为使用稳定的 ``(created_at, id)`` 游标读取，并可选择仅筛选待审核项。
+草稿历史使用稳定的 ``(created_at, id)`` 游标读取，并可选择仅筛选活动草稿。
 这些索引确保主体积累大量审计历史后，两种访问模式仍保持有界扫描。
 """
 
@@ -21,30 +21,30 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """为完整候选历史和仅待审核候选历史分别创建 seek-pagination 复合索引。"""
+    """为完整草稿历史和活动草稿历史分别创建 seek-pagination 复合索引。"""
 
     op.create_index(
-        "ix_business_subject_memory_candidate_page",
-        "business_subject_memory_candidates",
+        "ix_business_subject_memory_draft_page",
+        "business_subject_memory_drafts",
         ["owner_id", "subject_id", "memory_type", "created_at", "id"],
         unique=False,
     )
     op.create_index(
-        "ix_business_subject_memory_candidate_pending_page",
-        "business_subject_memory_candidates",
+        "ix_business_subject_memory_draft_active_page",
+        "business_subject_memory_drafts",
         ["owner_id", "subject_id", "memory_type", "status", "created_at", "id"],
         unique=False,
     )
 
 
 def downgrade() -> None:
-    """删除候选分页索引；不删除任何候选记录或主体记忆数据。"""
+    """删除草稿分页索引；不删除任何草稿或主体记忆数据。"""
 
     op.drop_index(
-        "ix_business_subject_memory_candidate_pending_page",
-        table_name="business_subject_memory_candidates",
+        "ix_business_subject_memory_draft_active_page",
+        table_name="business_subject_memory_drafts",
     )
     op.drop_index(
-        "ix_business_subject_memory_candidate_page",
-        table_name="business_subject_memory_candidates",
+        "ix_business_subject_memory_draft_page",
+        table_name="business_subject_memory_drafts",
     )

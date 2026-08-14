@@ -18,7 +18,14 @@ from business_platform.integrations.deerflow.runtime_support import (
     ServiceHandle,
     WorkflowPersistenceBundle,
     build_workflow_persistence,
+    create_deerflow_service_model,
     create_deerflow_workflow_model,
+)
+from business_platform.integrations.deerflow.service_tools import (
+    VerticalServiceErrorArtifact,
+    VerticalServiceToolArtifact,
+    execute_vertical_service_tool,
+    vertical_service_tool_validation_error,
 )
 from business_platform.integrations.deerflow.workflow_tools import (
     AdvanceTaskHandler,
@@ -34,8 +41,13 @@ __all__ = [
     "StartTaskHandler",
     "WorkflowPersistenceBundle",
     "WorkflowTaskAction",
+    "VerticalServiceErrorArtifact",
+    "VerticalServiceToolArtifact",
     "build_workflow_persistence",
+    "create_deerflow_service_model",
     "create_deerflow_workflow_model",
     "execute_workflow_action",
+    "execute_vertical_service_tool",
     "get_gateway_extension",
+    "vertical_service_tool_validation_error",
 ]

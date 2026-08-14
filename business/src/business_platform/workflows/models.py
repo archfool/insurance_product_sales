@@ -45,7 +45,7 @@ def _validate_object_input_model(
 ) -> type[BaseModel]:
     """确认输入 Model 能生成与工作流字典协议一致的 object Schema。
 
-    ``StepAgentDecision.arguments``、``SubworkflowAgentDecision.input_data`` 和
+    ``StepAgentDecision.skill_input``、``SubworkflowAgentDecision.child_input`` 和
     ``TaskInstance.input_data`` 都明确使用 JSON object。Pydantic 的 ``RootModel`` 也
     继承 ``BaseModel``，但可能生成 array、string 等根类型；若允许它进入 Definition，
     LLM Tool Schema 与运行时字典字段会在第一次调用时才发生冲突。
@@ -234,7 +234,7 @@ class InputRequest(BaseModel):
     判定为未声明字段。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 缺失事实在 input_data 中的稳定定位路径；同一路径的并行请求会去重，格式通常
     # 采用 JSON Pointer 风格，但由领域层自行约定。它只用于定位，不可直接复制为
@@ -262,7 +262,7 @@ class ConfirmationRequest(BaseModel):
     ``StepExecution`` 标记为失败。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 说明待批准操作或暂存结果的用户可见文本。
     prompt: str
@@ -292,7 +292,7 @@ class ReviewRequest(BaseModel):
     对新 Candidate 的迟到操作。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     prompt: str = Field(min_length=1)
     risk: str = ""
@@ -305,7 +305,7 @@ class ReviewRequest(BaseModel):
 class ReviewResponse(BaseModel):
     """用户对 ``ReviewRequest`` 的结构化答复。"""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     decision: ReviewDecision
     candidate_revision: int = Field(ge=1)
@@ -353,6 +353,32 @@ class EvaluatorRef(BaseModel):
         return (self.name, self.version)
 
 
+class EvaluationRubric(BaseModel):
+    """AI Evaluator 可以使用的一项稳定评分维度。
+
+    ``system_prompt`` 可以解释业务标准，却不能约束模型最终写入 ``scores[*].rubric`` 的
+    名称。若没有本合同，模型可能在不同轮次使用 completeness、complete、完整性三个键，
+    持久化分数便无法比较。``AIEvaluator`` 会把这些 ID 写入本轮 Tool Schema 的 enum，
+    并在服务端再次复核；非 AI Evaluator 不使用该配置。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(
+        min_length=1,
+        pattern=r"^[a-zA-Z][a-zA-Z0-9_.-]*$",
+        description="跨版本统计和比较使用的稳定英文维度 ID。",
+    )
+    description: str = Field(
+        min_length=1,
+        description="用通俗语言说明这一维度要检查什么以及高分代表什么。",
+    )
+    required: bool = Field(
+        default=True,
+        description="是否要求每次 AI 评价都返回这一维度的分数。",
+    )
+
+
 class EvaluatorDefinition(BaseModel):
     """Evaluator 的版本化静态说明。
 
@@ -374,6 +400,7 @@ class EvaluatorDefinition(BaseModel):
     system_prompt: str | None = None
     prompt_version: str = Field(default="1", min_length=1)
     max_protocol_attempts: int = Field(default=3, ge=1)
+    evaluation_rubrics: tuple[EvaluationRubric, ...] = ()
     # CompositeEvaluator 按声明顺序执行这些子 Evaluator；聚合优先级固定为
     # FAIL > ITERATE > NEEDS_HUMAN > ACCEPT，不开放可变策略，避免同一评价历史被不同
     # 进程解释成不同最终结果。
@@ -388,8 +415,17 @@ class EvaluatorDefinition(BaseModel):
                 raise ValueError("ai evaluator requires system_prompt")
             if self.evaluators:
                 raise ValueError("ai evaluator must not declare child evaluators")
+            if not self.evaluation_rubrics:
+                raise ValueError("ai evaluator requires evaluation_rubrics")
+            rubric_ids = [item.id for item in self.evaluation_rubrics]
+            if len(rubric_ids) != len(set(rubric_ids)):
+                raise ValueError("ai evaluator rubric ids must be unique")
             return self
-        if self.system_prompt is not None or self.model_name is not None:
+        if (
+            self.system_prompt is not None
+            or self.model_name is not None
+            or self.evaluation_rubrics
+        ):
             raise ValueError("only ai evaluator may declare model configuration")
         if self.kind is EvaluatorKind.COMPOSITE:
             if not self.evaluators:
@@ -435,7 +471,7 @@ class EvaluationIssueSeverity(StrEnum):
 class EvaluationIssue(BaseModel):
     """Evaluator 发现的一项可展示、可供下一轮处理的具体问题。"""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     code: str = Field(min_length=1)
     message: str = Field(min_length=1)
@@ -885,18 +921,18 @@ class StepAgentDecision(BaseModel):
     输出、租约或执行其他工作流的 Handler。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: StepAgentAction
     tool_name: str = Field(min_length=1)
     skill_name: str = Field(min_length=1)
     skill_version: str = Field(min_length=1)
     # 仅包含当前 Skill 的业务参数；可信运行时上下文由 Engine 单独注入。
-    arguments: dict[str, Any] = Field(default_factory=dict)
+    skill_input: dict[str, Any] = Field(default_factory=dict)
     # action 为 REQUEST_INPUT 时必须非空；action 为 EXECUTE 或 SKIP 时必须为空。
     input_requests: tuple[InputRequest, ...] = ()
     # 可展示、可审计的简短业务理由，不作为可执行指令使用。
-    reason: str = ""
+    decision_reason: str = ""
     # Agent 定义中的模型和 Prompt 版本，用于恢复、审计与灰度排查。
     model_name: str | None = None
     prompt_version: str = "1"
@@ -910,8 +946,11 @@ class StepAgentDecision(BaseModel):
                 raise ValueError(
                     f"{self.action.value} decision must not include input_requests"
                 )
-        if self.action is StepAgentAction.SKIP and self.arguments:
-            raise ValueError("skip decision must not include arguments")
+        if self.action in {StepAgentAction.REQUEST_INPUT, StepAgentAction.SKIP}:
+            if self.skill_input:
+                raise ValueError(
+                    f"{self.action.value} decision must not include skill_input"
+                )
         return self
 
 
@@ -923,10 +962,10 @@ class RouterAgentDecision(BaseModel):
     白名单与 Rule 允许集检查，因而模型无法借建议跳转到未声明的 workflow 或 Skill。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     candidate_id: str = Field(min_length=1)
-    reason: str = ""
+    decision_reason: str = ""
     model_name: str | None = None
     prompt_version: str = "1"
 
@@ -934,14 +973,14 @@ class RouterAgentDecision(BaseModel):
 class SubworkflowAgentDecision(BaseModel):
     """父 ``WorkflowAgent`` 对一个 ``SUBWORKFLOW`` 节点生成的显式交接契约。
 
-    父 Agent 只能生成 child ``TaskDefinition.input_model`` 允许的 ``input_data``，并可
+    父 Agent 只能生成 child ``TaskDefinition.input_model`` 允许的 ``child_input``，并可
     在资料不足时请求输入；JSON Schema 只用于约束模型 Tool Call，可信服务端仍会执行
     原始 Pydantic Model 的完整 Validator。父 Agent 不能传递自己的 ``agent_messages``、
     Tool schema、owner 或租约。``TaskTreeOrchestrator`` 使用这份已规范化的业务数据创建
     child，使父子上下文共享变为明确、可审计的数据流，而不是复制可变会话状态。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: StepAgentAction
     # child ``TaskDefinition`` 所在的 Workflow 命名空间。该值来自受信任的
@@ -950,9 +989,9 @@ class SubworkflowAgentDecision(BaseModel):
     workflow_namespace: str = Field(min_length=1)
     task_name: str = Field(min_length=1)
     definition_version: str = Field(min_length=1)
-    input_data: dict[str, Any] = Field(default_factory=dict)
+    child_input: dict[str, Any] = Field(default_factory=dict)
     input_requests: tuple[InputRequest, ...] = ()
-    reason: str = ""
+    decision_reason: str = ""
     model_name: str | None = None
     prompt_version: str = "1"
 
@@ -975,6 +1014,10 @@ class SubworkflowAgentDecision(BaseModel):
         if self.action is StepAgentAction.EXECUTE and self.input_requests:
             raise ValueError(
                 "subworkflow execute decision must not include input_requests"
+            )
+        if self.action is StepAgentAction.REQUEST_INPUT and self.child_input:
+            raise ValueError(
+                "subworkflow request_input decision must not include child_input"
             )
         return self
 
@@ -1019,10 +1062,11 @@ class SkillDefinition(BaseModel):
     # 当前 Skill 业务参数的 Pydantic Model 类；它既生成 LLM Tool arguments Schema，
     # 也在可信服务端执行完整运行时校验。
     input_model: type[BaseModel]
-    # Handler 成功输出的 JSON Schema 元数据，供审计、展示或后续步骤消费。
-    output_schema: dict[str, Any] = Field(default_factory=dict)
-    # 该 Handler 允许使用的工具标识白名单；具体授权由执行器或 Guardrail 实施。
-    allowed_tools: tuple[str, ...] = ()
+    # Handler 成功返回 ``SkillCandidate`` 时用于校验完整 output 的 Pydantic Model。
+    # 仍在维护的 Workflow 必须显式配置；None 只留给已经退役、没有产品 Tool 入口的
+    # ``insurance_coverage_review`` 历史模块。之所以没有在公共类型上强制必填，是为了
+    # 遵守“退役模块停止常规修改”的边界，并不表示新增 Skill 可以省略输出合同。
+    output_model: type[BaseModel] | None = None
     # Handler 对外部系统可能造成的影响等级，用于审计、确认和 effect ledger 策略。
     side_effect: SideEffectLevel = SideEffectLevel.NONE
     # `WorkflowAgent.prepare_step()` 连同全部 Tool 协议修复调用共享的总预算。该预算只
@@ -1034,8 +1078,6 @@ class SkillDefinition(BaseModel):
     # `StepAgentMode.DISABLED` 只使用这个字段。同步 Handler 即使在线程池中被 asyncio
     # 超时取消也可能继续运行，因此外部 I/O 仍应声明更短的自身时限并保持幂等。
     handler_timeout_seconds: float = Field(default=60.0, gt=0)
-    # 允许的最大调度次数；是否自动重试以及何时重试由上层执行策略决定。
-    max_attempts: int = Field(default=1, ge=1)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -1056,6 +1098,22 @@ class SkillDefinition(BaseModel):
 
         return _validate_object_input_model(input_model, contract_name="skill")
 
+    @field_validator("output_model")
+    @classmethod
+    def validate_output_model(
+        cls, output_model: type[BaseModel] | None
+    ) -> type[BaseModel] | None:
+        """确认正式输出同样是可持久化的 JSON object Model。
+
+        ``SkillCandidate.output`` 的持久化协议固定为 object，不能接受 array/string 根
+        Model。这里与 ``input_model`` 共用加载期检查，使错误尽量在 Catalog 装配阶段
+        暴露，而不是等 Handler 已经执行完、甚至完成外部写入后才发现结果无法保存。
+        """
+
+        if output_model is None:
+            return None
+        return _validate_object_input_model(output_model, contract_name="skill output")
+
     def input_json_schema(self) -> dict[str, Any]:
         """为当前 LLM Tool 生成 ``input_model`` 对应的 JSON Schema。
 
@@ -1069,12 +1127,29 @@ class SkillDefinition(BaseModel):
         """校验并规范化 LLM 为当前 Skill 生成的业务参数。
 
         Skill 参数会把 Pydantic 默认值写入返回结果，因为 Handler 应接收一次完整、确定
-        的调用参数。JSON 兼容结果随后进入 ``StepAgentDecision.arguments`` 和
+        的调用参数。JSON 兼容结果随后进入 ``StepAgentDecision.skill_input`` 和
         ``SkillExecutionContext.prepared_input``。
         """
 
         validated = self.input_model.model_validate(value)
         return validated.model_dump(mode="json")
+
+    def normalize_output(self, value: dict[str, Any]) -> dict[str, Any]:
+        """在 Candidate 进入 Engine 前校验并规范化 Handler 的完整业务输出。
+
+        输出校验发生在 Handler 已经返回之后，因此失败属于 Handler 输出协议错误，
+        绝不能被解释成模型输入错误并自动重放 Handler。对 WRITE Skill 尤其重要：外部
+        写入可能已经完成，错误地自动重跑会制造重复副作用。``output_model=None`` 只为
+        退役历史模块保留；仍在维护的注册项由 Catalog 审计负责禁止该空值。
+        """
+
+        if self.output_model is None:
+            return value
+        validated = self.output_model.model_validate(value)
+        # 正式输出是跨步骤和持久化的 wire contract；若 Model 使用 alias 表达历史上已
+        # 明确的 JSON key（例如含连字符的统计名称），必须写出 alias，而不是悄悄改成
+        # Python 属性名。输入与输出方向因此各自保留自己的显式序列化语义。
+        return validated.model_dump(mode="json", by_alias=True)
 
 
 class WorkflowStepKind(StrEnum):
@@ -1123,7 +1198,7 @@ class SubworkflowRef(BaseModel):
     运行时任务领域始终由根任务确定并沿任务树继承。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 被调用 Workflow 定义所在的注册命名空间，例如 ``common`` 或 ``insurance``。
     workflow_namespace: str = Field(min_length=1)
@@ -1151,7 +1226,7 @@ class RouterCandidate(BaseModel):
     稳定标识，精确目标则完整保存在持久化决策中以便审计和恢复。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 在当前 Router 白名单内唯一的候选标识，也是 Rule、LLM 和用户提交的值。
     id: str = Field(min_length=1)
@@ -1252,7 +1327,7 @@ class RouterDecision(BaseModel):
 class RouterSelectionRequest(BaseModel):
     """Router 等待当前用户确认或改选时的持久化展示模型。"""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 引导用户确认或改选的可展示问题文本。
     prompt: str
@@ -1760,6 +1835,11 @@ class TaskDefinition(BaseModel):
     version: str = Field(min_length=1)
     # 面向配置作者、运维和 Agent 的任务总体说明。
     description: str = ""
+    # ``requires_subject`` 只声明这张 DAG 在创建时必须已经知道“正在处理哪个业务目标”。
+    # 它不要求 ``subject_id`` 对应某一份 SubjectMemory 文档；客户档案、订单或病历是否
+    # 必须存在，仍由具体领域服务在调用 Workflow 前检查。若缺少这个创建期约束，领域
+    # 代码很容易先创建无主体任务，再让某个节点补写身份，导致同一任务前后读取不同主体。
+    requires_subject: bool = False
     # 每个工作流独立的 LLM Agent 配置；TaskDefinition 因此不再支持无 Agent 的直接步骤执行。
     agent: WorkflowAgentDefinition
     # 整个任务启动、交互补充和 child handoff 都必须满足的 Pydantic Model。
@@ -1904,6 +1984,92 @@ class TaskDefinition(BaseModel):
         return (self.workflow_namespace, self.name, self.version)
 
 
+class WorkflowFailureIssue(BaseModel):
+    """一次 Workflow 执行失败中的字段级、可持久化问题。
+
+    本模型只保存向上说明错误所需的稳定信息，不保存完整 Handler 输入或 traceback。
+    完整现场由 ``workflow_engine_step_failure`` 日志记录；任务快照则保持体积可控，并让
+    Supervisor、父 Subworkflow、Service Runtime 和 Lead Agent 都能读取同一份错误结论。
+    如果没有该模型，错误经过任务树传播后只能依赖自由文本，调用方无法可靠定位具体
+    产品、字段和允许值。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reason_code: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    message: str = Field(min_length=1, max_length=20_000)
+    actual_values: tuple[str, ...] = Field(default=(), max_length=1_000)
+    allowed_values: tuple[str, ...] = Field(default=(), max_length=10_000)
+    suggestion: str = Field(default="", max_length=20_000)
+
+
+class WorkflowFailure(BaseModel):
+    """从最初失败位置开始、跨整棵任务树保持不变的结构化失败快照。
+
+    ``WorkflowFailure`` 记录真正失败的 Task、Workflow，以及存在时的步骤和 execution
+    lease，而不是当前正在向上汇总的父节点。普通 Skill/Router/Subworkflow 创建错误发生
+    在具体 ``WorkflowStep``，所以步骤字段必须填写；Workflow Result Contract、Workflow
+    Scope Evaluator 和 Supervisor 状态归约发生在任务级，没有真实 DAG Step，相关字段必须
+    保持 ``None``，不能伪造一个 ``__workflow__`` 节点。Workflow Run、Convergence
+    Supervisor 和普通 Subworkflow 父任务只能复制该对象，不能重新生成一份只有
+    “child failed”的摘要。这样根业务服务即使隔着多层 Workflow，仍能指出最深层的原始
+    失败位置。
+
+    ``failure_id`` 用于把 Engine、Service Runtime 和 Adapter 的多条日志关联起来；它不
+    参与重试或幂等判断。``issues`` 可以为空，用来表达没有更细领域结构的普通 Python
+    异常；领域 Handler 应优先抛出 ``WorkflowHandlerExecutionError`` 填充精确问题。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    failure_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1)
+    stage: str = Field(min_length=1)
+    reason_code: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    workflow_namespace: str = Field(min_length=1)
+    workflow_name: str = Field(min_length=1)
+    workflow_version: str = Field(min_length=1)
+    step_id: str | None = Field(default=None, min_length=1)
+    invoked_step_id: str | None = Field(default=None, min_length=1)
+    step_kind: WorkflowStepKind | None = None
+    agent_mode: StepAgentMode | None = None
+    step_attempt: int = Field(ge=0)
+    iteration_number: int = Field(ge=1)
+    execution_id: str | None = None
+    error_type: str = Field(min_length=1)
+    message: str = Field(min_length=1, max_length=100_000)
+    message_truncated: bool = False
+    issues: tuple[WorkflowFailureIssue, ...] = Field(default=(), max_length=1_000)
+    created_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_failure_location(self) -> WorkflowFailure:
+        """保证 Step 级身份要么完整出现，要么完整缺席。
+
+        Result Contract 和 Workflow Scope Evaluator 没有真实 Step；普通 Handler 失败则
+        必须同时说明持久化 Step、实际调用 Step、类型和 Agent 模式。允许只填其中一半
+        会让日志查询误以为任务级错误属于某个节点，也会让父任务传播出无法解释的位置。
+        """
+
+        step_fields = (
+            self.step_id,
+            self.invoked_step_id,
+            self.step_kind,
+            self.agent_mode,
+        )
+        has_step = self.step_id is not None
+        if has_step != all(value is not None for value in step_fields):
+            raise ValueError(
+                "workflow failure step identity must be fully present or absent"
+            )
+        if not has_step and (self.step_attempt != 0 or self.execution_id is not None):
+            raise ValueError(
+                "task-level workflow failure cannot carry step attempt or execution ID"
+            )
+        return self
+
+
 class StepExecution(BaseModel):
     """单个已配置步骤的可序列化执行状态。
 
@@ -1949,6 +2115,9 @@ class StepExecution(BaseModel):
     # Handler、确认、Router 或 child ``TaskInstance`` 失败时记录的简短诊断信息，不存放
     # 完整异常堆栈。
     error: str | None = None
+    # Handler 执行失败或 child 失败时保存的强类型根因。父任务只复制最深层对象，不覆盖
+    # 原始 Task/Step 身份；完整 Handler 上下文和 traceback 继续只写受限诊断日志。
+    failure: WorkflowFailure | None = None
     # 当前或最近一次执行 lease 的随机围栏标识，用于拒绝失租 worker 的晚到结果。
     execution_id: str | None = None
     # 同一 task/step/iteration 跨技术重投保持不变的外部写去重键；质量迭代开始新一轮
@@ -2049,6 +2218,9 @@ class TaskInstance(BaseModel):
     suspension_reason: str | None = None
     # 任务汇总级最近失败诊断，便于调用方展示；详情仍应查看具体步骤和 effect ledger。
     error: str | None = None
+    # 整棵受管任务树当前终态失败的最深层结构化根因。Workflow Run、Supervisor 和父
+    # Subworkflow 传播时必须保留同一 failure_id，不能用父节点摘要覆盖它。
+    failure: WorkflowFailure | None = None
     # Repository 成功保存时递增的乐观锁版本，调用方不可自行推断或修改。
     revision: int = 0
     # ``TaskInstance`` 首次创建并写入存储的 UTC 时间。
@@ -2156,6 +2328,20 @@ class TaskInstance(BaseModel):
             raise ValueError(
                 "task with workflow convergence must use supervisor or workflow run"
             )
+        normalized_subject_id: str | None = None
+        if subject_id is not None:
+            if not isinstance(subject_id, str):
+                raise TypeError("subject_id must be a string")
+            normalized_subject_id = subject_id.strip()
+            if not normalized_subject_id:
+                raise ValueError("subject_id must not be empty")
+        if definition.requires_subject and normalized_subject_id is None:
+            # 所有根任务、Subworkflow child 和 Workflow Convergence Run 最终都经过
+            # ``TaskInstance.from_definition``。把检查放在统一工厂，而不是只放在
+            # ``WorkflowEngine.start``，可以防止某条内部创建路径漏掉主体约束。
+            raise ValueError(
+                f"workflow {definition.name!r} requires a subject at task creation"
+            )
         normalized_input = definition.normalize_input(input_data or {})
         resolved_root_task_id = root_task_id or resolved_task_id
         owns_root_budget = (
@@ -2169,7 +2355,7 @@ class TaskInstance(BaseModel):
             definition_version=definition.version,
             execution_kind=resolved_kind,
             owner_id=owner_id,
-            subject_id=subject_id,
+            subject_id=normalized_subject_id,
             memory_context=memory_context,
             thread_id=thread_id,
             parent_task_id=parent_task_id,
@@ -2208,7 +2394,8 @@ class EvaluationContext(BaseModel):
 
     task: TaskInstance
     # 根任务冻结的主体记忆。child 和 WORKFLOW_RUN 自身不复制该字段，由 Engine 在执行
-    # Evaluator 前通过 root_task_id 读取并投影；没有装配目录或尚未绑定主体时为 None。
+    # Evaluator 前通过 root_task_id 读取并投影；没有装配目录或该任务本来不需要主体时为
+    # None。需要主体的 Workflow 在 Task 创建前已经完成绑定，不存在节点执行中后绑定。
     memory_context: TaskMemoryContext | None
     step: WorkflowStep | None = None
     loop: LoopExecution
@@ -2247,12 +2434,6 @@ class SkillExecutionResult(BaseModel):
 
     # Handler 内部若自行调用模型，应通过该字段显式报告用量；框架看不到的调用不会猜测。
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
-    # 直接、只读 Handler 在确认一个真实业务主体后，可以请求 Engine 把根任务绑定到该
-    # 主体并自动采集全部记忆。它放在共同基类中，是因为 Handler 可能已经确认主体，
-    # 但仍需用 SkillNeedsInput 补充其它业务事实；主体绑定不应被迫等到 Candidate 完成。
-    # Engine 会限制只能由 StepAgentMode.DISABLED 的 NONE/READ Skill 使用，并拒绝 child
-    # 或改绑已有主体。
-    bind_subject_id: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def reject_direct_base_instance(self) -> SkillExecutionResult:

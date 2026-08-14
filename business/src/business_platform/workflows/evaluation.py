@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import re
+import traceback
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -30,10 +32,12 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from business_platform.observability.json_logging import exception_diagnostic, json_log
 from business_platform.workflows.models import (
     EvaluationContext,
     EvaluationIssue,
     EvaluationOutcome,
+    EvaluationRubric,
     EvaluationVerdict,
     EvaluatorDefinition,
     EvaluatorRef,
@@ -41,6 +45,9 @@ from business_platform.workflows.models import (
     ExternalEvaluationRequest,
     ReviewRequest,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 # 业务 Rule、Human Prompt 和 External Request Builder 都可以使用同步或异步写法。
@@ -85,6 +92,34 @@ class AIEvaluatorInvocationError(RuntimeError):
     def __init__(self, message: str, *, usage: ExecutionUsage) -> None:
         super().__init__(message)
         self.usage = usage
+
+
+def _ai_protocol_error_fingerprint(error: Exception) -> str:
+    """为 AI 评价协议错误生成稳定、可比较的语义身份。"""
+
+    if isinstance(error, ValidationError):
+        signature: dict[str, Any] = {
+            "type": "validation_error",
+            "errors": [
+                {
+                    "path": [str(part) for part in item.get("loc", ())],
+                    "code": item.get("type"),
+                }
+                for item in error.errors(
+                    include_url=False,
+                    include_context=False,
+                    include_input=False,
+                )
+            ],
+        }
+    else:
+        # 零 Tool、多 Tool、错误 Tool 名等普通协议错误没有字段 loc，类型和稳定错误文字
+        # 就是区分它们所需的最小信息；被拒绝的完整响应仍只进入诊断日志。
+        signature = {
+            "type": type(error).__name__,
+            "message": str(error),
+        }
+    return sha256(_canonical_json(signature).encode("utf-8")).hexdigest()
 
 
 class CompositeEvaluatorExecutionError(RuntimeError):
@@ -165,26 +200,60 @@ class EvaluationDispatch:
             raise ValueError("evaluation dispatch next_cursor must not be negative")
 
 
+class _AIEvaluationScore(BaseModel):
+    """AI 对一个明确评价维度给出的 0～1 归一化分数。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    rubric: str = Field(
+        min_length=1,
+        pattern=r"^[a-zA-Z][a-zA-Z0-9_.-]*$",
+        description="稳定的评价维度名称，例如 completeness 或 safety。",
+    )
+    value: float = Field(ge=0, le=1)
+    explanation: str = Field(
+        min_length=1,
+        description="说明该分数对应 Candidate 的哪些具体证据。",
+    )
+
+
 class _AIEvaluationToolResult(BaseModel):
     """AI 唯一可提交的结构化评价参数。
 
-    该 Model 刻意不包含 ``evaluation_id``、Evaluator 身份、模型名称、Prompt 版本和
-    usage。这些都是服务端已经知道的审计事实，不能让模型自行填写。``AIEvaluator`` 在
-    Tool 参数通过校验后再把可信字段写进 ``EvaluationOutcome``。如果直接把完整
-    ``EvaluationOutcome`` 暴露成 Tool，模型就可能伪造来源或把旧 Candidate 的结论冒充
-    成当前结果。
+    该 Model 刻意不包含 ``evaluation_id``、``candidate_revision``、Evaluator 身份、
+    模型名称、Prompt 版本、``progress_signature`` 和 usage。这些都是服务端已经知道或
+    能确定性计算的事实，不能让模型自行填写。``AIEvaluator`` 在 Tool 参数通过校验后再
+    把可信字段写进 ``EvaluationOutcome``。如果直接把完整 ``EvaluationOutcome`` 暴露
+    成 Tool，模型就可能伪造来源或把旧 Candidate 的结论冒充成当前结果。
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    candidate_revision: int = Field(ge=1)
-    verdict: EvaluationVerdict
-    reason: str = Field(min_length=1)
-    instructions: str = ""
-    issues: tuple[EvaluationIssue, ...] = ()
-    scores: dict[str, float] = Field(default_factory=dict)
-    confidence: float | None = Field(default=None, ge=0, le=1)
-    progress_signature: str | None = None
+    verdict: EvaluationVerdict = Field(
+        description="accept、iterate、needs_human 或 fail 四选一。"
+    )
+    evaluation_reason: str = Field(
+        min_length=1,
+        description="说明该结论直接对应 Candidate 中的哪些证据。",
+    )
+    next_iteration_instructions: str = Field(
+        default="",
+        description="仅在需要改进时说明下一轮具体保留什么、修改什么。",
+    )
+    issues: tuple[EvaluationIssue, ...] = Field(
+        default=(),
+        description="逐项列出 Candidate 的具体问题；没有问题时保持空数组。",
+    )
+    scores: tuple[_AIEvaluationScore, ...] = Field(
+        default=(),
+        description="可选的结构化评价分数；不得用任意对象代替。",
+    )
+    confidence: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="对本次评价结论的置信度；未知时省略。",
+    )
 
     @model_validator(mode="after")
     def validate_iteration_guidance(self) -> _AIEvaluationToolResult:
@@ -192,10 +261,13 @@ class _AIEvaluationToolResult(BaseModel):
 
         if (
             self.verdict is EvaluationVerdict.ITERATE
-            and not self.instructions.strip()
+            and not self.next_iteration_instructions.strip()
             and not self.issues
         ):
             raise ValueError("iterate evaluation requires instructions or issues")
+        rubrics = [score.rubric for score in self.scores]
+        if len(rubrics) != len(set(rubrics)):
+            raise ValueError("ai evaluation scores must not repeat rubric")
         return self
 
 
@@ -204,7 +276,7 @@ class AIEvaluator:
 
     ``AIEvaluator`` 只把当前 Candidate、明确输入、依赖输出和上一轮反馈交给模型。模型
     每次响应必须且只能调用当前评价 Tool；普通文本、零个或多个 Tool Call、错误 Tool
-    名称、无效参数和过期 ``candidate_revision`` 都会失败。AI 可以直接返回 ``ACCEPT``，
+    名称或无效参数都会失败。AI 可以直接返回 ``ACCEPT``，
     但它不能调用 Producer Skill，也不能修改 Loop 状态。
 
     ``max_protocol_attempts`` 只允许模型修复结构化协议，不会重新执行 Producer，也不
@@ -225,8 +297,9 @@ class AIEvaluator:
         """调用 AI，并将唯一合法 Tool 参数转换成可信 ``EvaluationOutcome``。"""
 
         tool_name = self._tool_name()
+        tool_schema = self._tool_schema(tool_name)
         bound_model = self._model.bind_tools(
-            [self._tool_schema(tool_name)],
+            [tool_schema],
             tool_choice=tool_name,
             parallel_tool_calls=False,
         )
@@ -237,10 +310,36 @@ class AIEvaluator:
         attempt_messages = list(base_messages)
         usages: list[ExecutionUsage] = []
         last_error: Exception | None = None
+        last_error_fingerprint: str | None = None
+        consecutive_error_count = 0
         for protocol_attempt in range(1, self._definition.max_protocol_attempts + 1):
             try:
                 response = await bound_model.ainvoke(attempt_messages)
             except Exception as exc:
+                # 这是仍掌握完整 Candidate、消息和实际 Tool Schema 的最近 Provider
+                # 边界。异常若只交给 Engine，外层无法判断是网络、Provider 参数拒绝，
+                # 还是修正历史协议错误，因此无论第几次尝试都在这里保留完整现场。
+                logger.error(
+                    json_log(
+                        "ai_evaluator_model_request_failed",
+                        task_id=context.task.id,
+                        loop_id=context.loop.loop_id,
+                        step_id=(
+                            context.step.id if context.step is not None else None
+                        ),
+                        evaluator=self._definition.ref.model_dump(mode="json"),
+                        protocol_attempt=protocol_attempt,
+                        model_messages=[
+                            message.model_dump(mode="python")
+                            if hasattr(message, "model_dump")
+                            else {"type": type(message).__name__, "repr": repr(message)}
+                            for message in attempt_messages
+                        ],
+                        request_payload=self._request_payload(context),
+                        bound_tool_schema=tool_schema,
+                        exception=exception_diagnostic(exc),
+                    )
+                )
                 if not usages:
                     # 没有任何完整响应时不存在可验证的用量，保留 Provider 原始异常。
                     raise
@@ -257,21 +356,45 @@ class AIEvaluator:
                 decision = self._decision_from_response(
                     response=response,
                     expected_tool_name=tool_name,
-                    candidate_revision=context.candidate_revision,
+                    evaluation_rubrics=self._definition.evaluation_rubrics,
                 )
             except (TypeError, ValueError, ValidationError) as exc:
                 last_error = exc
-                if protocol_attempt >= self._definition.max_protocol_attempts:
+                error_fingerprint = _ai_protocol_error_fingerprint(exc)
+                if last_error_fingerprint == error_fingerprint:
+                    consecutive_error_count += 1
+                else:
+                    consecutive_error_count = 1
+                last_error_fingerprint = error_fingerprint
+                will_retry = (
+                    protocol_attempt < self._definition.max_protocol_attempts
+                    and consecutive_error_count < 3
+                )
+                self._log_protocol_rejection(
+                    context=context,
+                    protocol_attempt=protocol_attempt,
+                    maximum_attempts=self._definition.max_protocol_attempts,
+                    model_messages=attempt_messages,
+                    response=response,
+                    tool_schema=tool_schema,
+                    error=exc,
+                    error_fingerprint=error_fingerprint,
+                    consecutive_error_count=consecutive_error_count,
+                    will_retry=will_retry,
+                )
+                if not will_retry:
                     break
-                # 修复消息只说明服务端拒绝的协议原因，不回放 Provider 的原始 arguments，
-                # 避免把可能包含完整 Candidate 的无效响应再次复制进模型上下文。
+                # 被拒绝的 AIMessage 不进入消息历史。普通 HumanMessage 只把它标记为
+                # rejected input 并给出具体修改动作，因此既不会产生悬空 Tool Call，
+                # 也不会只返回一句难以操作的 Pydantic 摘要。
                 attempt_messages = [
                     *base_messages,
-                    HumanMessage(
-                        content=(
-                            "上一条响应没有通过结构化评价协议。请仍然只调用指定 Tool，"
-                            f"并修正以下问题：{type(exc).__name__}: {exc}"
-                        )
+                    self._repair_message(
+                        expected_tool_name=tool_name,
+                        response=response,
+                        error=exc,
+                        evaluation_rubrics=self._definition.evaluation_rubrics,
+                        consecutive_error_count=consecutive_error_count,
                     ),
                 ]
                 continue
@@ -279,12 +402,16 @@ class AIEvaluator:
                 evaluation_id=context.evaluation_id,
                 evaluator=self._definition.ref,
                 verdict=decision.verdict,
-                reason=decision.reason,
-                instructions=decision.instructions,
+                reason=decision.evaluation_reason,
+                instructions=decision.next_iteration_instructions,
                 issues=decision.issues,
-                scores=decision.scores,
+                scores={score.rubric: score.value for score in decision.scores},
                 confidence=decision.confidence,
-                progress_signature=decision.progress_signature,
+                # 进展签名是当前 Candidate 的确定性身份，不是模型应自由填写的评价字段。
+                # 相同 Candidate 得到相同摘要，任何内容变化都会产生新摘要。
+                progress_signature=sha256(
+                    _canonical_json(context.candidate).encode("utf-8")
+                ).hexdigest(),
                 candidate_revision=context.candidate_revision,
                 model_name=self._definition.model_name,
                 prompt_version=self._definition.prompt_version,
@@ -295,7 +422,8 @@ class AIEvaluator:
             (
                 f"ai evaluator {self._definition.name}@{self._definition.version} "
                 "failed structured protocol after "
-                f"{self._definition.max_protocol_attempts} attempt(s): {last_error}"
+                f"{len(usages)} attempt(s); consecutive equivalent errors="
+                f"{consecutive_error_count}: {last_error}"
             ),
             usage=sum_execution_usages(usages),
         ) from last_error
@@ -309,7 +437,8 @@ class AIEvaluator:
                 self._definition.system_prompt.strip(),
                 (
                     "你只负责评价本次提供的 Candidate。必须且只能调用指定的一个评价 "
-                    "Tool；不得输出普通文本，不得改变 candidate_revision，不得选择工作流"
+                    "Tool；不得输出普通文本，不得填写任何 task/loop/revision 身份字段，"
+                    "不得选择工作流"
                     "跳转目标，也不得调用 Producer 或其它工具。可以直接返回 accept；若"
                     "返回 iterate，必须给出 instructions 或至少一项 issues。"
                 ),
@@ -320,14 +449,11 @@ class AIEvaluator:
         """生成 AI 本轮唯一权威的 Candidate 快照。"""
 
         return {
-            "evaluation_id": context.evaluation_id,
-            "evaluator": self._definition.ref.model_dump(mode="json"),
-            "task_id": context.task.id,
-            "loop_id": context.loop.loop_id,
-            "scope": context.loop.scope.value,
-            "step_id": context.step.id if context.step is not None else None,
             "iteration_number": context.loop.current_iteration,
-            "candidate_revision": context.candidate_revision,
+            "evaluation_rubrics": [
+                rubric.model_dump(mode="json")
+                for rubric in self._definition.evaluation_rubrics
+            ],
             "candidate": context.candidate,
             "iteration_feedback": (
                 context.iteration_feedback.model_dump(mode="json")
@@ -343,7 +469,7 @@ class AIEvaluator:
         *,
         response: Any,
         expected_tool_name: str,
-        candidate_revision: int,
+        evaluation_rubrics: tuple[EvaluationRubric, ...],
     ) -> _AIEvaluationToolResult:
         """拒绝自由文本、多 Tool Call 和过期 Candidate，再运行 Pydantic 校验。"""
 
@@ -373,11 +499,206 @@ class AIEvaluator:
         if not isinstance(arguments, dict):
             raise TypeError("ai evaluator tool arguments must be an object")
         decision = _AIEvaluationToolResult.model_validate(arguments)
-        if decision.candidate_revision != candidate_revision:
+        allowed_rubrics = {item.id for item in evaluation_rubrics}
+        returned_rubrics = {item.rubric for item in decision.scores}
+        unknown_rubrics = returned_rubrics - allowed_rubrics
+        if unknown_rubrics:
             raise ValueError(
-                "ai evaluator candidate_revision does not match the current candidate"
+                "ai evaluator returned undeclared score rubrics: "
+                f"{sorted(unknown_rubrics)}; allowed={sorted(allowed_rubrics)}"
+            )
+        missing_required = {
+            item.id for item in evaluation_rubrics if item.required
+        } - returned_rubrics
+        if missing_required:
+            raise ValueError(
+                "ai evaluator omitted required score rubrics: "
+                f"{sorted(missing_required)}"
             )
         return decision
+
+    def _log_protocol_rejection(
+        self,
+        *,
+        context: EvaluationContext,
+        protocol_attempt: int,
+        maximum_attempts: int,
+        model_messages: list[Any],
+        response: Any,
+        tool_schema: dict[str, Any],
+        error: Exception,
+        error_fingerprint: str,
+        consecutive_error_count: int,
+        will_retry: bool,
+    ) -> None:
+        """以一个完整 JSON 对象记录 AI 评价 Tool 的失败现场。
+
+        评价发生在 Producer Candidate 已经形成之后，错误可能来自损坏 JSON、错误 Tool
+        名、嵌套 issue/score 结构或业务 Validator。若只记录异常短句，开发者无法判断
+        是 Prompt、Schema、Provider 适配器还是模型生成导致。本日志因此保留完整输入
+        消息、完整模型响应、实际 Tool Schema、原始异常和堆栈；它会包含业务数据，
+        应由部署方限制日志访问和保存周期。
+        """
+
+        logger.warning(
+            json_log(
+                "ai_evaluator_tool_protocol_rejected",
+                task_id=context.task.id,
+                loop_id=context.loop.loop_id,
+                step_id=context.step.id if context.step is not None else None,
+                candidate_revision=context.candidate_revision,
+                evaluator=self._definition.ref.model_dump(mode="json"),
+                protocol_attempt=protocol_attempt,
+                maximum_protocol_attempts=maximum_attempts,
+                will_retry=will_retry,
+                error_fingerprint=error_fingerprint,
+                consecutive_equivalent_errors=consecutive_error_count,
+                model_messages=[
+                    message.model_dump(mode="python")
+                    if hasattr(message, "model_dump")
+                    else {"type": type(message).__name__, "repr": repr(message)}
+                    for message in model_messages
+                ],
+                model_response=(
+                    response.model_dump(mode="python")
+                    if hasattr(response, "model_dump")
+                    else {"type": type(response).__name__, "repr": repr(response)}
+                ),
+                bound_tool_schema=tool_schema,
+                error={
+                    "type": type(error).__name__,
+                    "message": str(error),
+                    "pydantic_details": (
+                        error.errors(
+                            include_url=False,
+                            include_context=True,
+                            include_input=True,
+                        )
+                        if isinstance(error, ValidationError)
+                        else None
+                    ),
+                    "traceback": "".join(traceback.format_exception(error)),
+                },
+            )
+        )
+
+    @staticmethod
+    def _repair_message(
+        *,
+        expected_tool_name: str,
+        response: Any,
+        error: Exception,
+        evaluation_rubrics: tuple[EvaluationRubric, ...],
+        consecutive_error_count: int,
+    ) -> HumanMessage:
+        """给下一次 AI 评价尝试返回可执行的修正说明和原始拒绝数据。"""
+
+        tool_calls = tuple(getattr(response, "tool_calls", ()) or ())
+        invalid_tool_calls = tuple(
+            getattr(response, "invalid_tool_calls", ()) or ()
+        )
+        pydantic_details = (
+            [
+                {
+                    "field_path": ".".join(str(part) for part in item.get("loc", ()))
+                    or "$",
+                    "error_code": item.get("type"),
+                    "message": item.get("msg"),
+                    "rejected_input": item.get("input"),
+                    "context": item.get("ctx"),
+                    "correction": (
+                        "删除该字段。"
+                        if item.get("type") == "extra_forbidden"
+                        else "按当前评价 Tool Schema 补齐或替换该字段。"
+                    ),
+                }
+                for item in error.errors(
+                    include_url=False,
+                    include_context=True,
+                    include_input=True,
+                )
+            ]
+            if isinstance(error, ValidationError)
+            else []
+        )
+        return HumanMessage(
+            content=_canonical_json(
+                {
+                    "instruction": (
+                        "上一条评价 Tool Call 已被拒绝，任何评价结果都没有生效。"
+                        "请只调用 expected_tool_name，并重新提交一份完整参数。"
+                        + (
+                            " 你已经连续提交相同的结构错误；不要只改写说明文字，必须"
+                            "按 validation_error.details[*].correction 逐项修改。"
+                            if consecutive_error_count >= 2
+                            else ""
+                        )
+                    ),
+                    "expected_tool_name": expected_tool_name,
+                    "repeated_error": {
+                        "consecutive_count": consecutive_error_count,
+                        "stops_at": 3,
+                    },
+                    "allowed_rubrics": [
+                        rubric.model_dump(mode="json")
+                        for rubric in evaluation_rubrics
+                    ],
+                    "validation_error": {
+                        "type": type(error).__name__,
+                        "message": str(error),
+                        "details": pydantic_details,
+                    },
+                    "rejected_tool_calls": [
+                        dict(call) if isinstance(call, Mapping) else repr(call)
+                        for call in tool_calls
+                    ],
+                    "rejected_invalid_tool_calls": [
+                        dict(call) if isinstance(call, Mapping) else repr(call)
+                        for call in invalid_tool_calls
+                    ],
+                    "allowed_top_level_fields": [
+                        "verdict",
+                        "evaluation_reason",
+                        "next_iteration_instructions",
+                        "issues",
+                        "scores",
+                        "confidence",
+                    ],
+                    "repair_actions": [
+                        "删除 task_id、loop_id、candidate_revision、progress_signature 等系统字段。",
+                        "每个 scores 元素只保留 rubric、value、explanation；rubric 必须来自 allowed_rubrics。",
+                        "verdict=iterate 时填写 next_iteration_instructions 或至少一项 issues。",
+                        "根据每条 details.correction 修正后重新提交完整对象。",
+                    ],
+                    "minimal_example": {
+                        "verdict": "iterate",
+                        "evaluation_reason": "候选缺少关键说明",
+                        "next_iteration_instructions": "补充缺少的说明并保持其它内容不变",
+                        "issues": [
+                            {
+                                "code": "missing_explanation",
+                                "message": "关键结论缺少依据",
+                                "path": "/summary",
+                                "severity": "error",
+                                "suggestion": "补充可核对的依据",
+                            }
+                        ],
+                        "scores": [
+                            {
+                                "rubric": (
+                                    evaluation_rubrics[0].id
+                                    if evaluation_rubrics
+                                    else "declared_rubric"
+                                ),
+                                "value": 0.6,
+                                "explanation": "主体内容存在，但缺少一项依据",
+                            }
+                        ],
+                        "confidence": 0.9,
+                    },
+                }
+            )
+        )
 
     def _tool_name(self) -> str:
         """把版本化 Evaluator 键转换成 Provider 可接受的稳定 Tool 名称。"""
@@ -389,13 +710,32 @@ class AIEvaluator:
     def _tool_schema(self, tool_name: str) -> dict[str, Any]:
         """从唯一 Pydantic 契约生成评价 Tool，避免再维护一份手写字段表。"""
 
+        parameters = _AIEvaluationToolResult.model_json_schema()
+        definitions = parameters.get("$defs", {})
+        score_schema = None
+        if isinstance(definitions, dict):
+            score_schema = definitions.get("_AIEvaluationScore") or definitions.get(
+                "AIEvaluationScore"
+            )
+        if isinstance(score_schema, dict):
+            score_properties = score_schema.get("properties")
+            if isinstance(score_properties, dict):
+                rubric_schema = score_properties.get("rubric")
+                if isinstance(rubric_schema, dict):
+                    rubric_schema["enum"] = [
+                        rubric.id for rubric in self._definition.evaluation_rubrics
+                    ]
+                    rubric_schema["description"] = (
+                        "必须选择 evaluation_rubrics 中声明的稳定维度 ID。"
+                    )
+
         return {
             "type": "function",
             "function": {
                 "name": tool_name,
                 "description": self._definition.description
                 or "提交对当前 Candidate 的结构化质量评价。",
-                "parameters": _AIEvaluationToolResult.model_json_schema(),
+                "parameters": parameters,
             },
         }
 

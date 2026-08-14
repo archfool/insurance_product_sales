@@ -231,7 +231,8 @@ def node(
     description: str = "",  # 当前节点任务说明；编译为 WorkflowStep.description，进入执行请求的 active_step 上下文，不进入 Tool schema。
     allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可设为 True；模型必须通过唯一 Tool 显式返回 SKIP。
     agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
-    convergence: ConvergencePolicy | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Router。
+    convergence: ConvergencePolicy
+    | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Router。
 ) -> PipelineNode:
     """创建一个带稳定 ID 的显式流水线节点。
 
@@ -269,14 +270,17 @@ class WorkflowPipeline:
         workflow_namespace: str,  # Workflow 定义所在的注册命名空间。
         version: str = "1",  # 工作流定义的精确版本号。
         description: str = "",  # 任务总体说明；仅编译为 TaskDefinition.description，不自动进入 Agent system prompt 或 Tool schema。
+        requires_subject: bool = False,  # 是否要求所有 TaskInstance 在创建时已经具有公共 subject_id；不代表必须存在某种领域文档。
         agent: WorkflowAgentDefinition,  # 执行该工作流的 Agent 配置。
         input_model: type[
             BaseModel
         ],  # 工作流输入的 Pydantic Model；同时服务于根任务、交互补丁和 subworkflow handoff。
-        convergence: ConvergencePolicy | None = None,  # 可选 Workflow Convergence；由 WorkflowSupervisor 管理独立 Run。
+        convergence: ConvergencePolicy
+        | None = None,  # 可选 Workflow Convergence；由 WorkflowSupervisor 管理独立 Run。
         result_step_id: str | None = None,  # Workflow Convergence 的唯一正式结果节点。
         result_model: type[BaseModel] | None = None,  # 正式结果的 Pydantic 校验契约。
-        loop_budget: LoopBudget | None = None,  # 根任务整棵嵌套 Loop 的共享预算；None 使用 LoopBudget 默认值。
+        loop_budget: LoopBudget
+        | None = None,  # 根任务整棵嵌套 Loop 的共享预算；None 使用 LoopBudget 默认值。
     ) -> None:
         """初始化一个尚未编译的工作流 DAG 构建器。
 
@@ -298,6 +302,9 @@ class WorkflowPipeline:
         self._name = name
         self._version = version
         self._description = description
+        # Builder 必须把主体要求编译进 ``TaskDefinition``。如果只在某个 Service 的
+        # 启动代码里临时检查，Subworkflow 或内部调用仍可能绕过约束并创建无主体任务。
+        self._requires_subject = requires_subject
         # Agent 配置与 DAG 一起编译进 TaskDefinition。这样恢复历史任务时仍能解析到
         # 相同版本的 Prompt 契约和 Tool scope，而不是读取进程级可变默认值。
         self._agent = agent
@@ -319,7 +326,8 @@ class WorkflowPipeline:
         description: str = "",  # 当前步骤任务说明；编译为 WorkflowStep.description，执行时进入 active_step 上下文，不影响 Tool 绑定或 Skill 选择。
         allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可开启；通过 Tool 显式返回 SKIP。
         agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
-        convergence: ConvergencePolicy | None = None,  # 可选 Node Convergence；Candidate 接受前不会解锁下游。
+        convergence: ConvergencePolicy
+        | None = None,  # 可选 Node Convergence；Candidate 接受前不会解锁下游。
     ) -> Self:
         """追加一个单节点阶段，可依赖已声明的节点或阶段。
 
@@ -358,7 +366,8 @@ class WorkflowPipeline:
         definition_version: str = "1",  # 被调用子工作流定义的精确版本号。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # 子工作流节点说明；编译为 WorkflowStep.description，进入父 Agent 的 handoff 准备上下文，不进入子任务的 Tool schema。
-        convergence: ConvergencePolicy | None = None,  # 对 child 的正式结果做父级 Node Convergence；ITERATE 时创建新 child。
+        convergence: ConvergencePolicy
+        | None = None,  # 对 child 的正式结果做父级 Node Convergence；ITERATE 时创建新 child。
     ) -> Self:
         """追加一个调用并等待独立子工作流的步骤。
 
@@ -393,7 +402,8 @@ class WorkflowPipeline:
         prompt: str = "请选择下一步处理方式",  # 请求用户选择时展示的提示文案。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # Router 节点说明；编译为 WorkflowStep.description，进入 Router 建议/选择的 active_step 上下文，不描述候选 Skill Tool。
-        convergence: ConvergencePolicy | None = None,  # 对已选定分支的 Candidate 做 Node Convergence；后续轮次不重新选择。
+        convergence: ConvergencePolicy
+        | None = None,  # 对已选定分支的 Candidate 做 Node Convergence；后续轮次不重新选择。
     ) -> Self:
         """追加一个由规则、LLM 建议和用户选择共同决定目标的受控步骤。
 
@@ -495,7 +505,8 @@ class WorkflowPipeline:
         | None = None,  # 从源项生成稳定步骤 ID 的可选函数。
         description: Callable[[FanOutItem], str]
         | None = None,  # 为每个展开节点生成任务说明；各值编译为 WorkflowStep.description，进入相应 active_step 上下文，不进入 Tool schema。
-        convergence: ConvergencePolicy | None = None,  # 本次展开的全部 Node 共享同一份 ConvergencePolicy。
+        convergence: ConvergencePolicy
+        | None = None,  # 本次展开的全部 Node 共享同一份 ConvergencePolicy。
     ) -> Self:
         """为固定集合展开同一阶段的并行节点。
 
@@ -545,6 +556,7 @@ class WorkflowPipeline:
             name=self._name,
             version=self._version,
             description=self._description,
+            requires_subject=self._requires_subject,
             agent=self._agent,
             input_model=self._input_model,
             steps=tuple(self._steps),
@@ -690,14 +702,17 @@ def workflow(
     workflow_namespace: str,  # Workflow 定义所在的注册命名空间。
     version: str = "1",  # 工作流定义的精确版本号。
     description: str = "",  # 任务总体说明；仅编译为 TaskDefinition.description，不自动进入 Agent system prompt 或 Tool schema。
+    requires_subject: bool = False,  # 是否要求任务在创建时具有公共 subject_id；领域文档存在性仍由具体服务检查。
     agent: WorkflowAgentDefinition,  # 执行该工作流的 Agent 配置。
     input_model: type[
         BaseModel
     ],  # 工作流输入的 Pydantic Model；定义会保留类并在运行时校验。
-    convergence: ConvergencePolicy | None = None,  # 可选 Workflow Convergence；非空时必须同时声明 result_step_id/result_model。
+    convergence: ConvergencePolicy
+    | None = None,  # 可选 Workflow Convergence；非空时必须同时声明 result_step_id/result_model。
     result_step_id: str | None = None,  # 唯一正式结果来源，必须是终点 Node。
     result_model: type[BaseModel] | None = None,  # 正式结果的 Pydantic Model。
-    loop_budget: LoopBudget | None = None,  # 根任务共享 Loop 预算；None 使用默认 64 iteration 上限。
+    loop_budget: LoopBudget
+    | None = None,  # 根任务共享 Loop 预算；None 使用默认 64 iteration 上限。
 ) -> WorkflowPipeline:
     """创建声明式工作流流水线的便捷入口。
 
@@ -718,6 +733,7 @@ def workflow(
         workflow_namespace=workflow_namespace,
         version=version,
         description=description,
+        requires_subject=requires_subject,
         agent=agent,
         input_model=input_model,
         convergence=convergence,

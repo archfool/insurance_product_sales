@@ -214,6 +214,23 @@ the fixed `debug-thread-001` conversation context only until that Python
 process exits. Installed Gateway extensions are initialized with their
 embedded lifecycle, so domain tools work without changing this command.
 
+**Insurance plan multi-turn live test** (from the backend directory):
+
+```bash
+RUN_INSURANCE_PLAN_CONVERSATION_LIVE=1 \
+  PYTHONPATH=. .venv/bin/python -m pytest \
+  ../business/tests/test_insurance_plan_conversation_live.py -vv -s
+```
+
+This opt-in test uses the same real-model Lead Agent, `Runtime`,
+`InMemorySaver`, MCP initialization, and embedded Gateway-extension lifecycle
+as `debug.py`. It drives the tutorial, customer-profile, and insurance-plan
+services in one thread until the coverage-allocation Review. Per-turn evidence
+is printed to the terminal and written under `.deer-flow/live-tests/`, which is
+gitignored. It also reuses `debug.py`'s logging setup and always appends runtime
+logs to `backend/debug.log`. The test is skipped unless the explicit environment
+switch is set, and it never runs in CI.
+
 **Terminal Workbench (TUI)** — a terminal-native UI over the embedded harness,
 no services required:
 

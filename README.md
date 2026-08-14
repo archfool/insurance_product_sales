@@ -741,15 +741,21 @@ Convergence，产品/保费 Review 使用 Workflow Convergence；每次修改创
 方案推荐未指定专用模型时继承 `config.yaml` 模型列表中的首项，不要求存在名为
 `default` 的模型别名。
 
-对话中的方案推荐入口是 `insurance_plan_recommendation` Tool。该 Tool 必须登记在当前
-进程实际读取的 `config.yaml` 中，仅在 `config.example.yaml` 保留模板条目不会让已经创建的
-Lead Agent 自动获得该能力；修改工具配置后应重启 Agent。用户明确要求制定保险方案时，
-Lead Agent 通过 `start` 创建受控任务，并在后续轮次保留真实 `task_id`、
-`interaction_id` 和 `candidate_revision`。任务停在档案、保额或保费 Review 时，Agent
-必须展示当前待答内容并等待用户选择 accept、带具体意见的 revise 或 reject，不能用
-一次性普通文本方案替代 Workflow，也不能替用户自动确认。
+对话中的方案推荐入口是 `insurance_plan_service` Tool，客户档案入口是
+`insurance_customer_profile_service` Tool。两者都必须登记在当前进程实际读取的
+`config.yaml` 中；仅在 `config.example.yaml` 保留模板条目不会让已经创建的 Lead Agent
+自动获得能力，修改工具配置后应重启 Agent。Lead Agent 只判断进入哪个垂直服务并传入
+用户原话，具体文档操作或 Workflow action 由该服务独占的 `ServiceAgent` 选择。
+`ServiceInvocation`、Capability、`task_id`、`interaction_id` 和 `candidate_revision` 不再是
+Lead Tool 参数。同一服务可重复运行并同时保留多位客户的实例，切换焦点不会结束其它实例。
+任务停在档案、保额或保费 Review 时，Agent 必须展示当前待答内容并等待用户选择 accept、
+带具体意见的 revise 或 reject，不能用一次性普通文本方案替代 Workflow，也不能替用户
+自动确认。保险方案服务的实例和 Run 目标由持久化状态确定，不再由 ServiceAgent 填写；
+服务一旦返回待答交互，DeerFlow 会直接展示该问题并结束当前对话轮次，不会让 Lead Agent
+拿同一句用户原话再次启动或推进方案。
 
-为避免完整任务快照中的客户档案、步骤输出和历史交互挤出模型上下文，方案推荐 Tool 在
+为避免完整任务快照中的客户档案、步骤输出和历史交互挤出模型上下文，方案服务的 Primary
+Capability 在
 `waiting_input`、`waiting_confirmation`、`waiting_review` 和 `waiting_selection` 状态只返回
 当前 `pending_interactions` 的最小投影，并把真实 `task_id`、`interaction_id` 以及 Review 的
 `candidate_revision` 放在长 prompt 之前。`interactions` 与 `focused_interactions` 查询采用

@@ -9,10 +9,12 @@ Run 及其 child。
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from copy import deepcopy
 from typing import Any
 
+from business_platform.observability.json_logging import exception_diagnostic, json_log
 from business_platform.workflows.control import TaskStateController
 from business_platform.workflows.errors import WorkflowStateError
 from business_platform.workflows.models import (
@@ -24,11 +26,14 @@ from business_platform.workflows.models import (
     TaskExecutionKind,
     TaskInstance,
     TaskStatus,
+    WorkflowFailure,
     WorkflowStep,
     utc_now,
 )
 from business_platform.workflows.registry import DefinitionRegistry
 from business_platform.workflows.repository import TaskRepository
+
+logger = logging.getLogger(__name__)
 
 
 _SUBWORKFLOW_PARENT_INPUT_KEY = "__workflow_parent__"
@@ -44,6 +49,159 @@ _TERMINAL_LOOP_STATUSES = frozenset(
         LoopStatus.CANCELLED,
     }
 )
+
+
+def _log_missing_child_failure(
+    *,
+    parent: TaskInstance,
+    step: WorkflowStep,
+    child_id: str,
+    child: TaskInstance | None,
+) -> WorkflowFailure:
+    """为“child 已坏但没有结构化根因”建立最后一道诊断围栏。
+
+    正常任务树必须复制 child 已有的 ``WorkflowFailure``。本函数只处理两种不变量已经
+    被破坏的情况：父步骤引用的 child 根本不存在，或者 child 已经终态失败却仍只有
+    ``error: str``。如果继续传播 ``None``，Service 和 Lead Agent 又会退化成无法排查的
+    `capability_reported_failed_status`。
+
+    child 存在时，失败身份归属于 child Task，步骤字段保持为空；child 不存在时，只能把
+    断裂的父 ``SUBWORKFLOW`` Step 作为最接近现场。完整父子快照写入日志，持久化对象仍
+    只保存体积受控的摘要和同一个 ``failure_id``。
+    """
+
+    if child is None:
+        origin = parent
+        reason_code = "child_task_unavailable"
+        message = f"attached child task is unavailable: {child_id}"
+        failure = WorkflowFailure(
+            stage="child_task_reconciliation",
+            reason_code=reason_code,
+            task_id=origin.id,
+            workflow_namespace=origin.workflow_namespace,
+            workflow_name=origin.task_name,
+            workflow_version=origin.definition_version,
+            step_id=step.id,
+            invoked_step_id=step.id,
+            step_kind=step.kind,
+            agent_mode=step.agent_mode,
+            step_attempt=parent.steps[step.id].attempts,
+            iteration_number=max(
+                1,
+                (
+                    parent.steps[step.id].loop.current_iteration
+                    if parent.steps[step.id].loop is not None
+                    else 1
+                ),
+            ),
+            execution_id=parent.steps[step.id].execution_id,
+            error_type=WorkflowStateError.__name__,
+            message=message,
+        )
+    else:
+        origin = child
+        reason_code = "child_task_terminal_without_detail"
+        message = (
+            f"child task {child.id} ended as {child.status.value} without "
+            f"WorkflowFailure: {child.error or 'child did not provide an error'}"
+        )
+        failure = WorkflowFailure(
+            stage="child_task_terminal_state",
+            reason_code=reason_code,
+            task_id=origin.id,
+            workflow_namespace=origin.workflow_namespace,
+            workflow_name=origin.task_name,
+            workflow_version=origin.definition_version,
+            step_id=None,
+            invoked_step_id=None,
+            step_kind=None,
+            agent_mode=None,
+            step_attempt=0,
+            iteration_number=max(
+                1,
+                origin.workflow_iteration or origin.parent_iteration or 1,
+            ),
+            execution_id=None,
+            error_type=WorkflowStateError.__name__,
+            message=message,
+        )
+    error = WorkflowStateError(message)
+    logger.error(
+        json_log(
+            "workflow_child_failure_without_detail",
+            parent_task_id=parent.id,
+            parent_step_id=step.id,
+            child_task_id=child_id,
+            reason_code=reason_code,
+            failure=failure.model_dump(mode="json"),
+            exception=exception_diagnostic(error),
+            parent_task=parent.model_dump(mode="json"),
+            child_task=(child.model_dump(mode="json") if child is not None else None),
+        )
+    )
+    return failure
+
+
+def _log_terminal_task_without_failure(
+    *,
+    task: TaskInstance,
+    failed_step: WorkflowStep | None,
+) -> WorkflowFailure:
+    """为遗漏 ``WorkflowFailure`` 的终态任务建立统一兜底根因。
+
+    正常失败必须在最初的 Engine 分支中记录真实异常、完整现场和结构化根因；本函数不是
+    那些分支的替代品。它只在 ``fail_and_cancel_descendants()`` 即将提交一个
+    ``TaskStatus.FAILED`` 任务、却发现 ``TaskInstance.failure`` 仍为空时触发。这说明某个
+    新增或遗漏的失败分支违反了 Workflow 层不变量。若不在这里封口，Service Runtime
+    最终只能报告 ``capability_reported_failed_status``，开发者也无法从日志判断究竟是
+    哪个 Task 或 Step 丢失了失败信息。
+
+    如果可以从冻结的 ``TaskDefinition`` 找到一个失败 Step，就把该真实 Step 作为位置；
+    否则记录任务级失败。日志保存完整任务快照，持久化对象使用稳定的
+    ``workflow_terminal_failure_detail_missing``，让监控可以主动发现并修复原始漏点。
+    """
+
+    state = task.steps.get(failed_step.id) if failed_step is not None else None
+    message = "workflow reached FAILED status without a structured WorkflowFailure" + (
+        f" at step {failed_step.id}: {state.error or task.error or 'no error text'}"
+        if failed_step is not None and state is not None
+        else f": {task.error or 'no error text'}"
+    )
+    failure = WorkflowFailure(
+        stage="terminal_failure_invariant",
+        reason_code="workflow_terminal_failure_detail_missing",
+        task_id=task.id,
+        workflow_namespace=task.workflow_namespace,
+        workflow_name=task.task_name,
+        workflow_version=task.definition_version,
+        step_id=failed_step.id if failed_step is not None else None,
+        invoked_step_id=failed_step.id if failed_step is not None else None,
+        step_kind=failed_step.kind if failed_step is not None else None,
+        agent_mode=failed_step.agent_mode if failed_step is not None else None,
+        step_attempt=state.attempts if state is not None else 0,
+        iteration_number=max(
+            1,
+            (
+                state.loop.current_iteration
+                if state is not None and state.loop is not None
+                else task.workflow_iteration or 1
+            ),
+        ),
+        execution_id=state.execution_id if state is not None else None,
+        error_type=WorkflowStateError.__name__,
+        message=message,
+    )
+    logger.error(
+        json_log(
+            "workflow_terminal_failure_detail_missing",
+            task_id=task.id,
+            failed_step_id=(failed_step.id if failed_step is not None else None),
+            failure=failure.model_dump(mode="json"),
+            exception=exception_diagnostic(WorkflowStateError(message)),
+            task_snapshot=task.model_dump(mode="json"),
+        )
+    )
+    return failure
 
 
 class TaskTreeOrchestrator:
@@ -151,6 +309,69 @@ class TaskTreeOrchestrator:
         return deepcopy(metadata)
 
     @staticmethod
+    def business_input_snapshot(
+        task: TaskInstance,
+        *,
+        consumer: str = "workflow_runtime",
+    ) -> dict[str, Any]:
+        """返回只包含业务字段的任务输入副本。
+
+        ``TaskInstance.input_data`` 同时保存业务输入和受 Engine 控制的
+        ``__workflow_parent__`` 谱系快照。完整字典必须继续留在 Repository，供任务树恢复、
+        父子身份校验和审计使用；但 ``WorkflowAgent``、Handler、Rule 和 Evaluator 只能看见
+        业务字段。如果把完整字典直接交给领域 Pydantic Model，``extra="forbid"`` 会把
+        框架字段误认为业务错误，正是保险方案定价 Review 中导致
+        ``CoveragePricingWorkflowInput`` 失败的原因。
+
+        这里先调用 ``trusted_parent_metadata`` 验证谱系，再复制并删除唯一的保留字段，
+        绝不修改持久化任务本身。以后增加新的框架保留字段时，必须在本方法集中处理，不能
+        让每个垂直领域分别 ``pop``。投影失败表示任务快照或谱系已经损坏，不能静默返回
+        一个可能缺少安全边界的业务字典；同时记录完整 Task 和原始异常，供开发者排查。
+        """
+
+        try:
+            TaskTreeOrchestrator.trusted_parent_metadata(task)
+            projected = deepcopy(task.input_data)
+            projected.pop(_SUBWORKFLOW_PARENT_INPUT_KEY, None)
+            return projected
+        except Exception as exc:
+            logger.error(
+                json_log(
+                    "workflow_business_input_projection_failed",
+                    consumer=consumer,
+                    task_id=task.id,
+                    workflow_namespace=task.workflow_namespace,
+                    workflow_name=task.task_name,
+                    workflow_version=task.definition_version,
+                    reserved_input_keys=(_SUBWORKFLOW_PARENT_INPUT_KEY,),
+                    full_task_input_data=deepcopy(task.input_data),
+                    task_snapshot=task.model_dump(mode="json"),
+                    exception=exception_diagnostic(exc),
+                )
+            )
+            raise
+
+    @staticmethod
+    def business_task_snapshot(
+        task: TaskInstance,
+        *,
+        consumer: str = "workflow_runtime",
+    ) -> TaskInstance:
+        """构造供业务代码和模型使用的 Task 快照。
+
+        业务上下文仍然需要任务 ID、父任务 ID、步骤状态和版本等只读身份信息，但不应通过
+        ``snapshot.input_data`` 读取框架内部谱系字段。因此本方法只替换深拷贝中的
+        ``input_data``，不会改变原始 Task，也不会删除 Repository 中的完整审计数据。
+        """
+
+        snapshot = task.model_copy(deep=True)
+        snapshot.input_data = TaskTreeOrchestrator.business_input_snapshot(
+            task,
+            consumer=consumer,
+        )
+        return snapshot
+
+    @staticmethod
     def normalize_task_input(
         definition: TaskDefinition,
         input_data: dict[str, Any],
@@ -210,9 +431,9 @@ class TaskTreeOrchestrator:
             ):
                 # Workflow Run 与 Supervisor 同层，只是后者某一 iteration 的执行载体。
                 # 把它放入相同邻接表后，统一 BFS 就能继续找到 Run 创建的普通 child。
-                children_by_parent.setdefault(
-                    candidate.supervisor_task_id, []
-                ).append(candidate)
+                children_by_parent.setdefault(candidate.supervisor_task_id, []).append(
+                    candidate
+                )
         for children in children_by_parent.values():
             children.sort(key=lambda child: (child.depth, child.created_at, child.id))
 
@@ -283,12 +504,21 @@ class TaskTreeOrchestrator:
                     f"task step is absent from its workflow definition: {step_id}"
                 )
             if child is None:
+                fallback_failure = _log_missing_child_failure(
+                    parent=task,
+                    step=step,
+                    child_id=child_id,
+                    child=None,
+                )
                 self._control.cancel_step_interactions(
                     task, state, reason="attached child task is unavailable"
                 )
                 state.status = StepStatus.FAILED
                 state.child_task_status = None
                 state.error = f"attached child task is unavailable: {child_id}"
+                state.failure = fallback_failure
+                if task.failure is None:
+                    task.failure = fallback_failure
                 task.output_data.pop(step_id, None)
                 failed = True
             elif child.status is TaskStatus.COMPLETED:
@@ -304,10 +534,7 @@ class TaskTreeOrchestrator:
                     task, state, reason="child workflow completed"
                 )
                 state.child_task_status = child.status
-                if (
-                    child.execution_kind
-                    is TaskExecutionKind.CONVERGENCE_SUPERVISOR
-                ):
+                if child.execution_kind is TaskExecutionKind.CONVERGENCE_SUPERVISOR:
                     child_output = child.result_data
                 else:
                     child_output = child.output_data
@@ -315,6 +542,7 @@ class TaskTreeOrchestrator:
                 state.input_requests = ()
                 state.confirmation_request = None
                 state.error = None
+                state.failure = None
                 if step.convergence is None:
                     # 普通 Node 的 child 成功就是正式成功，可以立即解锁下游。
                     state.status = StepStatus.COMPLETED
@@ -331,6 +559,22 @@ class TaskTreeOrchestrator:
                 state.status = StepStatus.FAILED
                 state.child_task_status = child.status
                 state.error = f"child task {child_id} ended as {child.status.value}"
+                # child 已经拥有最深层真实失败时，父步骤只复制该快照，不能重新生成
+                # “child failed” 类型的替代错误。这样原始 Workflow、Step、failure_id、
+                # 字段路径和允许值能继续经过所有祖先传播到垂直服务。
+                propagated_failure = (
+                    deepcopy(child.failure)
+                    if child.failure is not None
+                    else _log_missing_child_failure(
+                        parent=task,
+                        step=step,
+                        child_id=child_id,
+                        child=child,
+                    )
+                )
+                state.failure = propagated_failure
+                if task.failure is None:
+                    task.failure = deepcopy(propagated_failure)
                 task.output_data.pop(step_id, None)
                 failed = True
             else:
@@ -403,6 +647,31 @@ class TaskTreeOrchestrator:
         self._control.refresh_summary_status(task)
         if task.status is not TaskStatus.FAILED:
             raise RuntimeError("fail_and_cancel_descendants requires a failed task")
+        if task.failure is None:
+            # 这是所有失败路径离开 Workflow 层之前的最后一道围栏。正常分支应当早已
+            # 写入最初的 WorkflowFailure；走到这里说明某个失败分支只修改了 status/error。
+            # 通过冻结的 TaskDefinition 找真实失败 Step，既不伪造位置，也不让一个
+            # “没有根因的 FAILED”继续传播到 Service Runtime。
+            definition = self._definitions.get(
+                task.workflow_namespace,
+                task.task_name,
+                task.definition_version,
+            )
+            steps_by_id = {step.id: step for step in definition.steps}
+            failed_step = next(
+                (
+                    steps_by_id[step_id]
+                    for step_id, state in task.steps.items()
+                    if state.status is StepStatus.FAILED and step_id in steps_by_id
+                ),
+                None,
+            )
+            task.failure = _log_terminal_task_without_failure(
+                task=task,
+                failed_step=failed_step,
+            )
+            if failed_step is not None:
+                task.steps[failed_step.id].failure = deepcopy(task.failure)
         subtree = await self.managed_subtree(task)
         to_save = [task]
         self._cancel_all_pending_interactions(

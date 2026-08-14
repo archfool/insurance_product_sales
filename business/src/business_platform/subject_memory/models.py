@@ -6,7 +6,7 @@
 
 这里的 ``subject`` 是业务对象（例如一个客户、家庭、设备或项目），而非
 LangGraph thread。一个主体可跨多个会话保留权威资料；线程和任务 ID 仅作为
-修订或候选变更的来源追踪信息。
+修订或草稿变更的来源追踪信息。
 """
 
 from __future__ import annotations
@@ -15,14 +15,14 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 class MemoryUpdateSource(StrEnum):
     """描述变更的可信来源，并决定应用层应走哪条写入路径。
 
     Repository 会按其 ``MemoryWritePolicy`` 默认拒绝 ``MODEL_INFERENCE`` 的直接
-    ``create`` / ``apply_patch``，要求它先进入 ``propose_candidate``。应用层仍须从
+    ``create`` / ``apply_patch``，要求它先进入 Draft。应用层仍须从
     认证上下文决定谁能选择何种来源，并在提交前完成领域 Schema 校验；策略绝不替代
     鉴权或领域事实验证。
     """
@@ -31,14 +31,17 @@ class MemoryUpdateSource(StrEnum):
     USER_EXPLICIT = "user_explicit"
     # 外部权威系统（例如已授权的 CRM/保单系统）返回的数据。
     AUTHORITATIVE_API = "authoritative_api"
-    # LLM 根据上下文得出的推断；当前保险领域服务会先将其暂存为候选变更。
+    # LLM 根据上下文得出的推断；当前保险领域服务会先将其暂存为 Draft。
     MODEL_INFERENCE = "model_inference"
+    # LLM 生成的完整草稿已经原样展示，并由用户通过受控 Confirmation 明确接受。
+    # 它可以直接提交，但审计上不能冒充“用户逐字段明确陈述”。
+    MODEL_INFERENCE_CONFIRMED = "model_inference_confirmed"
     # 由受控系统规则计算出的派生值；调用方仍须负责验证其前提。
     SYSTEM_DERIVED = "system_derived"
 
 
 class MemoryWritePolicy(StrEnum):
-    """控制模型推断是否可以绕过候选审核的 Repository 级策略。
+    """控制模型推断是否可以绕过 Draft 审核的 Repository 级策略。
 
     默认值 ``REQUIRE_MODEL_REVIEW`` 是所有通用 Repository 实现的安全策略。
     ``ALLOW_DIRECT_MODEL_INFERENCE`` 只适合已经有同等审核保障的显式例外，必须在
@@ -49,16 +52,30 @@ class MemoryWritePolicy(StrEnum):
     ALLOW_DIRECT_MODEL_INFERENCE = "allow_direct_model_inference"
 
 
-class CandidateStatus(StrEnum):
-    """模型推断候选项的单向生命周期。
+class SubjectMemoryDraftOperation(StrEnum):
+    """说明草稿最终会创建新文档，还是更新已有正式文档。
 
-    ``PENDING`` 不会改变当前文档；接受或拒绝后均为终态。接受操作还会检查
-    ``base_version``，因此旧候选不能覆盖候选创建后发生的权威更新。
+    两种操作必须在草稿建立时确定，不能等到提交时再猜。这样 Repository 才能在
+    ``commit_draft`` 中执行正确的并发检查：``CREATE`` 要求正式文档仍不存在，
+    ``UPDATE`` 则要求正式文档仍停留在 ``base_document_version``。
     """
 
-    PENDING = "pending"
-    ACCEPTED = "accepted"
-    REJECTED = "rejected"
+    CREATE = "create"
+    UPDATE = "update"
+
+
+class SubjectMemoryDraftStatus(StrEnum):
+    """主体记忆草稿的生命周期。
+
+    ``ACTIVE`` 是唯一可以继续修订或提交的状态；其它状态都是终态。提交后的草稿
+    不会删除，因为它还承担审核与故障回放作用，但活动草稿查询必须排除所有终态，
+    否则后续修改会错误地继续改动已经提交的旧工作副本。
+    """
+
+    ACTIVE = "active"
+    COMMITTED = "committed"
+    DISCARDED = "discarded"
+    SUPERSEDED = "superseded"
 
 
 class MemoryDocumentStatus(StrEnum):
@@ -66,7 +83,7 @@ class MemoryDocumentStatus(StrEnum):
 
     ``DELETED`` 是逻辑删除：Repository 会保留最后一份完整数据和 revision 审计，但
     普通 ``get``、模块 ``read_document`` 与任务快照都不会再返回它。这里不提供恢复
-    状态，因为恢复会重新引入删除前 Candidate、版本和事实是否仍有效等复杂问题；若
+    状态，因为恢复会重新引入删除前 Draft、版本和事实是否仍有效等复杂问题；若
     将来确实需要恢复，应另行设计明确的领域流程。
     """
 
@@ -102,7 +119,7 @@ class SubjectMemoryDocument(BaseModel):
     subject_id: str
     # 领域定义的文档类别，例如 ``insurance.customer-profile``。
     memory_type: str
-    # 乐观并发控制版本；更新、删除和候选接受时必须与读取时的版本匹配。
+    # 乐观并发控制版本；更新、删除和 Draft 提交时必须与读取时的版本匹配。
     version: int
     # 当前完整 JSON 快照。Repository 会复制它，避免调用者修改内部状态。
     data: dict[str, Any]
@@ -137,6 +154,8 @@ class DeletedSubjectMemoryDocument(BaseModel):
     的完整业务数据。因此该模型刻意不包含 ``data``。Repository 内部仍保留最后快照，
     以便 revision 审计能够说明删除前发生过什么；这不等于隐私清除。
     """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     owner_id: str
     subject_id: str
@@ -187,29 +206,95 @@ class SubjectMemoryRevision(BaseModel):
         return self
 
 
-class SubjectMemoryCandidate(BaseModel):
-    """尚未提交到当前文档的模型推断 Patch。
+class SubjectMemoryDraft(BaseModel):
+    """一份可跨多轮对话继续修改、但尚未进入正式文档的完整工作副本。
 
-    候选项保存创建时的 ``base_version``，而不是在创建时乐观地修改文档。接受
-    时 Repository 会再次执行比较并交换；若文档已前进，调用方得到冲突而不是
-    静默覆盖。拒绝候选只更新候选状态，不产生文档 revision。
+    旧 ``SubjectMemoryCandidate`` 只保存一次 Patch，既不能表达“创建新文档”，也不能
+    在用户连续修改时形成稳定版本。本模型改为保存完整 ``data``，并用 ``revision``
+    保护每次整文档修订。具体业务字段仍由领域 Pydantic Model 定义；通用记忆层只
+    负责 scope、状态、并发和持久化。
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     id: str
     owner_id: str
     subject_id: str
     memory_type: str
-    # 候选在此版本快照上得到验证；它也是接受时的 CAS 前置条件。
-    base_version: int
-    patch: dict[str, Any]
-    # 当前只允许 ``MODEL_INFERENCE`` 进入候选区。
+    # 草稿工作区身份。垂直服务通常传入 ServiceInvocation.id；通用层不依赖服务模块。
+    draft_scope_id: str
+    operation: SubjectMemoryDraftOperation
+    status: SubjectMemoryDraftStatus
+    revision: int
+    # CREATE 没有正式文档基线；UPDATE 必须固定创建草稿时的正式文档版本。
+    base_document_version: int | None = None
+    # 保存完整 JSON 文档，公共 API 不向模型或领域调用方暴露字段级 Patch。
+    data: dict[str, Any]
     source: MemoryUpdateSource
-    status: CandidateStatus
     reason: str = ""
-    # 关联信息只用于追溯候选由哪段对话或哪个业务任务触发，不参与逻辑 scope 或
-    # 授权判断；所有者隔离始终由 owner_id 强制执行。
     thread_id: str | None = None
     task_id: str | None = None
     created_at: datetime
-    # 一旦候选被接受或拒绝即写入解决时间；pending 候选保持为空，便于审计和分页。
+    updated_at: datetime
     resolved_at: datetime | None = None
+    committed_document_version: int | None = None
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> SubjectMemoryDraft:
+        """保证操作类型、终态元数据和正式版本不会互相矛盾。"""
+
+        if self.revision < 1:
+            raise ValueError("subject memory draft revision must be positive")
+        if self.operation is SubjectMemoryDraftOperation.CREATE:
+            if self.base_document_version is not None:
+                raise ValueError("create draft cannot have base_document_version")
+        elif self.base_document_version is None or self.base_document_version < 1:
+            raise ValueError("update draft requires base_document_version")
+
+        if self.status is SubjectMemoryDraftStatus.ACTIVE:
+            if self.resolved_at is not None:
+                raise ValueError("active draft cannot have resolved_at")
+            if self.committed_document_version is not None:
+                raise ValueError("active draft cannot have committed_document_version")
+        else:
+            if self.resolved_at is None:
+                raise ValueError("resolved draft requires resolved_at")
+            if self.status is SubjectMemoryDraftStatus.COMMITTED:
+                if (
+                    self.committed_document_version is None
+                    or self.committed_document_version < 1
+                ):
+                    raise ValueError(
+                        "committed draft requires committed_document_version"
+                    )
+            elif self.committed_document_version is not None:
+                raise ValueError(
+                    "discarded or superseded draft cannot have "
+                    "committed_document_version"
+                )
+        return self
+
+
+class SubjectMemoryDraftRevision(BaseModel):
+    """草稿每一次完整正文的追加式审计快照。
+
+    ``SubjectMemoryDraft`` 保存当前版本，``SubjectMemoryDraftRevision`` 保存历史版本。
+    二者配合后，Confirmation 可以稳定绑定一个不可变的 ``draft_id + revision``；如果
+    用户要求修改，通用层新增 revision，而不是偷偷改变旧 Confirmation 所审核的正文。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str
+    draft_id: str
+    owner_id: str
+    subject_id: str
+    memory_type: str
+    draft_scope_id: str
+    revision: int
+    data: dict[str, Any]
+    source: MemoryUpdateSource
+    reason: str = ""
+    thread_id: str | None = None
+    task_id: str | None = None
+    created_at: datetime

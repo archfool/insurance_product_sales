@@ -14,6 +14,16 @@ from business_platform.verticals.tutorial.constants import (
     TUTORIAL_WORKFLOW_NAMESPACE,
 )
 from business_platform.verticals.tutorial.service import TutorialService
+from business_platform.verticals.tutorial.vertical_service import (
+    TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_ID,
+    TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_VERSION,
+    TUTORIAL_GUIDANCE_SERVICE_ID,
+    TUTORIAL_GUIDANCE_SERVICE_VERSION,
+    TUTORIAL_GUIDANCE_TARGET_POLICY,
+    TutorialGuidanceCapabilityInput,
+    TutorialGuidanceCapabilityOutput,
+    build_tutorial_guidance_service_registration,
+)
 
 __all__ = [
     "TUTORIAL_TASK_CODE",
@@ -21,5 +31,13 @@ __all__ = [
     "TUTORIAL_TASK_NAME",
     "TUTORIAL_VERSION",
     "TUTORIAL_WORKFLOW_NAMESPACE",
+    "TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_ID",
+    "TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_VERSION",
+    "TUTORIAL_GUIDANCE_SERVICE_ID",
+    "TUTORIAL_GUIDANCE_SERVICE_VERSION",
+    "TUTORIAL_GUIDANCE_TARGET_POLICY",
     "TutorialService",
+    "TutorialGuidanceCapabilityInput",
+    "TutorialGuidanceCapabilityOutput",
+    "build_tutorial_guidance_service_registration",
 ]

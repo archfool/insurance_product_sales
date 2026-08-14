@@ -21,6 +21,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
+from business_platform.observability.json_logging import exception_diagnostic, json_log
 from business_platform.workflows.agent import (
     WorkflowAgent,
     WorkflowAgentRegistry,
@@ -36,6 +37,8 @@ from business_platform.workflows.effects import (
 from business_platform.workflows.errors import (
     WorkflowAgentPreparationTimeoutError,
     WorkflowAgentProtocolError,
+    WorkflowExecutionIssue,
+    WorkflowHandlerExecutionError,
     WorkflowStateError,
 )
 from business_platform.workflows.evaluation import (
@@ -87,6 +90,8 @@ from business_platform.workflows.models import (
     TaskInstance,
     TaskStatus,
     WorkflowAgentMessage,
+    WorkflowFailure,
+    WorkflowFailureIssue,
     WorkflowInteraction,
     WorkflowInteractionResponse,
     WorkflowStep,
@@ -116,11 +121,6 @@ from business_platform.workflows.routing import RouterCoordinator
 
 logger = logging.getLogger(__name__)
 
-# Engine 错误可能包裹 Provider 或 Pydantic 的长消息，甚至回显部分业务参数。这里只记录
-# 有限诊断前缀；完整失败仍保存在既有 StepExecution.error / TaskInstance.error 字段，
-# 不通过日志复制第二份无界内容。
-_LOG_FAILURE_PREFIX_LIMIT = 640
-
 
 def _log_step_failure(
     *,
@@ -130,20 +130,69 @@ def _log_step_failure(
     error: BaseException,
     execution_id: str | None,
     state_step_id: str | None = None,
-) -> None:
-    """记录 Engine 拒绝或执行失败的统一关联摘要。
+    handler_context: SkillExecutionContext | None = None,
+) -> WorkflowFailure:
+    """记录可还原现场的 Engine 失败事件，并返回可持久化根因。
 
     `WorkflowAgent` 负责记录模型响应和协议修复细节；`WorkflowEngine` 掌握最终
     `TaskInstance`、持久化步骤尝试和 execution lease，因此只有这里能可靠说明失败最终
     落在哪个任务与步骤。Router 展开的临时 Skill 可能与持久化 `state_step_id` 表达不同
     的执行目标，所以日志同时保留两者，避免排障时把 Router 候选误认为独立 DAG 节点。
+
+    本项目采用“诊断完整性优先”。当 Handler 已经开始后，日志必须保存完整、已校验的
+    ``SkillExecutionContext`` 和 traceback，才能判断是模型值、依赖快照还是 Handler
+    业务规则导致失败。任务快照只保存体积受控的 ``WorkflowFailure``；完整输入不会被
+    当成下一轮模型修正参数，也不会触发 Handler 自动重放。
     """
 
-    message = str(error)
-    # `WorkflowAgentPreparationTimeoutError` 由模型协议层携带最近一次脱敏首因。Engine
-    # 不读取 Provider 原始 arguments，也不重新解析错误字符串；这里只把类型、长度和
-    # 尝试计数展开成结构化字段，方便日志平台区分“第三次修复被取消”和普通 Handler
-    # timeout。其它异常没有这些字段时保持 None。
+    message = str(error) or type(error).__name__
+    persisted_message = message[:100_000]
+    state_id = state_step_id or step.id
+    state = task.steps[state_id]
+    raw_issues = (
+        error.issues if isinstance(error, WorkflowHandlerExecutionError) else ()
+    )
+    issues = tuple(
+        WorkflowFailureIssue(
+            reason_code=issue.reason_code,
+            path=issue.path,
+            message=issue.message,
+            actual_values=issue.actual_values,
+            allowed_values=issue.allowed_values,
+            suggestion=issue.suggestion,
+        )
+        for issue in raw_issues
+        if isinstance(issue, WorkflowExecutionIssue)
+    )
+    reason_code = (
+        error.reason_code
+        if isinstance(error, WorkflowHandlerExecutionError)
+        else f"workflow_{stage}_failed"
+    )
+    failure = WorkflowFailure(
+        stage=stage,
+        reason_code=reason_code,
+        task_id=task.id,
+        workflow_namespace=task.workflow_namespace,
+        workflow_name=task.task_name,
+        workflow_version=task.definition_version,
+        step_id=state_id,
+        invoked_step_id=step.id,
+        step_kind=step.kind,
+        agent_mode=step.agent_mode,
+        step_attempt=state.attempts,
+        iteration_number=(
+            max(1, state.loop.current_iteration) if state.loop is not None else 1
+        ),
+        execution_id=execution_id,
+        error_type=type(error).__name__,
+        message=persisted_message,
+        message_truncated=len(message) > len(persisted_message),
+        issues=issues,
+    )
+    # `WorkflowAgentPreparationTimeoutError` 由模型协议层携带最近一次首因。完整模型
+    # messages、Tool Schema 和原始 arguments 已由 WorkflowAgent 专用日志保存；Engine
+    # 这里继续记录其尝试计数，同时把本层拥有的完整异常对象放进同一个 JSON。
     preparation_timeout = (
         error if isinstance(error, WorkflowAgentPreparationTimeoutError) else None
     )
@@ -156,50 +205,137 @@ def _log_step_failure(
         str(last_protocol_error) if last_protocol_error is not None else ""
     )
     logger.error(
-        "WorkflowEngine step failure: task_id=%s workflow_namespace=%s "
-        "workflow_name=%s workflow_version=%s step_id=%s invoked_step_id=%s "
-        "step_kind=%s agent_mode=%s step_attempt=%s execution_id=%s stage=%s "
-        "error_type=%s error_length=%s error_prefix=%s error_truncated=%s "
-        "protocol_attempt=%s maximum_protocol_attempts=%s "
-        "consecutive_tool_json_errors=%s last_protocol_error_type=%s "
-        "last_protocol_error_length=%s",
-        task.id,
-        task.workflow_namespace,
-        task.task_name,
-        task.definition_version,
-        state_step_id or step.id,
-        step.id,
-        step.kind.value,
-        step.agent_mode.value,
-        task.steps[state_step_id or step.id].attempts,
-        execution_id,
-        stage,
-        type(error).__name__,
-        len(message),
-        message[:_LOG_FAILURE_PREFIX_LIMIT],
-        len(message) > _LOG_FAILURE_PREFIX_LIMIT,
-        (
-            preparation_timeout.protocol_attempt
-            if preparation_timeout is not None
-            else None
-        ),
-        (
-            preparation_timeout.maximum_protocol_attempts
-            if preparation_timeout is not None
-            else None
-        ),
-        (
-            preparation_timeout.consecutive_tool_json_errors
-            if preparation_timeout is not None
-            else None
-        ),
-        (
-            type(last_protocol_error).__name__
-            if last_protocol_error is not None
-            else None
-        ),
-        len(last_protocol_error_text) if last_protocol_error is not None else None,
+        json_log(
+            "workflow_engine_step_failure",
+            task_id=task.id,
+            workflow_namespace=task.workflow_namespace,
+            workflow_name=task.task_name,
+            workflow_version=task.definition_version,
+            step_id=state_id,
+            invoked_step_id=step.id,
+            step_kind=step.kind.value,
+            agent_mode=step.agent_mode.value,
+            step_attempt=state.attempts,
+            execution_id=execution_id,
+            stage=stage,
+            failure=failure.model_dump(mode="json"),
+            exception=exception_diagnostic(error),
+            handler_context=(
+                handler_context.model_dump(mode="json")
+                if handler_context is not None
+                else None
+            ),
+            validated_skill_input=(
+                handler_context.prepared_input if handler_context is not None else None
+            ),
+            protocol_attempt=(
+                preparation_timeout.protocol_attempt
+                if preparation_timeout is not None
+                else None
+            ),
+            maximum_protocol_attempts=(
+                preparation_timeout.maximum_protocol_attempts
+                if preparation_timeout is not None
+                else None
+            ),
+            consecutive_tool_json_errors=(
+                preparation_timeout.consecutive_tool_json_errors
+                if preparation_timeout is not None
+                else None
+            ),
+            last_protocol_error={
+                "type": (
+                    type(last_protocol_error).__name__
+                    if last_protocol_error is not None
+                    else None
+                ),
+                "length": (
+                    len(last_protocol_error_text)
+                    if last_protocol_error is not None
+                    else None
+                ),
+            },
+        )
     )
+    return failure
+
+
+def _log_task_failure(
+    *,
+    task: TaskInstance,
+    stage: str,
+    reason_code: str,
+    error: BaseException,
+    loop: LoopExecution | None = None,
+    step: WorkflowStep | None = None,
+    diagnostic_context: Mapping[str, Any] | None = None,
+) -> WorkflowFailure:
+    """记录没有普通 Handler execution lease 的任务级失败。
+
+    ``_log_step_failure`` 负责 Skill、Router、Subworkflow 创建等具体 DAG Step；但
+    Workflow Convergence 还会在 Supervisor 上执行结果合同校验、Evaluator 和 Human
+    prompt builder。这些操作失败时没有真实 ``WorkflowStep``，不能为了复用旧函数伪造
+    Step ID。否则上层虽然能看到错误，却会被一个根本不存在的节点误导。
+
+    本函数与 ``_log_step_failure`` 使用同一个 ``WorkflowFailure`` 持久化合同，并打印
+    独立的 ``workflow_engine_task_failure``。日志按项目“诊断完整性优先”要求保存完整
+    Task 快照和调用方提供的 Candidate、Run、Policy 等现场；持久化根因仍只保存体积受控
+    的身份和异常摘要。父任务后续只能复制返回对象，不能重建新的 failure_id。
+    """
+
+    normalized_stage = stage.strip()
+    normalized_reason_code = reason_code.strip()
+    if not normalized_stage:
+        raise ValueError("workflow task failure stage must not be empty")
+    if not normalized_reason_code:
+        raise ValueError("workflow task failure reason_code must not be empty")
+    message = str(error) or type(error).__name__
+    persisted_message = message[:100_000]
+    state = task.steps.get(step.id) if step is not None else None
+    failure = WorkflowFailure(
+        stage=normalized_stage,
+        reason_code=normalized_reason_code,
+        task_id=task.id,
+        workflow_namespace=task.workflow_namespace,
+        workflow_name=task.task_name,
+        workflow_version=task.definition_version,
+        step_id=step.id if step is not None else None,
+        invoked_step_id=step.id if step is not None else None,
+        step_kind=step.kind if step is not None else None,
+        agent_mode=step.agent_mode if step is not None else None,
+        step_attempt=state.attempts if state is not None else 0,
+        iteration_number=max(
+            1,
+            (
+                loop.current_iteration
+                if loop is not None
+                else task.workflow_iteration or 1
+            ),
+        ),
+        execution_id=state.execution_id if state is not None else None,
+        error_type=type(error).__name__,
+        message=persisted_message,
+        message_truncated=len(message) > len(persisted_message),
+    )
+    logger.error(
+        json_log(
+            "workflow_engine_task_failure",
+            task_id=task.id,
+            workflow_namespace=task.workflow_namespace,
+            workflow_name=task.task_name,
+            workflow_version=task.definition_version,
+            execution_kind=task.execution_kind.value,
+            stage=normalized_stage,
+            reason_code=normalized_reason_code,
+            failure=failure.model_dump(mode="json"),
+            exception=exception_diagnostic(error),
+            loop=(loop.model_dump(mode="json") if loop is not None else None),
+            step=(step.model_dump(mode="json") if step is not None else None),
+            task_snapshot=task.model_dump(mode="json"),
+            diagnostic_context=dict(diagnostic_context or {}),
+        )
+    )
+    return failure
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,8 +464,9 @@ class WorkflowEngine:
 
         该方法由 ``WorkflowTaskService`` 构造过程调用，不是运行时热更新接口。同一领域
         重复注册会被拒绝，避免部分任务使用旧目录、部分任务使用新目录。目录本身已经
-        由 ``SubjectMemoryCatalog`` 冻结；注册完成后，根任务启动和 Handler 后绑定主体
-        都会走相同的自动采集路径。
+        由 ``SubjectMemoryCatalog`` 冻结；注册完成后，带主体的根任务只在创建前自动
+        采集一次记忆。Workflow 节点不能补写或更换 ``subject_id``，否则同一任务的前后
+        节点可能读取不同业务目标。
         """
 
         normalized_domain = task_domain.strip()
@@ -390,46 +527,6 @@ class WorkflowEngine:
             if root.memory_context is not None
             else None
         )
-
-    async def _bind_subject_in_snapshot(
-        self,
-        task: TaskInstance,
-        *,
-        subject_id: str,
-    ) -> TaskInstance:
-        """在当前未提交快照中一次性绑定根主体并采集全部模块。
-
-        该辅助方法不自行保存，调用方可以把主体、记忆上下文和触发绑定的步骤结果放进
-        同一个 CAS/lease 提交。先完成只读采集，再修改 ``task``，保证模块读取失败时不
-        会留下“只有 subject_id、没有 memory_context”的半绑定状态。
-        """
-
-        normalized_subject_id = subject_id.strip()
-        if not normalized_subject_id:
-            raise WorkflowStateError("subject binding requires a non-empty subject_id")
-        if (task.root_task_id or task.id) != task.id:
-            raise WorkflowStateError("only a root task may request subject binding")
-        if task.subject_id is not None and task.subject_id != normalized_subject_id:
-            raise WorkflowStateError("a task cannot be rebound to a different subject")
-        if task.memory_context is not None:
-            if task.memory_context.subject_id != normalized_subject_id:
-                raise WorkflowStateError(
-                    "persisted memory_context does not match subject binding"
-                )
-            return task
-        context = await self._capture_memory_context(
-            task_domain=task.task_domain,
-            owner_id=task.owner_id,
-            subject_id=normalized_subject_id,
-        )
-        if context is None:
-            raise WorkflowStateError(
-                f"task domain has no registered memory catalog: {task.task_domain}"
-            )
-        task.subject_id = normalized_subject_id
-        task.memory_context = context
-        task.updated_at = utc_now()
-        return task
 
     async def start(
         self,
@@ -496,50 +593,6 @@ class WorkflowEngine:
             input_data=input_data,
         )
         return await self._repository.create(task)
-
-    async def bind_subject(
-        self,
-        task_id: str,
-        *,
-        owner_id: str,
-        task_domain: str,
-        subject_id: str,
-    ) -> TaskInstance:
-        """为尚未绑定主体的根任务一次性绑定主体并冻结全部记忆模块。
-
-        该入口供领域代码在完成真实身份校验后使用；它不会从 ``input_data`` 猜测字段，
-        也不会允许调用方刷新或更换已绑定主体。保存使用读取到的 ``revision`` 进行 CAS，
-        并发推进先成功时本调用会明确冲突，不会覆盖较新的步骤或交互状态。
-
-        普通 Workflow Handler 更适合通过 ``SkillExecutionResult.bind_subject_id`` 请求同一
-        动作，因为 Engine 能把绑定和步骤结果放进一次带 lease 的提交；本公开方法适合
-        Handler 之外已经完成主体确认的应用层入口。
-        """
-
-        task = await self._load_required(task_id, owner_id, task_domain)
-        normalized_subject_id = subject_id.strip()
-        if not normalized_subject_id:
-            raise ValueError("subject_id must not be empty")
-        if task.subject_id == normalized_subject_id and task.memory_context is not None:
-            return task
-        if task.status.terminal:
-            raise WorkflowStateError("a terminal task cannot bind a new subject")
-        if task.status is not TaskStatus.READY or any(
-            state.status is not StepStatus.PENDING or state.attempts > 0
-            for state in task.steps.values()
-        ):
-            # 公共入口只服务“已经创建、尚未开始”的应用层流程。任务一旦执行过，主体
-            # 变化可能让已完成节点与后续节点读取不同客户；此时必须创建新任务。Handler
-            # 在首次可信查询中后绑定则走带 execution lease 的内部原子提交，不受此入口
-            # 限制，也不会在两个 revision 之间暴露半绑定任务。
-            raise WorkflowStateError(
-                "public subject binding requires an unstarted ready task"
-            )
-        task = await self._bind_subject_in_snapshot(
-            task,
-            subject_id=normalized_subject_id,
-        )
-        return await self._save(task)
 
     async def refresh_memory_context(
         self,
@@ -1233,7 +1286,7 @@ class WorkflowEngine:
             task.definition_version,
         )
         router = RouterCoordinator(routers=agent.routers, control=self._control)
-        return self._control.apply_interaction_responses(
+        applied = self._control.apply_interaction_responses(
             task,
             responses,
             definition=definition,
@@ -1246,6 +1299,47 @@ class WorkflowEngine:
             # 逻辑重新混入通用交互层。
             apply_loop_interaction=self._apply_loop_interaction_response,
         )
+        if applied:
+            steps_by_id = {step.id: step for step in definition.steps}
+            for interaction_id, response in responses.items():
+                interaction = task.interactions.get(interaction_id)
+                if (
+                    interaction is None
+                    or interaction.kind.value != "confirmation"
+                    or response.approved is not False
+                    or interaction.loop_id is not None
+                    or interaction.step_id is None
+                ):
+                    continue
+                state = task.steps.get(interaction.step_id)
+                step = steps_by_id.get(interaction.step_id)
+                if (
+                    state is None
+                    or step is None
+                    or state.loop is not None
+                    or state.status is not StepStatus.FAILED
+                    or state.failure is not None
+                ):
+                    continue
+                failure = _log_task_failure(
+                    task=task,
+                    step=step,
+                    stage="human_confirmation_decision",
+                    reason_code="workflow_confirmation_rejected",
+                    error=WorkflowStateError(
+                        task.error
+                        or f"step {interaction.step_id} confirmation was rejected"
+                    ),
+                    diagnostic_context={
+                        "interaction": interaction.model_dump(mode="json"),
+                        "response": response.model_dump(mode="json"),
+                        "step_output": deepcopy(state.output),
+                    },
+                )
+                state.failure = failure
+                if task.failure is None:
+                    task.failure = failure
+        return applied
 
     @staticmethod
     def _current_iteration_record(loop: LoopExecution) -> IterationRecord:
@@ -2052,6 +2146,26 @@ class WorkflowEngine:
                     state.error = "user rejected confirmation"
                     state.updated_at = now
                     task.error = f"step {step_id} confirmation was rejected"
+                # 用户拒绝是明确的业务终止，不是 Python 崩溃；但 TaskStatus 仍会变成
+                # FAILED。若不形成 WorkflowFailure，父 Subworkflow 只能看到“child
+                # failed”，无法向用户解释是其本人拒绝了哪一版 Candidate。
+                failure = _log_task_failure(
+                    task=task,
+                    step=step,
+                    loop=loop,
+                    stage="human_confirmation_decision",
+                    reason_code="workflow_confirmation_rejected",
+                    error=WorkflowStateError(task.error or "confirmation was rejected"),
+                    diagnostic_context={
+                        "interaction": interaction.model_dump(mode="json"),
+                        "response": response.model_dump(mode="json"),
+                        "candidate": deepcopy(loop.current_candidate),
+                        "candidate_revision": loop.candidate_revision,
+                    },
+                )
+                task.failure = failure
+                if step_id is not None:
+                    task.steps[step_id].failure = failure
             loop.updated_at = now
             self._control.refresh_summary_status(task)
             return
@@ -2230,6 +2344,27 @@ class WorkflowEngine:
             loop.completed_at = now
             loop.updated_at = now
             task.error = f"candidate evaluation failed: {outcome.reason}"
+            failure = _log_task_failure(
+                task=task,
+                step=step,
+                loop=loop,
+                stage="evaluator_decision",
+                reason_code="workflow_candidate_evaluation_failed",
+                error=WorkflowStateError(task.error),
+                diagnostic_context={
+                    "policy": policy.model_dump(mode="json"),
+                    "evaluation_outcome": outcome.model_dump(mode="json"),
+                    "candidate": deepcopy(loop.current_candidate),
+                    "candidate_revision": loop.candidate_revision,
+                    "task_input_data": deepcopy(task.input_data),
+                    "dependency_outputs": (
+                        self._control.dependency_outputs(task, step)
+                        if step is not None
+                        else {}
+                    ),
+                },
+            )
+            task.failure = failure
             if step_id is not None:
                 state = task.steps[step_id]
                 self._control.cancel_step_interactions(
@@ -2239,6 +2374,7 @@ class WorkflowEngine:
                 )
                 state.status = StepStatus.FAILED
                 state.error = outcome.reason
+                state.failure = failure
                 state.updated_at = now
                 task.output_data.pop(step_id, None)
             self._control.refresh_summary_status(task)
@@ -2368,17 +2504,26 @@ class WorkflowEngine:
             try:
                 skill_definition = self._definition_for_running_step(task, step)
             except KeyError as exc:
+                failure = _log_step_failure(
+                    task=task,
+                    step=step,
+                    stage="running_step_recovery",
+                    error=exc,
+                    execution_id=state.execution_id,
+                )
                 self._mark_running_step_failed(
                     state,
                     error=f"running skill definition is unavailable: {exc}",
                     now=now,
                 )
+                state.failure = failure
                 self._mark_node_producer_failed(
                     task,
                     step_id=step.id,
                     error=state.error or "running skill definition is unavailable",
                 )
                 task.error = f"step {step.id} cannot recover: {exc}"
+                task.failure = failure
                 if state.execution_id is not None:
                     await self._effect_ledger.mark_execution_unknown(
                         owner_id=task.owner_id,
@@ -2391,17 +2536,29 @@ class WorkflowEngine:
                 recovered = True
                 continue
             if skill_definition is None:
+                invalid_running_state = WorkflowStateError(
+                    "running state is invalid for this workflow step"
+                )
+                failure = _log_step_failure(
+                    task=task,
+                    step=step,
+                    stage="running_step_recovery",
+                    error=invalid_running_state,
+                    execution_id=state.execution_id,
+                )
                 self._mark_running_step_failed(
                     state,
-                    error="running state is invalid for this workflow step",
+                    error=str(invalid_running_state),
                     now=now,
                 )
+                state.failure = failure
                 self._mark_node_producer_failed(
                     task,
                     step_id=step.id,
                     error=state.error or "invalid running state",
                 )
                 task.error = f"step {step.id} has an invalid running state"
+                task.failure = failure
                 if state.execution_id is not None:
                     await self._effect_ledger.mark_execution_unknown(
                         owner_id=task.owner_id,
@@ -2449,13 +2606,23 @@ class WorkflowEngine:
                     "window before recovery"
                 )
                 task_error = f"step {step.id} timed out before recovery"
+            recovery_error = WorkflowStateError(error)
+            failure = _log_step_failure(
+                task=task,
+                step=step,
+                stage="running_step_recovery",
+                error=recovery_error,
+                execution_id=state.execution_id,
+            )
             self._mark_running_step_failed(state, error=error, now=now)
+            state.failure = failure
             self._mark_node_producer_failed(
                 task,
                 step_id=step.id,
                 error=error,
             )
             task.error = task_error
+            task.failure = failure
             if state.execution_id is not None:
                 await self._effect_ledger.mark_execution_unknown(
                     owner_id=task.owner_id,
@@ -2575,8 +2742,8 @@ class WorkflowEngine:
             return state.loop.latest_feedback
         return task.workflow_feedback
 
-    @staticmethod
     def _producer_task_snapshot(
+        self,
         task: TaskInstance,
         step: WorkflowStep,
     ) -> TaskInstance:
@@ -2596,7 +2763,12 @@ class WorkflowEngine:
         ``workflow_feedback``。
         """
 
-        snapshot = task.model_copy(deep=True)
+        # 先统一移除编排层保留字段，再按 Node Convergence 策略裁剪反馈。这样 Handler
+        # 与 WorkflowAgent 都只拿到业务输入，但完整 Task 仍由 Engine 保存并用于审计。
+        snapshot = self._tree.business_task_snapshot(
+            task,
+            consumer="skill_execution",
+        )
         policy = step.convergence
         if policy is None or policy.pass_feedback_to_producer:
             return snapshot
@@ -2886,15 +3058,19 @@ class WorkflowEngine:
             return
         if loop.evaluation_id is None:
             loop.evaluation_id = str(uuid4())
+        business_task = self._tree.business_task_snapshot(
+            task,
+            consumer="loop_exhaustion_evaluation",
+        )
         context = EvaluationContext(
-            task=task.model_copy(deep=True),
+            task=business_task,
             memory_context=await self._memory_context_for_task(task),
             step=step.model_copy(deep=True) if step is not None else None,
             loop=loop.model_copy(deep=True),
             candidate=deepcopy(loop.current_candidate),
             candidate_revision=loop.candidate_revision,
             iteration_feedback=loop.latest_feedback,
-            input_data=deepcopy(task.input_data),
+            input_data=deepcopy(business_task.input_data),
             dependency_outputs=(
                 self._control.dependency_outputs(task, step) if step is not None else {}
             ),
@@ -2949,10 +3125,34 @@ class WorkflowEngine:
                     now=now,
                 )
         task.error = f"loop exhausted: {reason}"
+        failure = _log_task_failure(
+            task=task,
+            step=step,
+            loop=loop,
+            stage="loop_exhaustion",
+            reason_code="workflow_loop_exhausted",
+            error=WorkflowStateError(task.error),
+            diagnostic_context={
+                "exhaustion_reason": reason,
+                "candidate": deepcopy(loop.current_candidate),
+                "accepted_candidate": deepcopy(loop.accepted_candidate),
+                "iterations": tuple(
+                    record.model_dump(mode="json") for record in loop.iterations
+                ),
+                "task_input_data": deepcopy(task.input_data),
+                "dependency_outputs": (
+                    self._control.dependency_outputs(task, step)
+                    if step is not None
+                    else {}
+                ),
+            },
+        )
+        task.failure = failure
         if step is not None:
             state = task.steps[step.id]
             state.status = StepStatus.FAILED
             state.error = task.error
+            state.failure = failure
             state.updated_at = now
             task.output_data.pop(step.id, None)
         self._control.cancel_loop_interactions(task, loop.loop_id, reason=reason)
@@ -3164,15 +3364,19 @@ class WorkflowEngine:
             task.steps[step.id].loop if step is not None else task.workflow_loop
         )
         assert stored_loop is not None
+        business_task = self._tree.business_task_snapshot(
+            task,
+            consumer="evaluator",
+        )
         context = EvaluationContext(
-            task=task.model_copy(deep=True),
+            task=business_task,
             memory_context=await self._memory_context_for_task(task),
             step=step.model_copy(deep=True) if step is not None else None,
             loop=stored_loop.model_copy(deep=True),
             candidate=deepcopy(stored_loop.current_candidate),
             candidate_revision=stored_loop.candidate_revision,
             iteration_feedback=stored_loop.latest_feedback,
-            input_data=deepcopy(task.input_data),
+            input_data=deepcopy(business_task.input_data),
             dependency_outputs=(
                 self._control.dependency_outputs(task, step) if step is not None else {}
             ),
@@ -3325,15 +3529,19 @@ class WorkflowEngine:
             record.evaluation = outcome
             loop.evaluator_cursor = 0
             loop.partial_evaluations = ()
+            business_task = self._tree.business_task_snapshot(
+                task,
+                consumer="evaluator_escalation",
+            )
             context = EvaluationContext(
-                task=task.model_copy(deep=True),
+                task=business_task,
                 memory_context=await self._memory_context_for_task(task),
                 step=step.model_copy(deep=True) if step is not None else None,
                 loop=loop.model_copy(deep=True),
                 candidate=deepcopy(loop.current_candidate),
                 candidate_revision=loop.candidate_revision,
                 iteration_feedback=loop.latest_feedback,
-                input_data=deepcopy(task.input_data),
+                input_data=deepcopy(business_task.input_data),
                 dependency_outputs=(
                     self._control.dependency_outputs(task, step)
                     if step is not None
@@ -3368,19 +3576,24 @@ class WorkflowEngine:
     ) -> None:
         """按静态策略处理 Evaluator 异常；不会重新执行 Evaluator。"""
 
+        initial_error = error
         self._clear_evaluation_claim(loop)
         if policy.on_evaluator_error is EvaluatorErrorAction.NEEDS_HUMAN:
             if loop.evaluation_id is None:
                 loop.evaluation_id = str(uuid4())
+            business_task = self._tree.business_task_snapshot(
+                task,
+                consumer="evaluator_error_escalation",
+            )
             context = EvaluationContext(
-                task=task.model_copy(deep=True),
+                task=business_task,
                 memory_context=await self._memory_context_for_task(task),
                 step=step.model_copy(deep=True) if step is not None else None,
                 loop=loop.model_copy(deep=True),
                 candidate=deepcopy(loop.current_candidate),
                 candidate_revision=loop.candidate_revision,
                 iteration_feedback=loop.latest_feedback,
-                input_data=deepcopy(task.input_data),
+                input_data=deepcopy(business_task.input_data),
                 dependency_outputs=(
                     self._control.dependency_outputs(task, step)
                     if step is not None
@@ -3407,10 +3620,57 @@ class WorkflowEngine:
         loop.completed_at = now
         loop.updated_at = now
         task.error = f"evaluator failed: {type(error).__name__}: {error}"
+        # ``ConvergencePolicy`` 只保存 EvaluatorRef。排查 AI Prompt、Human prompt builder
+        # 或 Composite 子项失败时，还必须知道当时实际装配的 EvaluatorDefinition。
+        # Definition 解析本身不应覆盖原始异常；若 Registry 快照也损坏，就把第二个问题
+        # 作为诊断字段记录，仍以最初的 Evaluator 异常作为 WorkflowFailure 根因。
+        evaluator_definitions: dict[str, Any]
+        try:
+            registry = self._evaluators.get(
+                task.workflow_namespace,
+                task.task_name,
+                task.definition_version,
+            )
+            evaluator_definitions = {
+                "primary": registry.get(policy.evaluator).model_dump(mode="json"),
+                "escalation": (
+                    registry.get(policy.escalation_evaluator).model_dump(mode="json")
+                    if policy.escalation_evaluator is not None
+                    else None
+                ),
+            }
+        except Exception as definition_error:
+            evaluator_definitions = {
+                "definition_resolution_error": exception_diagnostic(definition_error)
+            }
+        failure = _log_task_failure(
+            task=task,
+            step=step,
+            loop=loop,
+            stage="evaluator_execution",
+            reason_code="workflow_evaluator_failed",
+            error=error,
+            diagnostic_context={
+                "policy": policy.model_dump(mode="json"),
+                "evaluator_definitions": evaluator_definitions,
+                "candidate": deepcopy(loop.current_candidate),
+                "candidate_revision": loop.candidate_revision,
+                "task_input_data": deepcopy(task.input_data),
+                "dependency_outputs": (
+                    self._control.dependency_outputs(task, step)
+                    if step is not None
+                    else {}
+                ),
+                "initial_evaluator_exception": exception_diagnostic(initial_error),
+                "final_evaluator_exception": exception_diagnostic(error),
+            },
+        )
+        task.failure = failure
         if step is not None:
             state = task.steps[step.id]
             state.status = StepStatus.FAILED
             state.error = task.error
+            state.failure = failure
             state.updated_at = now
         self._control.refresh_summary_status(task)
 
@@ -3532,13 +3792,25 @@ class WorkflowEngine:
                     error=usage_error,
                 )
             else:
-                await self._apply_evaluation_dispatch(
-                    task,
-                    step=step,
-                    policy=policy,
-                    loop=stored_loop,
-                    dispatch=dispatch,
-                )
+                try:
+                    await self._apply_evaluation_dispatch(
+                        task,
+                        step=step,
+                        policy=policy,
+                        loop=stored_loop,
+                        dispatch=dispatch,
+                    )
+                except Exception as dispatch_error:
+                    # Registry 已经完成评价以后，Human prompt builder、NEEDS_HUMAN
+                    # 升级或最终归约仍可能失败。这些异常不再越过 Engine 变成没有
+                    # WorkflowFailure 的 Service 错误，而是走同一 Evaluator 失败链。
+                    await self._apply_evaluator_error(
+                        task,
+                        step=step,
+                        policy=policy,
+                        loop=stored_loop,
+                        error=dispatch_error,
+                    )
         task.updated_at = utc_now()
         committed = await self._repository.commit_evaluation_outcome(
             task,
@@ -3632,15 +3904,9 @@ class WorkflowEngine:
         if loop.status is LoopStatus.RUNNING_BODY:
             record = self._current_iteration_record(loop)
             if record.child_task_id is None:
-                raise WorkflowStateError(
+                error = WorkflowStateError(
                     f"workflow loop {loop.loop_id} has no current WORKFLOW_RUN"
                 )
-            run = await self._repository.get(
-                record.child_task_id,
-                owner_id=task.owner_id,
-                task_domain=task.task_domain,
-            )
-            if run is None:
                 now = utc_now()
                 self._finish_iteration(
                     record,
@@ -3650,7 +3916,82 @@ class WorkflowEngine:
                 loop.status = LoopStatus.FAILED
                 loop.completed_at = now
                 loop.updated_at = now
-                task.error = f"workflow run is unavailable: {record.child_task_id}"
+                task.error = str(error)
+                task.failure = _log_task_failure(
+                    task=task,
+                    loop=loop,
+                    stage="workflow_supervisor_state",
+                    reason_code="workflow_run_identity_missing",
+                    error=error,
+                    diagnostic_context={
+                        "iteration_record": record.model_dump(mode="json"),
+                        "workflow_definition": {
+                            "workflow_namespace": definition.workflow_namespace,
+                            "name": definition.name,
+                            "version": definition.version,
+                            "result_step_id": definition.result_step_id,
+                            "result_model": (
+                                definition.result_model.__name__
+                                if definition.result_model is not None
+                                else None
+                            ),
+                            "convergence": (
+                                definition.convergence.model_dump(mode="json")
+                                if definition.convergence is not None
+                                else None
+                            ),
+                        },
+                    },
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
+            run = await self._repository.get(
+                record.child_task_id,
+                owner_id=task.owner_id,
+                task_domain=task.task_domain,
+            )
+            if run is None:
+                error = WorkflowStateError(
+                    f"workflow run is unavailable: {record.child_task_id}"
+                )
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = str(error)
+                task.failure = _log_task_failure(
+                    task=task,
+                    loop=loop,
+                    stage="workflow_supervisor_state",
+                    reason_code="workflow_run_unavailable",
+                    error=error,
+                    diagnostic_context={
+                        "missing_workflow_run_id": record.child_task_id,
+                        "iteration_record": record.model_dump(mode="json"),
+                        "workflow_definition": {
+                            "workflow_namespace": definition.workflow_namespace,
+                            "name": definition.name,
+                            "version": definition.version,
+                            "result_step_id": definition.result_step_id,
+                            "result_model": (
+                                definition.result_model.__name__
+                                if definition.result_model is not None
+                                else None
+                            ),
+                            "convergence": (
+                                definition.convergence.model_dump(mode="json")
+                                if definition.convergence is not None
+                                else None
+                            ),
+                        },
+                    },
+                )
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
                 return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
@@ -3662,9 +4003,39 @@ class WorkflowEngine:
             ):
                 # Repository 的唯一索引阻止正常创建路径产生错配；Engine 仍在每次恢复时
                 # 复核，防止损坏快照把另一轮或另一 Supervisor 的结果冒充当前 Candidate。
-                raise WorkflowStateError(
+                error = WorkflowStateError(
                     "workflow run identity does not match the active iteration record"
                 )
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = str(error)
+                task.failure = _log_task_failure(
+                    task=task,
+                    loop=loop,
+                    stage="workflow_supervisor_state",
+                    reason_code="workflow_run_identity_mismatch",
+                    error=error,
+                    diagnostic_context={
+                        "iteration_record": record.model_dump(mode="json"),
+                        "workflow_run": run.model_dump(mode="json"),
+                        "expected": {
+                            "execution_kind": TaskExecutionKind.WORKFLOW_RUN.value,
+                            "supervisor_task_id": task.id,
+                            "workflow_iteration": record.iteration_number,
+                            "workflow_run_id": record.child_task_id,
+                        },
+                    },
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             if not run.status.terminal:
                 # 恢复时只有 READY/BLOCKED Run 需要重新加入执行队列。已经等待 Input、
                 # child、确认或有效 lease 的 Run 必须保持稳定；若仍反复让 Supervisor 与
@@ -3684,6 +4055,30 @@ class WorkflowEngine:
                 task.error = (
                     f"workflow run {run.id} ended as {run.status.value}: "
                     f"{run.error or 'producer did not complete'}"
+                )
+                # Workflow Convergence 的 Supervisor 不是根因发生地。正常情况下直接复制
+                # WORKFLOW_RUN 的 WorkflowFailure；但历史上仍可能存在只写 run.error 的
+                # 终态路径。发现这种不变量破坏时必须生成一次带完整 Run 快照的兜底根因，
+                # 不能继续把 None 传播到 Service。
+                task.failure = (
+                    deepcopy(run.failure)
+                    if run.failure is not None
+                    else _log_task_failure(
+                        task=run,
+                        loop=run.workflow_loop,
+                        stage="workflow_run_terminal_state",
+                        reason_code="workflow_run_terminal_without_detail",
+                        error=WorkflowStateError(
+                            f"workflow run {run.id} ended as {run.status.value} "
+                            f"without WorkflowFailure: "
+                            f"{run.error or 'producer did not provide an error'}"
+                        ),
+                        diagnostic_context={
+                            "supervisor_task": task.model_dump(mode="json"),
+                            "iteration_record": record.model_dump(mode="json"),
+                            "workflow_run": run.model_dump(mode="json"),
+                        },
+                    )
                 )
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
@@ -3710,6 +4105,29 @@ class WorkflowEngine:
                 task.error = (
                     f"workflow result contract failed: {type(exc).__name__}: {exc}"
                 )
+                task.failure = _log_task_failure(
+                    task=task,
+                    loop=loop,
+                    stage="workflow_result_contract",
+                    reason_code="workflow_result_contract_failed",
+                    error=exc,
+                    diagnostic_context={
+                        "result_step_id": definition.result_step_id,
+                        "result_model": (
+                            definition.result_model.__name__
+                            if definition.result_model is not None
+                            else None
+                        ),
+                        "result_schema": (
+                            definition.result_model.model_json_schema()
+                            if definition.result_model is not None
+                            else None
+                        ),
+                        "workflow_run": run.model_dump(mode="json"),
+                        "workflow_run_output_data": deepcopy(run.output_data),
+                        "iteration_record": record.model_dump(mode="json"),
+                    },
+                )
                 self._control.refresh_summary_status(task)
                 stored = await self._save(task)
                 return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
@@ -3717,7 +4135,41 @@ class WorkflowEngine:
             # 模型调用计入根预算。Supervisor 此处只把这一轮 Producer 的确定性总量加入
             # 自己的局部 Loop，供 max_model_tokens/max_cost 决定能否开启下一轮；不能再
             # 写根预算，否则同一批调用会被计算两次。
-            run_usage = await self._task_execution_usage(run)
+            try:
+                run_usage = await self._task_execution_usage(run)
+            except Exception as exc:
+                # Usage 汇总会递归检查 WORKFLOW_RUN 的 Step、Node Loop 和 Subworkflow
+                # child。缺失 child、未完成 child 或损坏的用量快照都属于 Supervisor
+                # 接受 Candidate 前的硬失败，不能直接把异常抛到 Service 边界并丢失
+                # WorkflowFailure。完整 Run/Candidate/Iteration 现场保存在同一条 JSON
+                # 日志中，便于判断是任务树断裂还是某个模型调用没有报告用量。
+                now = utc_now()
+                self._finish_iteration(
+                    record,
+                    status=IterationStatus.FAILED,
+                    now=now,
+                )
+                loop.status = LoopStatus.FAILED
+                loop.completed_at = now
+                loop.updated_at = now
+                task.error = (
+                    f"workflow run usage accounting failed: {type(exc).__name__}: {exc}"
+                )
+                task.failure = _log_task_failure(
+                    task=task,
+                    loop=loop,
+                    stage="workflow_usage_accounting",
+                    reason_code="workflow_run_usage_accounting_failed",
+                    error=exc,
+                    diagnostic_context={
+                        "workflow_run": run.model_dump(mode="json"),
+                        "normalized_candidate": deepcopy(candidate),
+                        "iteration_record": record.model_dump(mode="json"),
+                    },
+                )
+                self._control.refresh_summary_status(task)
+                stored = await self._save(task)
+                return _AdvanceOutcome(await self._fail_and_cancel_descendants(stored))
             record.usage = self._add_usage(record.usage, run_usage)
             loop.usage = self._add_usage(loop.usage, run_usage)
             candidate_hash = self._candidate_hash(candidate)
@@ -3773,8 +4225,13 @@ class WorkflowEngine:
         # Supervisor 若本身是 Subworkflow child，input_data 中含可信父谱系。WORKFLOW_RUN
         # 不是那条业务父子边，必须只复制业务字段；否则 trusted_parent_metadata 会把它
         # 当成伪造 parent 的根任务并拒绝后续 Input。
-        run_input = deepcopy(task.input_data)
-        run_input.pop("__workflow_parent__", None)
+        # WORKFLOW_RUN 是同一 Supervisor 下的新一轮业务运行，不是父任务的 child。
+        # 只复制业务输入，统一由 TaskTreeOrchestrator 校验并移除 child 谱系字段，避免
+        # 领域模型或新 Run 的 trusted_parent_metadata 把内部字段当成用户数据。
+        run_input = self._tree.business_input_snapshot(
+            task,
+            consumer="workflow_run_creation",
+        )
         run = TaskInstance.from_definition(
             definition,
             task_domain=task.task_domain,
@@ -4027,9 +4484,9 @@ class WorkflowEngine:
             if not ready:
                 wave_budget_exhausted = False
                 break
-            # 每一波都重新解析根记忆：前一波的只读 Handler 可能通过
-            # SkillExecutionResult.bind_subject_id 刚完成首次主体绑定。普通情况下该方法只返回
-            # 已加载根快照；child/WORKFLOW_RUN 则按 root_task_id 读取一次，不会刷新模块。
+            # 每一波都重新解析根记忆。根任务只返回创建时冻结的快照；child 和
+            # WORKFLOW_RUN 则按 root_task_id 读取同一份根快照，不会在普通推进中刷新，
+            # 更不会让某个 Handler 改写任务主体。
             memory_context = await self._memory_context_for_task(task)
 
             # Node Convergence 的 iteration 必须在 Router Agent、Subworkflow handoff
@@ -4103,8 +4560,13 @@ class WorkflowEngine:
                     ):
                         candidate = state.router_decision.selected_candidate
                     else:
+                        business_input_data = self._tree.business_input_snapshot(
+                            task,
+                            consumer=f"router:{step.id}",
+                        )
                         suggestion, decision, messages = await agent.prepare_router(
                             task=task,
+                            business_input_data=business_input_data,
                             memory_context=memory_context,
                             step=step,
                             dependency_outputs=self._control.dependency_outputs(
@@ -4129,6 +4591,7 @@ class WorkflowEngine:
                             step,
                             suggestion=suggestion,
                             memory_context=memory_context,
+                            business_input_data=business_input_data,
                         )
                 except Exception as exc:
                     try:
@@ -4144,7 +4607,7 @@ class WorkflowEngine:
                             f"{type(exc).__name__}: {exc}; usage accounting: "
                             f"{type(usage_error).__name__}: {usage_error}"
                         )
-                    _log_step_failure(
+                    failure = _log_step_failure(
                         task=task,
                         step=step,
                         stage="router",
@@ -4153,6 +4616,7 @@ class WorkflowEngine:
                     )
                     state.status = StepStatus.FAILED
                     state.error = f"{type(exc).__name__}: {exc}"
+                    state.failure = failure
                     self._mark_node_producer_failed(
                         task,
                         step_id=step.id,
@@ -4160,6 +4624,7 @@ class WorkflowEngine:
                     )
                     state.updated_at = utc_now()
                     task.error = f"router {step.id} failed: {exc}"
+                    task.failure = failure
                     self._control.refresh_summary_status(task)
                     return _AdvanceOutcome(
                         await self._fail_and_cancel_descendants(task)
@@ -4207,6 +4672,9 @@ class WorkflowEngine:
                     )
                 state.status = StepStatus.RUNNING
                 state.attempts += 1
+                # 新尝试开始时清除该步骤上一次未提交成功的局部失败投影。终态 FAILED
+                # 任务不会走到这里，因此不会抹掉已经持久化并向上传播的根因。
+                state.failure = None
                 state.execution_id = str(uuid4())
                 state.idempotency_key = idempotency_key
                 state.attempt_started_at = claim_at
@@ -4232,19 +4700,20 @@ class WorkflowEngine:
                     invoked_step.skill or "",
                     invoked_step.skill_version,
                 )
+                producer_task = self._producer_task_snapshot(task, state_step)
                 contexts.append(
                     SkillExecutionContext(
                         # Handler 能读取完整 task 快照，因此这里与显式
                         # iteration_feedback 使用同一策略。Node 关闭反馈投影时，辅助方法
                         # 只从这份深拷贝删除局部评价文字，不改持久化 task。
-                        task=self._producer_task_snapshot(task, state_step),
+                        task=producer_task,
                         memory_context=(
                             memory_context.model_copy(deep=True)
                             if memory_context is not None
                             else None
                         ),
                         step=invoked_step,
-                        input_data=deepcopy(task.input_data),
+                        input_data=deepcopy(producer_task.input_data),
                         dependency_outputs=self._control.dependency_outputs(
                             task, state_step
                         ),
@@ -4281,8 +4750,13 @@ class WorkflowEngine:
                         target.task_name,
                         target.definition_version,
                     )
+                    business_input_data = self._tree.business_input_snapshot(
+                        task,
+                        consumer=f"subworkflow:{step.id}",
+                    )
                     decision, messages = await agent.prepare_subworkflow(
                         task=task,
+                        business_input_data=business_input_data,
                         memory_context=memory_context,
                         step=step,
                         child_definition=child_definition,
@@ -4321,7 +4795,7 @@ class WorkflowEngine:
                         task,
                         step,
                         subworkflow=target,
-                        input_data=decision.input_data,
+                        input_data=decision.child_input,
                         parent_iteration=(
                             state.loop.current_iteration
                             if state.loop is not None
@@ -4340,6 +4814,7 @@ class WorkflowEngine:
                     state.input_requests = ()
                     state.confirmation_request = None
                     state.error = None
+                    state.failure = None
                     if state.loop is not None:
                         self._current_iteration_record(
                             state.loop
@@ -4370,7 +4845,7 @@ class WorkflowEngine:
                 for step, _target in subworkflow_steps:
                     state = task.steps[step.id]
                     if state.child_task_id is None:
-                        _log_step_failure(
+                        failure = _log_step_failure(
                             task=task,
                             step=step,
                             stage="subworkflow_creation",
@@ -4382,12 +4857,15 @@ class WorkflowEngine:
                         )
                         state.status = StepStatus.FAILED
                         state.error = str(exc)
+                        state.failure = failure
                         self._mark_node_producer_failed(
                             task,
                             step_id=step.id,
                             error=state.error,
                         )
                         state.updated_at = utc_now()
+                        if task.failure is None:
+                            task.failure = failure
                 task.error = str(exc)
                 self._control.refresh_summary_status(task)
                 return _AdvanceOutcome(await self._fail_and_cancel_descendants(task))
@@ -4436,7 +4914,12 @@ class WorkflowEngine:
                     current or task,
                     tuple(created_child_ids),
                 )
-            for (step, invoked_step), result in zip(skill_steps, results, strict=True):
+            for (step, invoked_step), context, result in zip(
+                skill_steps,
+                contexts,
+                results,
+                strict=True,
+            ):
                 state = task.steps[step.id]
                 # `_clear_execution_lease()` 会按安全约束清除持久化 token；日志必须先冻结
                 # 本轮 ID，才能把 Handler/协议失败与启动、心跳和 effect ledger 对齐。
@@ -4469,25 +4952,28 @@ class WorkflowEngine:
                         ),
                         reason=(f"{type(failure_error).__name__}: {failure_error}"),
                     )
-                    _log_step_failure(
+                    failure = _log_step_failure(
                         task=task,
                         step=invoked_step,
                         state_step_id=step.id,
                         stage="skill_execution",
                         error=failure_error,
                         execution_id=execution_id,
+                        handler_context=context,
                     )
                     self._control.cancel_step_interactions(
                         task, state, reason="skill execution failed"
                     )
                     state.status = StepStatus.FAILED
                     state.error = f"{type(failure_error).__name__}: {failure_error}"
+                    state.failure = failure
                     self._mark_node_producer_failed(
                         task,
                         step_id=step.id,
                         error=state.error,
                     )
                     task.error = f"step {step.id} failed: {failure_error}"
+                    task.failure = failure
                     continue
                 # `WorkflowStepExecution` 是可替换执行器与 Engine 之间的提交协议。
                 # Engine 必须根据版本化 `agent_mode` 独立复核形状：LLM 节点必须有
@@ -4543,39 +5029,15 @@ class WorkflowEngine:
                         source=f"producer for step {step.id}",
                         managed_model_call=managed_model_call,
                     )
-                    if result.result.bind_subject_id is not None:
-                        # 主体身份会决定整棵任务树能读取哪一组长期记忆，不能接受 LLM
-                        # 参数直接驱动。只有跳过 WorkflowAgent 的确定性 Handler，并且
-                        # Skill 只声明 NONE/READ 外部操作时，才允许在真实查询成功后请求
-                        # 绑定。WRITE/IRREVERSIBLE Handler 应在写入前就已有稳定主体，不能
-                        # 等外部状态已经改变后再试图确定任务身份。
-                        skill_definition = agent.skill_definition(
-                            invoked_step.skill or "",
-                            invoked_step.skill_version,
-                        )
-                        if invoked_step.agent_mode is not StepAgentMode.DISABLED:
-                            raise WorkflowStateError(
-                                "subject binding requires a direct workflow step"
-                            )
-                        if skill_definition.side_effect not in {
-                            SideEffectLevel.NONE,
-                            SideEffectLevel.READ,
-                        }:
-                            raise WorkflowStateError(
-                                "subject binding only supports NONE or READ skills"
-                            )
-                        task = await self._bind_subject_in_snapshot(
-                            task,
-                            subject_id=result.result.bind_subject_id,
-                        )
                 except Exception as exc:
-                    _log_step_failure(
+                    failure = _log_step_failure(
                         task=task,
                         step=invoked_step,
                         state_step_id=step.id,
                         stage="execution_contract",
                         error=exc,
                         execution_id=execution_id,
+                        handler_context=context,
                     )
                     self._control.cancel_step_interactions(
                         task,
@@ -4584,6 +5046,7 @@ class WorkflowEngine:
                     )
                     state.status = StepStatus.FAILED
                     state.error = f"{type(exc).__name__}: {exc}"
+                    state.failure = failure
                     self._mark_node_producer_failed(
                         task,
                         step_id=step.id,
@@ -4592,6 +5055,7 @@ class WorkflowEngine:
                     task.error = (
                         f"step {step.id} execution contract was rejected: {exc}"
                     )
+                    task.failure = failure
                     continue
                 # 只追加该 TaskInstance 自己的 Agent 消息。child 任务的消息会保存在
                 # child.agent_messages，父步骤只在完成时接收 child 的结构化 output。
@@ -4611,7 +5075,7 @@ class WorkflowEngine:
                     # `validate_execution_decision()` 虽能校验 Tool scope，却不能替代
                     # 步骤可跳过策略，所以提交前必须再次检查定义。
                     if not invoked_step.allow_skip:
-                        _log_step_failure(
+                        failure = _log_step_failure(
                             task=task,
                             step=invoked_step,
                             state_step_id=step.id,
@@ -4620,6 +5084,7 @@ class WorkflowEngine:
                                 f"required workflow step {step.id!r} cannot be skipped"
                             ),
                             execution_id=execution_id,
+                            handler_context=context,
                         )
                         self._control.cancel_step_interactions(
                             task,
@@ -4630,12 +5095,14 @@ class WorkflowEngine:
                         state.error = (
                             f"required workflow step {step.id!r} cannot be skipped"
                         )
+                        state.failure = failure
                         self._mark_node_producer_failed(
                             task,
                             step_id=step.id,
                             error=state.error,
                         )
                         task.error = f"step {step.id} failed: {state.error}"
+                        task.failure = failure
                         continue
                     self._control.cancel_step_interactions(
                         task,

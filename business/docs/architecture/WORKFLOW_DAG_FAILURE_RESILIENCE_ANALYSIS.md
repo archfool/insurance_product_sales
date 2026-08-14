@@ -4,6 +4,12 @@
 > 分析与建议范围：仅限 `business/`，不修改 DeerFlow、LangChain、LangGraph。  
 > 文档状态：分析完成；本文在代码核查过程中按阶段持续更新，并保留阶段性结论。
 
+> **当前代码说明（2026-08-12）**：本文记录的是技术重试尚未实现时的历史分析，后文
+> 出现的 `SkillDefinition.max_attempts` 已从当前模型删除，旧 `timeout_seconds` 也已拆成
+> `agent_timeout_seconds` 与 `handler_timeout_seconds`。删除原因是避免一个没有执行器、
+> 退避、副作用和恢复语义的字段让定义作者误以为系统已经会重试。未来若实施本文提出的
+> 持久化 RetryPolicy，应作为完整新协议设计，不能通过恢复旧字段直接开启。
+
 ## 1. 问题与目标
 
 长任务 DAG 在中后段失败时，最差的体验不是“某次 Tool 调用报错”，而是：

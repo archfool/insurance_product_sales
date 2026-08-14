@@ -8,7 +8,7 @@ Repository 而没有本模块，应用服务仍然只能像旧的客户档案代
 本模块用三个层次补齐这条能力链：
 
 * ``SubjectMemoryModule`` 封装一种记忆的类型、说明、Schema 与类型化读取方法；
-* ``MutableSubjectMemoryModule`` 在只读能力之上统一提供文档级创建、更新和删除；
+* ``MutableSubjectMemoryModule`` 在只读能力之上统一提供正式文档 CRUD 和草稿生命周期；
 * ``SubjectMemoryModuleSnapshot`` 把某个客户在任务启动时的记忆固化为可序列化快照；
 * ``SubjectMemoryCatalog`` 收集启动时关联的任意多个模块，并为工作流一次性读取全部
   快照。
@@ -16,8 +16,8 @@ Repository 而没有本模块，应用服务仍然只能像旧的客户档案代
 ``SubjectMemoryCatalog`` 只负责启动期装配和读取，不提供运行时注册或写入入口。公共
 可写基类只接收经过 ``data_model`` 校验的完整文档；具体模块仍可通过钩子维护不可变
 身份、来源和删除限制，``SubjectMemoryRepository`` 则承担所有者隔离、版本控制、逻辑
-删除与审计。这样新增记忆时无需重写存储编排，也不会向调用方暴露“任意修改 JSON 字段”
-的危险通用协议。
+删除、草稿 revision 与审计。这样新增记忆时无需重写存储编排，也不会向调用方暴露
+“任意修改 JSON 字段”的危险通用协议。
 """
 
 from __future__ import annotations
@@ -34,16 +34,75 @@ from business_platform.subject_memory.models import (
     DeletedSubjectMemoryDocument,
     MemoryDocumentStatus,
     MemoryUpdateSource,
-    SubjectMemoryCandidate,
     SubjectMemoryDocument,
+    SubjectMemoryDraft,
+    SubjectMemoryDraftOperation,
+    SubjectMemoryDraftRevision,
+    SubjectMemoryDraftStatus,
 )
 from business_platform.subject_memory.repository import (
     MemoryConflictError,
     SubjectMemoryRepository,
-    apply_json_pointer_patch,
 )
 
 MemoryModelT = TypeVar("MemoryModelT", bound=BaseModel)
+
+
+def _pointer_token(value: str) -> str:
+    """把一个对象键编码为 JSON Pointer token，仅供 Repository 内部审计 Patch 使用。"""
+
+    return value.replace("~", "~0").replace("/", "~1")
+
+
+def _changed_document_paths(
+    current: Any,
+    proposed: Any,
+    *,
+    path: str = "",
+) -> tuple[str, ...]:
+    """递归计算完整旧/新文档之间稳定、可读的变化路径。
+
+    字典会继续比较子键；列表按整体字段处理，因为列表下标并不是稳定业务身份。调用方
+    从不提交这些路径，它们只用于领域钩子维护字段证据和审计说明。
+    """
+
+    if current == proposed:
+        return ()
+    if isinstance(current, dict) and isinstance(proposed, dict):
+        if current.keys() != proposed.keys():
+            return (path or "",)
+        changed: list[str] = []
+        for key in sorted(current):
+            child_path = f"{path}/{_pointer_token(key)}"
+            changed.extend(
+                _changed_document_paths(
+                    current[key],
+                    proposed[key],
+                    path=child_path,
+                )
+            )
+        return tuple(changed)
+    return (path or "",)
+
+
+def _document_update_patch(
+    current: dict[str, Any],
+    proposed: dict[str, Any],
+) -> dict[str, Any]:
+    """根据完整文档在内部生成 Repository Patch，绝不接收调用方字段操作。
+
+    Pydantic 文档通常拥有稳定的顶层字段集合，此时只替换真正变化的顶层值，revision
+    不必重复整份文档。若某个允许 extra 的 Model 改变了顶层键集合，则安全退回根替换；
+    这仍然是由完整旧/新文档自动推导的内部表示，不会重新公开 Patch API。
+    """
+
+    if current.keys() != proposed.keys():
+        return {"": proposed}
+    return {
+        f"/{_pointer_token(key)}": proposed[key]
+        for key in sorted(current)
+        if current[key] != proposed[key]
+    }
 
 
 class MemoryModuleNotRegisteredError(KeyError):
@@ -118,28 +177,35 @@ class TypedSubjectMemoryDocument(BaseModel, Generic[MemoryModelT]):
     updated_at: datetime
 
 
-class SubjectMemoryUpdateResult(BaseModel, Generic[MemoryModelT]):
-    """统一表达“直接提交成功”或“等待 Candidate 审核”两种更新结果。
+class TypedSubjectMemoryDraft(BaseModel, Generic[MemoryModelT]):
+    """通过具体领域 Schema 校验后的主体记忆草稿。
 
-    明确事实和权威接口更新会返回 ``document``；模型推断更新只返回 ``candidate``。
-    使用带约束的命名字段比裸二元组更不容易被调用方写反，也能让新记忆模块直接复用
-    Candidate 策略，而不必再定义一套领域专属返回协议。
+    Repository 必须保持通用，所以 ``SubjectMemoryDraft.data`` 是 JSON 对象；服务与
+    Workflow 不能直接使用这份无类型数据。本模型把它恢复成 ``CustomerProfile`` 等
+    领域对象，同时保留 Draft scope、revision、基线版本和生命周期，避免每个业务模块
+    重复编写类型恢复与身份复核代码。
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    document: TypedSubjectMemoryDocument[MemoryModelT] | None = None
-    candidate: SubjectMemoryCandidate | None = None
-
-    @model_validator(mode="after")
-    def validate_exact_result(self) -> SubjectMemoryUpdateResult[MemoryModelT]:
-        """一次更新必须且只能产生一种结果。"""
-
-        if (self.document is None) == (self.candidate is None):
-            raise ValueError(
-                "memory update result requires exactly one document or candidate"
-            )
-        return self
+    id: str = Field(min_length=1)
+    owner_id: str = Field(min_length=1)
+    subject_id: str = Field(min_length=1)
+    memory_type: str = Field(min_length=1)
+    draft_scope_id: str = Field(min_length=1)
+    operation: SubjectMemoryDraftOperation
+    status: SubjectMemoryDraftStatus
+    revision: int = Field(ge=1)
+    base_document_version: int | None = Field(default=None, ge=1)
+    data: MemoryModelT
+    source: MemoryUpdateSource
+    reason: str = ""
+    thread_id: str | None = None
+    task_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    resolved_at: datetime | None = None
+    committed_document_version: int | None = Field(default=None, ge=1)
 
 
 class SubjectMemoryModule(ABC, Generic[MemoryModelT]):
@@ -194,7 +260,7 @@ class SubjectMemoryModule(ABC, Generic[MemoryModelT]):
 
         默认实现不增加规则，因为不是每种文档都把 ``subject_id`` 重复存进数据正文。
         例如客户档案模块会覆写它并保证 ``CustomerProfile.customer_id == subject_id``。
-        该钩子会用于读取、创建、更新和 Candidate 接受，避免只在某一个入口校验身份。
+        该钩子会用于读取、创建、更新和 Draft 提交，避免只在某一个入口校验身份。
         """
 
     def _typed_document(
@@ -226,6 +292,44 @@ class SubjectMemoryModule(ABC, Generic[MemoryModelT]):
             data=data,
             created_at=raw.created_at,
             updated_at=raw.updated_at,
+        )
+
+    def _typed_draft(
+        self, raw: SubjectMemoryDraft
+    ) -> TypedSubjectMemoryDraft[MemoryModelT]:
+        """复核草稿 scope、Schema 和正文身份，再恢复为领域类型。"""
+
+        if raw.memory_type != self.memory_type:
+            raise ValueError(
+                "memory repository returned a draft with unexpected memory_type: "
+                f"{raw.memory_type} != {self.memory_type}"
+            )
+        data = self.data_model.model_validate(raw.data)
+        self._validate_document_identity(
+            owner_id=raw.owner_id,
+            subject_id=raw.subject_id,
+            document=data,
+        )
+        draft_result_model = TypedSubjectMemoryDraft[self.data_model]
+        return draft_result_model(
+            id=raw.id,
+            owner_id=raw.owner_id,
+            subject_id=raw.subject_id,
+            memory_type=raw.memory_type,
+            draft_scope_id=raw.draft_scope_id,
+            operation=raw.operation,
+            status=raw.status,
+            revision=raw.revision,
+            base_document_version=raw.base_document_version,
+            data=data,
+            source=raw.source,
+            reason=raw.reason,
+            thread_id=raw.thread_id,
+            task_id=raw.task_id,
+            created_at=raw.created_at,
+            updated_at=raw.updated_at,
+            resolved_at=raw.resolved_at,
+            committed_document_version=raw.committed_document_version,
         )
 
     async def read_document(
@@ -276,16 +380,16 @@ class SubjectMemoryModule(ABC, Generic[MemoryModelT]):
 
 
 class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
-    """为可写记忆统一实现安全的文档级 CRUD 和 Candidate 审核。
+    """为可写记忆统一实现安全的文档级 CRUD 和 Draft 生命周期。
 
     调用方只能提交完整 Pydantic 文档，不能通过本类直接发起字段级 ADD、REPLACE 或
     REMOVE。基类会执行完整 Schema、身份钩子、乐观锁和来源分流；Repository 再负责
     原子持久化、revision 与逻辑删除。具体模块通常只需声明 Schema 并覆写少量领域钩子，
     就能获得一致的创建、读取、整文档更新和删除能力。
 
-    如果没有该类，每个领域模块都要重复判断 ``MODEL_INFERENCE``、构造根替换 Patch、
-    恢复 Pydantic 对象并注入 Candidate validator。复制出来的实现很容易漏掉其中一个
-    安全步骤，导致不同记忆类型拥有不同的并发或审核语义。
+    如果没有该类，每个领域模块都要重复处理 ``MODEL_INFERENCE`` 草稿、根据完整旧/新文档
+    生成内部审计差异、恢复 Pydantic 对象并注入 Draft validator。复制出来的实现
+    很容易漏掉其中一个安全步骤，导致不同记忆类型拥有不同的并发或审核语义。
     """
 
     def _validate_create_document(
@@ -298,6 +402,20 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
     ) -> None:
         """供领域模块增加创建规则；公共默认实现没有额外限制。"""
 
+    def _prepare_create_document(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        document: MemoryModelT,
+        source: MemoryUpdateSource,
+        reason: str,
+    ) -> MemoryModelT:
+        """允许领域模块在创建前补充由系统维护的完整文档字段。"""
+
+        del owner_id, subject_id, source, reason
+        return document
+
     def _validate_update_document(
         self,
         *,
@@ -307,6 +425,25 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
     ) -> None:
         """供领域模块校验整文档更新；公共默认实现没有额外限制。"""
 
+    def _prepare_update_document(
+        self,
+        *,
+        current: TypedSubjectMemoryDocument[MemoryModelT],
+        document: MemoryModelT,
+        source: MemoryUpdateSource,
+        reason: str,
+        changed_paths: tuple[str, ...],
+    ) -> MemoryModelT:
+        """允许领域模块根据完整文档差异补充由系统维护的字段。
+
+        默认实现原样返回文档。客户档案模块会在这里维护 ``field_evidence``；调用方仍只
+        提交完整业务文档，不能提供 Repository Patch。返回值稍后会再次经过 ``data_model``
+        和身份校验，因此钩子也不能保存另一种未受检结构。
+        """
+
+        del current, source, reason, changed_paths
+        return document
+
     def _validate_delete_document(
         self,
         *,
@@ -315,21 +452,21 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
     ) -> None:
         """供领域模块禁止特定来源或状态删除；公共默认实现没有额外限制。"""
 
-    def _validate_candidate_document(
+    def _validate_draft_document(
         self,
         owner_id: str,
         subject_id: str,
         memory_type: str,
         data: dict[str, Any],
     ) -> None:
-        """在 Candidate 真正提交前重新执行 Schema、类型和身份校验。
+        """在 Draft 真正提交前重新执行 Schema、类型和身份校验。
 
-        Candidate 可能等待很久才被接受。把 validator 统一放在公共基类中，可以确保
-        等待期间 Schema 或领域身份规则发生变化时，旧候选不会绕过最新边界。
+        Draft 可能经过多轮修改并等待很久才提交。把 validator 统一放在公共基类中，
+        可以确保等待期间 Schema 或领域身份规则变化时，旧草稿不会绕过最新边界。
         """
 
         if memory_type != self.memory_type:
-            raise ValueError("candidate memory_type does not match memory module")
+            raise ValueError("draft memory_type does not match memory module")
         document = self.data_model.model_validate(data)
         self._validate_document_identity(
             owner_id=owner_id,
@@ -350,7 +487,15 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
     ) -> TypedSubjectMemoryDocument[MemoryModelT]:
         """创建一份完整文档；同一 scope 已存在或已逻辑删除时都不会静默覆盖。"""
 
-        validated = self.data_model.model_validate(document)
+        submitted = self.data_model.model_validate(document)
+        prepared = self._prepare_create_document(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            document=submitted,
+            source=source,
+            reason=reason,
+        )
+        validated = self.data_model.model_validate(prepared)
         self._validate_document_identity(
             owner_id=owner_id,
             subject_id=subject_id,
@@ -385,90 +530,55 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
         reason: str = "",
         thread_id: str | None = None,
         task_id: str | None = None,
-    ) -> SubjectMemoryUpdateResult[MemoryModelT]:
-        """以完整新文档更新当前版本，或把模型推断暂存为 Candidate。
+    ) -> TypedSubjectMemoryDocument[MemoryModelT]:
+        """以完整新文档直接更新当前正式版本。
 
         ``expected_version`` 是调用方读取旧文档时拿到的版本。即使传入的是完整文档，
-        Repository 仍会做 CAS，避免另一个请求已经更新后被整份覆盖。
+        Repository 仍会做 CAS，避免另一个请求已经更新后被整份覆盖。未经确认的
+        ``MODEL_INFERENCE`` 必须使用本类的 Draft API，不能再通过返回类型暗中分流成
+        旧的一次性 Candidate。
         """
 
         current = await self.read_document(owner_id=owner_id, subject_id=subject_id)
         if current is None:
             raise KeyError(f"subject memory document not found: {subject_id}")
-        validated = self.data_model.model_validate(document)
-        # 根路径替换只是 Repository 内部的默认持久化表示。模块调用方只看到完整文档
-        # API，不会因此获得任意 JSON Pointer 字段写入能力。
-        root_replacement = {"": validated.model_dump(mode="json")}
-        return await self._persist_validated_update(
-            current=current,
-            expected_version=expected_version,
-            document=validated,
-            source=source,
-            reason=reason,
-            thread_id=thread_id,
-            task_id=task_id,
-            repository_patch=root_replacement,
-        )
-
-    async def _persist_validated_update(
-        self,
-        *,
-        current: TypedSubjectMemoryDocument[MemoryModelT],
-        expected_version: int,
-        document: MemoryModelT,
-        source: MemoryUpdateSource,
-        reason: str,
-        thread_id: str | None,
-        task_id: str | None,
-        repository_patch: dict[str, Any],
-    ) -> SubjectMemoryUpdateResult[MemoryModelT]:
-        """提交已校验的完整文档，并允许领域适配层保留原有审计 Patch。
-
-        这是受保护的扩展点，不是字段级公共 CRUD。当前客户档案旧接口仍接收用户点名
-        字段的 Patch；如果强制改成根替换，HTTP/Tool 返回的 Candidate 和 revision 会
-        突然包含整份档案。领域适配层可把原 Patch 传到这里，但基类会重新应用它，并
-        要求结果与 ``document`` 的规范化完整 JSON 完全相同。因此调用方不能借该入口
-        提交一份通过 Schema 校验的文档、却让 Repository 实际保存另一份数据。
-        """
-
         if current.version != expected_version:
             raise MemoryConflictError("subject memory version changed")
+        submitted = self.data_model.model_validate(document)
         self._validate_document_identity(
             owner_id=current.owner_id,
             subject_id=current.subject_id,
-            document=document,
+            document=submitted,
+        )
+        current_json = current.data.model_dump(mode="json")
+        submitted_json = submitted.model_dump(mode="json")
+        changed_paths = _changed_document_paths(current_json, submitted_json)
+        if not changed_paths:
+            raise ValueError("complete document update does not contain any changes")
+        prepared = self._prepare_update_document(
+            current=current,
+            document=submitted,
+            source=source,
+            reason=reason,
+            changed_paths=changed_paths,
+        )
+        validated = self.data_model.model_validate(prepared)
+        self._validate_document_identity(
+            owner_id=current.owner_id,
+            subject_id=current.subject_id,
+            document=validated,
         )
         self._validate_update_document(
             current=current,
-            document=document,
+            document=validated,
             source=source,
         )
-        patched_data = apply_json_pointer_patch(
-            current.data.model_dump(mode="json"), repository_patch
-        )
-        normalized_patched = self.data_model.model_validate(patched_data).model_dump(
-            mode="json"
-        )
-        normalized_document = document.model_dump(mode="json")
-        if normalized_patched != normalized_document:
-            raise ValueError(
-                "repository patch result does not match validated complete document"
-            )
-
-        if source is MemoryUpdateSource.MODEL_INFERENCE:
-            candidate = await self._repository.propose_candidate(
-                owner_id=current.owner_id,
-                subject_id=current.subject_id,
-                memory_type=self.memory_type,
-                base_version=expected_version,
-                patch=repository_patch,
-                source=source,
-                reason=reason,
-                thread_id=thread_id,
-                task_id=task_id,
-            )
-            update_result_model = SubjectMemoryUpdateResult[self.data_model]
-            return update_result_model(candidate=candidate)
+        normalized_document = validated.model_dump(mode="json")
+        if normalized_document == current_json:
+            # 领域钩子可以规范化或撤销某些提交值。规范化后若与当前文档完全相同，就不应
+            # 生成空草稿或只增加版本号的 revision；调用方应把它当作无实际变化。
+            raise ValueError("complete document update does not contain any changes")
+        repository_patch = _document_update_patch(current_json, normalized_document)
 
         raw = await self._repository.apply_patch(
             owner_id=current.owner_id,
@@ -481,8 +591,7 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
             thread_id=thread_id,
             task_id=task_id,
         )
-        update_result_model = SubjectMemoryUpdateResult[self.data_model]
-        return update_result_model(document=self._typed_document(raw))
+        return self._typed_document(raw)
 
     async def delete_document(
         self,
@@ -514,46 +623,256 @@ class MutableSubjectMemoryModule(SubjectMemoryModule[MemoryModelT], ABC):
             task_id=task_id,
         )
 
-    async def list_document_candidates(
+    async def create_document_draft(
         self,
         *,
         owner_id: str,
         subject_id: str,
-        pending_only: bool = False,
-        after_created_at: datetime | None = None,
-        after_id: str | None = None,
-        limit: int = 100,
-    ) -> list[SubjectMemoryCandidate]:
-        """读取该文档的 Candidate 历史；它不改变任何正式文档状态。"""
+        draft_scope_id: str,
+        document: MemoryModelT | dict[str, Any],
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT]:
+        """创建尚未影响正式文档的 CREATE Draft。
 
-        return await self._repository.list_candidates(
+        领域准备钩子在草稿落盘前执行，使系统维护字段也进入稳定 revision。正式文档
+        是否仍不存在会由 Repository 在同一原子边界复核；本方法不会调用
+        ``create_document``，因此模型生成内容不会在用户确认前写入权威资料。
+        """
+
+        submitted = self.data_model.model_validate(document)
+        prepared = self._prepare_create_document(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            document=submitted,
+            source=source,
+            reason=reason,
+        )
+        validated = self.data_model.model_validate(prepared)
+        self._validate_document_identity(
+            owner_id=owner_id, subject_id=subject_id, document=validated
+        )
+        self._validate_create_document(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            document=validated,
+            source=source,
+        )
+        raw = await self._repository.create_draft(
             owner_id=owner_id,
             subject_id=subject_id,
             memory_type=self.memory_type,
-            pending_only=pending_only,
-            after_created_at=after_created_at,
-            after_id=after_id,
-            limit=limit,
+            draft_scope_id=draft_scope_id,
+            operation=SubjectMemoryDraftOperation.CREATE,
+            base_document_version=None,
+            data=validated.model_dump(mode="json"),
+            source=source,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
         )
+        return self._typed_draft(raw)
 
-    async def accept_document_candidate(
-        self, candidate_id: str, *, owner_id: str
-    ) -> TypedSubjectMemoryDocument[MemoryModelT]:
-        """接受一个仍有效的 Candidate，并返回类型化的新版本文档。"""
+    async def create_update_draft_from_document(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        draft_scope_id: str,
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT]:
+        """把当前正式文档复制为 UPDATE Draft，并固定其正式版本基线。"""
 
-        raw = await self._repository.accept_candidate(
-            candidate_id,
+        current = await self.read_document(owner_id=owner_id, subject_id=subject_id)
+        if current is None:
+            raise KeyError(f"subject memory document not found: {subject_id}")
+        raw = await self._repository.create_draft(
             owner_id=owner_id,
-            validator=self._validate_candidate_document,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            draft_scope_id=draft_scope_id,
+            operation=SubjectMemoryDraftOperation.UPDATE,
+            base_document_version=current.version,
+            data=current.data.model_dump(mode="json"),
+            source=source,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
+        )
+        return self._typed_draft(raw)
+
+    async def read_active_document_draft(
+        self,
+        *,
+        owner_id: str,
+        subject_id: str,
+        draft_scope_id: str,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT] | None:
+        """读取精确工作区的活动草稿；终态草稿不会被重新使用。"""
+
+        raw = await self._repository.get_active_draft(
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            draft_scope_id=draft_scope_id,
+        )
+        return None if raw is None else self._typed_draft(raw)
+
+    async def read_document_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT] | None:
+        """按完整 scope 读取任意状态草稿，主要用于审计和精确提交前检查。"""
+
+        raw = await self._repository.get_draft(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+        )
+        return None if raw is None else self._typed_draft(raw)
+
+    async def replace_document_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        expected_revision: int,
+        document: MemoryModelT | dict[str, Any],
+        source: MemoryUpdateSource,
+        reason: str = "",
+        thread_id: str | None = None,
+        task_id: str | None = None,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT]:
+        """整文档修订活动草稿，并让旧 revision 保持不可变。"""
+
+        current_draft = await self.read_document_draft(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+        )
+        if (
+            current_draft is None
+            or current_draft.status is not SubjectMemoryDraftStatus.ACTIVE
+        ):
+            raise KeyError("active subject memory draft not found")
+        if current_draft.revision != expected_revision:
+            raise MemoryConflictError("subject memory draft revision changed")
+        submitted = self.data_model.model_validate(document)
+        current_json = current_draft.data.model_dump(mode="json")
+        submitted_json = submitted.model_dump(mode="json")
+        changed_paths = _changed_document_paths(current_json, submitted_json)
+        if not changed_paths:
+            raise ValueError("draft replacement does not contain any changes")
+
+        # UPDATE Draft 沿用正式文档的领域更新钩子；CREATE Draft 没有正式版本，但仍需
+        # 保持系统维护字段不可由模型直接篡改，因此构造只读的类型化基线供同一钩子使用。
+        baseline = TypedSubjectMemoryDocument[self.data_model](
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            version=current_draft.base_document_version or 1,
+            data=current_draft.data,
+            created_at=current_draft.created_at,
+            updated_at=current_draft.updated_at,
+        )
+        prepared = self._prepare_update_document(
+            current=baseline,
+            document=submitted,
+            source=source,
+            reason=reason,
+            changed_paths=changed_paths,
+        )
+        validated = self.data_model.model_validate(prepared)
+        self._validate_document_identity(
+            owner_id=owner_id, subject_id=subject_id, document=validated
+        )
+        self._validate_update_document(
+            current=baseline,
+            document=validated,
+            source=source,
+        )
+        raw = await self._repository.replace_draft(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            expected_revision=expected_revision,
+            data=validated.model_dump(mode="json"),
+            source=source,
+            reason=reason,
+            thread_id=thread_id,
+            task_id=task_id,
+        )
+        return self._typed_draft(raw)
+
+    async def commit_document_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        expected_revision: int,
+    ) -> TypedSubjectMemoryDocument[MemoryModelT]:
+        """提交精确 Draft revision；CREATE/UPDATE 并发规则由 Repository 原子执行。"""
+
+        raw = await self._repository.commit_draft(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            expected_revision=expected_revision,
+            validator=self._validate_draft_document,
         )
         return self._typed_document(raw)
 
-    async def reject_document_candidate(
-        self, candidate_id: str, *, owner_id: str
-    ) -> SubjectMemoryCandidate:
-        """拒绝一个 Candidate，不修改正式文档和文档版本。"""
+    async def discard_document_draft(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        expected_revision: int,
+    ) -> TypedSubjectMemoryDraft[MemoryModelT]:
+        """放弃精确 Draft revision，不修改正式文档。"""
 
-        return await self._repository.reject_candidate(candidate_id, owner_id=owner_id)
+        raw = await self._repository.discard_draft(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            expected_revision=expected_revision,
+        )
+        return self._typed_draft(raw)
+
+    async def list_document_draft_revisions(
+        self,
+        draft_id: str,
+        *,
+        owner_id: str,
+        subject_id: str,
+        after_revision: int = 0,
+        limit: int = 100,
+    ) -> list[SubjectMemoryDraftRevision]:
+        """读取草稿的完整 revision 历史；不改变草稿或正式文档。"""
+
+        return await self._repository.list_draft_revisions(
+            draft_id,
+            owner_id=owner_id,
+            subject_id=subject_id,
+            memory_type=self.memory_type,
+            after_revision=after_revision,
+            limit=limit,
+        )
 
 
 class SubjectMemoryCatalog:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Self
+from typing import Any, Self
 
 from business_platform.workflows.agent import (
     WorkflowAgent,
@@ -54,6 +54,16 @@ from business_platform.workflows.registry import (
     SkillRegistry,
 )
 from business_platform.workflows.repository import TaskFocusRepository, TaskRepository
+
+
+# `insurance_coverage_review` 已经没有产品 Tool 配置入口，用户要求把它作为只读历史模块，
+# 不再为新的公共合同做常规改造。这里的精确例外同时跳过新增的模型输入
+# Schema 和 ``output_model`` 审计；它只服务于保留历史代码，不会让任何新 Workflow
+# 省略输入、输出合同，也不会把该模块重新暴露为 Lead Tool。
+_RETIRED_OUTPUT_CONTRACT_EXEMPTION = (
+    "insurance",
+    "insurance-coverage-review",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +404,8 @@ class WorkflowCatalog:
         """
 
         missing: list[str] = []
+        missing_output_contracts: list[str] = []
+        invalid_model_contract_schemas: list[str] = []
         invalid_evaluator_references: list[str] = []
         registrations_by_key = {
             registration.definition.key: registration
@@ -401,6 +413,62 @@ class WorkflowCatalog:
         }
         for registration in self._registrations:
             definition = registration.definition
+            is_retired_output_contract_exemption = (
+                definition.workflow_namespace,
+                definition.name,
+            ) == _RETIRED_OUTPUT_CONTRACT_EXEMPTION
+            if not is_retired_output_contract_exemption:
+                # ``TaskDefinition.input_model`` 既会接收根任务输入，也会作为父
+                # ``WorkflowAgent`` 生成 Subworkflow ``child_input`` 时看到的合同；
+                # 因此它和 Skill 输入一样，都必须在装配期排除 Any、裸 dict 和开放对象。
+                invalid_model_contract_schemas.extend(
+                    _audit_model_visible_schema(
+                        definition.input_json_schema(),
+                        contract=(
+                            f"{definition.workflow_namespace}:{definition.name}@"
+                            f"{definition.version} task input"
+                        ),
+                    )
+                )
+                if definition.result_model is not None:
+                    invalid_model_contract_schemas.extend(
+                        _audit_model_visible_schema(
+                            definition.result_json_schema(),
+                            contract=(
+                                f"{definition.workflow_namespace}:{definition.name}@"
+                                f"{definition.version} task result"
+                            ),
+                        )
+                    )
+                for binding in registration.skills:
+                    if binding.definition.output_model is None:
+                        missing_output_contracts.append(
+                            f"{definition.workflow_namespace}:{definition.name}@"
+                            f"{definition.version} -> {binding.definition.name}@"
+                            f"{binding.definition.version}"
+                        )
+                    invalid_model_contract_schemas.extend(
+                        _audit_model_visible_schema(
+                            binding.definition.input_json_schema(),
+                            contract=(
+                                f"{definition.workflow_namespace}:{definition.name}@"
+                                f"{definition.version} -> {binding.definition.name}@"
+                                f"{binding.definition.version} input"
+                            ),
+                        )
+                    )
+                    if binding.definition.output_model is not None:
+                        invalid_model_contract_schemas.extend(
+                            _audit_model_visible_schema(
+                                binding.definition.output_model.model_json_schema(),
+                                contract=(
+                                    f"{definition.workflow_namespace}:"
+                                    f"{definition.name}@{definition.version} -> "
+                                    f"{binding.definition.name}@"
+                                    f"{binding.definition.version} output"
+                                ),
+                            )
+                        )
             skill_keys = {binding.definition.key for binding in registration.skills}
             router_names = {binding.name for binding in registration.routers}
             evaluators_by_key = {
@@ -505,6 +573,16 @@ class WorkflowCatalog:
             raise ValueError(
                 "workflow registration has unresolved local references: "
                 + ", ".join(missing)
+            )
+        if missing_output_contracts:
+            raise ValueError(
+                "maintained workflow skills require output_model: "
+                + ", ".join(missing_output_contracts)
+            )
+        if invalid_model_contract_schemas:
+            raise ValueError(
+                "workflow model-visible contract schema audit failed: "
+                + "; ".join(invalid_model_contract_schemas)
             )
         if invalid_evaluator_references:
             raise ValueError(
@@ -642,3 +720,63 @@ class WorkflowCatalog:
                 "workflow convergence exceeds max_side_effect_level: "
                 + ", ".join(sorted(violations))
             )
+
+
+def _audit_model_visible_schema(
+    schema: dict[str, Any],
+    *,
+    contract: str,
+) -> list[str]:
+    """递归检查 Workflow 模型需要生成或继续消费的合同 Schema。
+
+    ``BaseModel`` 只能说明对象“可以被 Pydantic 校验”，不能保证模型生成或消费的结构
+    足够明确。``Any`` 会投影为空 ``{}``，裸 ``dict`` 会投影为允许任意键值的 object，
+    未设置 ``extra="forbid"`` 的普通对象也会默许未知字段。三者都会把本应由代码确定的
+    协议边界推回给 LLM 或 Handler 猜测。
+
+    Handler 输出仍由 ``output_model`` 在执行后校验，而且输出失败绝不会重放可能已经
+    产生副作用的 Handler。启动期额外检查输出的原因是：成功结果会作为依赖快照进入后续
+    ``WorkflowAgent``，因此任意字典和开放对象同样会破坏模型可见合同。
+    """
+
+    errors: list[str] = []
+
+    def visit(value: Any, path: str) -> None:
+        if isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, f"{path}[{index}]")
+            return
+        if not isinstance(value, dict):
+            return
+        if not value:
+            errors.append(f"{contract}{path} is an unconstrained Any schema")
+            return
+        if value.get("type") == "object":
+            additional = value.get("additionalProperties")
+            properties = value.get("properties")
+            if isinstance(properties, dict):
+                if additional is not False:
+                    errors.append(
+                        f"{contract}{path} object must set additionalProperties=false"
+                    )
+            elif additional in (None, True, {}):
+                errors.append(f"{contract}{path} contains an unconstrained dict")
+        for key, item in value.items():
+            if key in {"title", "description", "default", "examples"}:
+                continue
+            if key in {"properties", "$defs", "patternProperties", "dependentSchemas"}:
+                # 这里的 dict 是名称到 Schema 的索引容器，不是业务 Schema 本身。
+                # 封闭的空参数模型会产生合法的 ``properties: {}``，不能把它误报为 Any。
+                if isinstance(item, dict):
+                    for name, child_schema in item.items():
+                        visit(child_schema, f"{path}/{key}/{name}")
+                continue
+            if key == "discriminator":
+                # discriminator.mapping 中保存的是分支到 ``$ref`` 的字符串索引。
+                continue
+            visit(item, f"{path}/{key}")
+
+    if schema.get("type") != "object":
+        errors.append(f"{contract} root must be a JSON object")
+    visit(schema, "$")
+    return errors

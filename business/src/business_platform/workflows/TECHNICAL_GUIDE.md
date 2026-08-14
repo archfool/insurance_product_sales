@@ -77,7 +77,7 @@ orchestration.py / execution.py / effects.py → engine.py → repository.py →
 | --- | --- | --- |
 | `TaskDefinition` | `name`、`version`、`steps`、`input_model`、`convergence`、`result_step_id`、`result_model`、`loop_budget` | DAG 合法；配置 Workflow Convergence 时拥有唯一、受检的正式结果契约 |
 | `WorkflowStep` | `id`、`kind`、Skill 或 `subworkflow`、`depends_on`、`agent_mode`、`convergence` | 描述一个节点、直接依赖、执行模式及可选 Node Convergence |
-| `SkillDefinition` | 名称/版本、`input_model`、工具/副作用/超时元数据 | 生成 Tool Schema，并提供服务端 Pydantic Validator |
+| `SkillDefinition` | 名称/版本、`input_model`、`output_model`、工具/副作用/超时元数据 | 生成 Tool 输入 Schema，并在 Handler 前校验输入、Handler 后校验正式 Candidate 输出 |
 | `ConvergencePolicy` | Evaluator、Producer 反馈开关、局部预算、外部操作上限、耗尽与评价错误策略 | 静态限定 Node 或 Workflow Loop 的评价、反馈投影和停止边界 |
 | `EvaluatorDefinition` | Rule/AI/Human/External/Composite 的名称、版本与协议参数 | 让 Catalog 能在启动期完成引用和能力校验 |
 
@@ -95,9 +95,11 @@ Pydantic 校验；普通 Skill Handler 的存在性由 `WorkflowCatalog` 校验�
 - 部署升级时必须继续注册历史定义版本，否则旧任务会在 `advance()` 取定义时失败。
 
 `DefinitionRegistry` 的“最新”仅表示最后注册的同名定义，而非语义版本号比较。
-`ConfigDict(frozen=True)` 禁止替换模型顶层字段；`input_model` 保存 Python Model 类，
-其 JSON Schema 在需要时重新生成，而 `output_schema` 等字典字段仍是可变对象。应用层
-应把已发布 Definition 及其嵌套元数据都视为不可修改的版本化配置。
+`ConfigDict(frozen=True)` 禁止替换模型顶层字段；`input_model` 和 `output_model`
+都保存 Python Model 类，其 JSON Schema 在需要时重新生成。当前代码已删除
+无统一运行时语义的手写 `output_schema` 字典；活动 Skill 必须使用正式
+`output_model`。应用层应把已发布 Definition 及其嵌套元数据都视为不可修改的
+版本化配置。
 
 ### 3.2 运行时实例层
 
@@ -134,12 +136,12 @@ Handler 必须返回 `SkillNeedsInput` 或 `SkillCandidate`。`SkillNeedsInput.c
 `root_task_id + owner_id + task_domain` 读取根快照。
 
 应用启动时，`WorkflowTaskService(memory_catalog=...)` 为自己的 `task_domain` 注册唯一
-`TaskMemoryCoordinator`。已有主体的任务在 `start()` 创建前采集；先创建、后确认主体的
-根任务由应用层 `bind_subject()` 或确定性只读 Handler 的
-`SkillExecutionResult.bind_subject_id` 完成。后者只允许
-`StepAgentMode.DISABLED + SideEffectLevel.NONE/READ`，防止 LLM 或已经发生外部写入的
-Handler 决定任务身份。应用层 `bind_subject()` 只允许尚未执行的 `READY` 根任务；已经
-运行过的任务必须由受控 Handler 在首次真实查询结果中原子后绑定，或重新创建任务。
+`TaskMemoryCoordinator`。有主体的任务在 `start()` 创建前采集；必须有主体的定义使用
+`TaskDefinition.requires_subject=True`，统一 Task 工厂会在根任务、Subworkflow child 和
+Workflow Convergence Run 创建时拒绝空主体。`subject_id` 是创建期身份，公共 API 和
+`SkillExecutionResult` 都不提供晚绑定入口。身份型资料尚未确定时，领域 Service 应先通过
+服务级 Input 收集并校验，再创建 Task；Workflow 内的 `InputRequest` 只补充不会改变任务
+身份的业务信息。否则前后节点可能读取不同主体的记忆快照。
 
 普通 `advance()` 不调用模块 Repository。正式记忆提交成功后，领域服务可以显式调用
 `refresh_memory_context()`。第一版只支持根 `WAITING_INPUT` 任务，且定义中的全部节点
@@ -221,10 +223,16 @@ Subworkflow 的全部精确引用，并拒绝 Composite 嵌套。
 
 LangChain 把无法解析的 `function.arguments` 保存到
 `AIMessage.invalid_tool_calls`。`WorkflowAgent` 会以 `strict=False` 只读重放 JSON
-解析，并在日志中记录参数类型、长度以及 `JSONDecodeError` 的 `msg`、`line`、
-`column`、`position`；不会记录原始 malformed arguments。协议修复消息进一步缩小为
-固定的“Tool arguments JSON 解析失败”和错误位置，不向模型回显业务正文或解析错误
-文案。该只读解析只服务于诊断，解析结果不会被修复、持久化或提升为可信 Tool Call。
+解析。普通响应摘要会记录参数类型、长度以及 `JSONDecodeError` 的 `msg`、`line`、
+`column`、`position`；同时另写一条 `WorkflowAgent damaged original Tool JSON` 日志，
+完整保存损坏的原始 `arguments`、LangChain 原始错误、送给模型的完整消息、完整
+`AIMessage` 和本次实际绑定的 Tool Schema。这样开发者可以直接把模型输出与
+`parameters/description` 对照，而不必只靠错误位置猜测。
+
+完整坏参数只进入受限诊断日志，不进入 `WorkflowAgentProtocolError`、任务失败摘要或下一次
+模型请求。协议修复消息仍然只包含固定的“Tool arguments JSON 解析失败”和错误位置，不向
+模型回显坏 JSON。该只读解析只服务于诊断，解析结果不会被修复、持久化或提升为可信 Tool
+Call。日志会包含完整业务数据，部署方必须限制读取权限、保存时长和外发范围。
 
 普通 REQUIRED Skill 的准备与执行使用两个顺序但互不占用的预算：
 
@@ -257,8 +265,9 @@ Router 与 Subworkflow 当前只能使用 `REQUIRED`，各自的唯一控制 Too
 默认执行器会将同步 Handler 卸载至线程池，异步 Handler 保留在事件循环。这样阻塞同步计算
 不会卡住整个工作流循环，但 Python 无法安全终止已经开始的线程；超时后任务不会重试，Handler
 仍须为外部 I/O 配置自身超时并确保幂等。`REQUIRED` 的 `input_model` 由
-`WorkflowAgent` 校验，`DISABLED` 则要求其空对象可通过校验；本模块不根据
-`max_attempts` 自动做技术重试。Workflow Convergence 的正式结果会由 `result_model`
+`WorkflowAgent` 校验，`DISABLED` 则要求其空对象可通过校验；`SkillDefinition` 已删除
+没有执行语义的 `max_attempts`，本模块不会自动做 Handler 技术重试。Workflow
+Convergence 的正式结果会由 `result_model`
 校验；`side_effect` 会参与 Catalog 的 Loop 上限校验和 iteration effect ledger，但这些
 机制不等于自动补偿或业务幂等。
 
@@ -295,6 +304,11 @@ Router 与 Subworkflow 当前只能使用 `REQUIRED`，各自的唯一控制 Too
 - Workflow Convergence 必须声明没有后继、不可跳过的唯一 `result_step_id`，并声明
   `result_model`；每个非 Human 主 Evaluator 都必须有一个明确的 Human
   `escalation_evaluator`；
+- Task 输入、Workflow 正式结果、Skill 输入和 Skill 输出都会执行启动期 Schema 审计，
+  拒绝模型可见的 `Any`、裸字典和开放对象；输出虽然不是模型本轮生成的参数，但会成为
+  后续 WorkflowAgent 的依赖快照，因此不能绕过相同合同边界；
+- AI Evaluator 必须声明稳定的 `EvaluationRubric`，Tool Schema 和 Runtime 会共同拒绝
+  未声明、重复或缺失的必填评分维度；
 - Catalog 会递归计算 Skill、Router 所有候选和 Subworkflow 内部的最高
   `SideEffectLevel`，并与当前有效 `max_side_effect_level` 比较；定义作者显式允许
   `WRITE` 或 `IRREVERSIBLE` 时，框架只记录并放行，不提供补偿；
@@ -597,7 +611,7 @@ Convergence 与 Confirmation 同时存在时固定“先评价，接受后再确
 - `WAITING_INPUT` 不立即阻断独立分支，但不带答案的调用不会重新调度该等待步骤；
   `WAITING_CHILD` 不会复制 child 交互，等待 External、确认、Review、失败和完成会在
   本波后形成稳定屏障；
-- `max_waves` 限制本调用跨越的依赖层数，不实施 `SkillDefinition.max_attempts`；若预算
+- `max_waves` 限制本调用跨越的依赖层数，不是 Handler 技术重试次数；若预算
   耗尽但后续仍可调度，任务状态为 `READY`，而不是 `BLOCKED`。
 - `max_task_transitions` 限制一次调用跨多少个持久化任务；它与
   `ConvergencePolicy.max_iterations`、根 `loop_budget.max_total_iterations` 彼此独立。
@@ -731,10 +745,13 @@ evaluation ID 和 Candidate revision。lease 解决的是“过期 worker 不得
 3. `business_platform.verticals.insurance.service` 为业务操作构建引擎并传入 owner/customer/thread；
 4. `business_platform.verticals.insurance.coverage_review.workflow` 注册收集、六个并行维度和报告 Skill，
    并构造 DAG；
-5. 方案推荐 V8 把“保额分配 → 保费试算”提取为独立 pricing Subworkflow，并在其
+5. 方案推荐 V9 保留“保额分配 → 保费试算”的独立 pricing Subworkflow，并在其
    `TaskDefinition` 上配置 Workflow Convergence；主 Workflow 只读取通过
    `CoveragePricingResult` 校验的正式 child 结果；
-6. 领域服务根据更新后的客户档案形成 `input_patch`，再调用 `advance()`。
+6. 客户档案服务以完整文档和版本提交正式事实；纯只读保障检视在提交成功后显式刷新根
+   `memory_context`、取消旧资料交互并从新快照重算，不把档案伪装成任务 `input_patch`；
+7. Lead Agent 每个垂直服务只调用一个 Gateway Tool，服务自己的 `ServiceAgent` 再从局部
+   Capability 中选择完整 Handler 或 Workflow，Workflow Node 不会直接暴露给 Lead。
 
 因此模块可以由 API、Agent Tool 或领域服务调用；对话和任务焦点仍属于宿主应用/UI。
 

@@ -95,7 +95,10 @@ class BusinessGatewayExtension:
             await bootstrap_business_schema(self._engine_for(session_factory))
         insurance_service = initialize_insurance_service(session_factory)
         try:
-            tutorial_service = initialize_tutorial_service(session_factory)
+            # `initialize_insurance_service()` 已经按本次 Gateway 模式创建并安装一份
+            # `WorkflowPersistenceBundle`。教学服务必须复用它，不能再次根据同一个
+            # `session_factory` 另建内存 Repository；因此第二阶段不再接收存储参数。
+            tutorial_service = initialize_tutorial_service()
         except Exception:
             # Gateway loader 只有在 `startup()` 整体成功后才会把扩展加入已启动列表。
             # 因此第二个服务失败时必须在本方法内回滚第一个 Handle，否则 shutdown

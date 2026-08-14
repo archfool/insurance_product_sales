@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from business_platform.subject_memory import (
@@ -36,8 +36,21 @@ from business_platform.verticals.insurance.coverage_review import (
     build_coverage_review_task_registration,
     build_draft_parameters,
 )
+from business_platform.verticals.insurance.customer_profile_service import (
+    ActiveCustomerProfileReview,
+    CustomerProfileService,
+    CustomerProfileWriteBlockedError,
+    CustomerProfileWriteContext,
+    CustomerProfileWriteOperation,
+    CustomerProfileWritePolicy,
+    CustomerProfileWritePurpose,
+)
+from business_platform.verticals.insurance.models import CoverageNeeds, CustomerProfile
 from business_platform.verticals.insurance.plan_recommendation import (
+    AnnualPremiumBudget,
+    PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID,
     PLAN_RECOMMENDATION_TASK_NAME,
+    PLAN_RECOMMENDATION_TASK_VERSION,
     build_plan_recommendation_task_registrations,
 )
 from business_platform.verticals.insurance.profile import (
@@ -46,6 +59,7 @@ from business_platform.verticals.insurance.profile import (
 )
 from business_platform.workflows import (
     ExternalEffectLedger,
+    InteractionKind,
     TaskFocusRepository,
     TaskInstance,
     TaskRepository,
@@ -54,6 +68,98 @@ from business_platform.workflows import (
     WorkflowModelFactory,
     WorkflowTaskService,
 )
+
+
+class PlanReviewCustomerProfileWritePolicy(CustomerProfileWritePolicy):
+    """保护方案档案 Review 与正式客户档案之间的写入边界。
+
+    ``review-profile-draft`` 中的修改只是任务草稿。只要同一 owner、同一客户还有这类
+    Review 等待回答，普通客户档案服务、HTTP 和权威同步都不能直接改正式文档，否则
+    用户最终接受草稿时会遇到版本冲突，甚至误以为刚才审核的就是最新档案。
+
+    唯一例外是 ``archive-profile`` 在 Review 已接受后使用
+    ``WORKFLOW_REVIEW_COMMIT`` 归档。该例外必须携带真实 ``task_id``，并再次核对任务
+    类型、版本和主体。把规则放在领域服务而不是 DeerFlow Tool 中，可以保证非 Tool
+    写入也不能绕过它。
+    """
+
+    def __init__(self, task_repository: TaskRepository) -> None:
+        self._tasks = task_repository
+
+    async def authorize(
+        self,
+        *,
+        operation: CustomerProfileWriteOperation,
+        customer_id: str,
+        context: CustomerProfileWriteContext,
+    ) -> None:
+        if context.purpose is CustomerProfileWritePurpose.WORKFLOW_REVIEW_COMMIT:
+            if operation is not CustomerProfileWriteOperation.UPDATE:
+                raise ValueError(
+                    "workflow profile review commit may only update a complete profile"
+                )
+            if context.task_id is None:
+                raise ValueError("workflow profile review commit requires task_id")
+            task = await self._tasks.get(
+                context.task_id,
+                owner_id=context.owner_id,
+                task_domain=INSURANCE_TASK_DOMAIN,
+            )
+            if (
+                task is None
+                or task.task_name != PLAN_RECOMMENDATION_TASK_NAME
+                or task.definition_version != PLAN_RECOMMENDATION_TASK_VERSION
+                or task.subject_id != customer_id
+            ):
+                raise ValueError(
+                    "workflow profile review commit does not match the current plan task"
+                )
+            return
+
+        # 建立、修订或放弃 Draft 都不会改变正式档案，也不会使方案草稿基线失效，因此
+        # 即使存在活动 Review 仍可执行。真正 ``COMMIT_DRAFT`` 会产生正式版本，必须与
+        # 普通 CREATE/UPDATE/DELETE 一样受保护。
+        if operation in {
+            CustomerProfileWriteOperation.CREATE_DRAFT,
+            CustomerProfileWriteOperation.REVISE_DRAFT,
+            CustomerProfileWriteOperation.DISCARD_DRAFT,
+        }:
+            return
+
+        tasks = await self._tasks.list(
+            owner_id=context.owner_id,
+            task_domain=INSURANCE_TASK_DOMAIN,
+            subject_id=customer_id,
+        )
+        reviews: list[ActiveCustomerProfileReview] = []
+        for task in tasks:
+            if (
+                task.task_name != PLAN_RECOMMENDATION_TASK_NAME
+                or task.definition_version != PLAN_RECOMMENDATION_TASK_VERSION
+            ):
+                continue
+            for interaction in task.pending_interactions:
+                if (
+                    interaction.kind is not InteractionKind.REVIEW
+                    or interaction.step_id != PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID
+                    or interaction.review_request is None
+                ):
+                    continue
+                reviews.append(
+                    ActiveCustomerProfileReview(
+                        task_id=task.id,
+                        interaction_id=interaction.id,
+                        candidate_revision=(
+                            interaction.review_request.candidate_revision
+                        ),
+                    )
+                )
+        if reviews:
+            reviews.sort(key=lambda item: (item.task_id, item.interaction_id))
+            raise CustomerProfileWriteBlockedError(
+                customer_id=customer_id,
+                reviews=tuple(reviews),
+            )
 
 
 class InsuranceService:
@@ -117,10 +223,10 @@ class InsuranceService:
                 业务包反向依赖 DeerFlow 的具体模型配置。
             data_adapter:
                 外部客户/保险数据源的领域适配器。在已关联客户档案模块时，服务会在
-                生成保障检视快照前调用它的 ``fetch_profile_patch``，由适配器负责外部
-                鉴权、传输和字段映射。真实实现应由接入外部系统的宿主注入；当前
-                DeerFlow 启动代码没有注入该参数，因此默认使用不访问网络、只返回空
-                Patch 的 ``MockCustomerDataAdapter``，不会凭空补造客户事实。
+                生成保障检视快照前调用它的 ``fetch_profile``，由适配器负责外部鉴权、
+                传输和完整文档映射。真实实现应由接入外部系统的宿主注入；当前 DeerFlow
+                启动代码没有注入该参数，因此默认使用不访问网络、只返回 ``None`` 的
+                ``MockCustomerDataAdapter``，不会凭空补造客户事实。
         """
         self.memory_catalog = SubjectMemoryCatalog(memory_modules)
         profile_module = self.memory_catalog.get(CUSTOMER_PROFILE_MEMORY_TYPE)
@@ -133,19 +239,28 @@ class InsuranceService:
             raise TypeError(
                 "customer profile memory type must use CustomerProfileMemoryModule"
             )
+        self._customer_profiles = (
+            CustomerProfileService(
+                profile_module,
+                write_policy=PlanReviewCustomerProfileWritePolicy(task_repository),
+            )
+            if isinstance(profile_module, CustomerProfileMemoryModule)
+            else None
+        )
         registrations = [build_coverage_review_task_registration()]
-        if isinstance(profile_module, CustomerProfileMemoryModule):
+        if self._customer_profiles is not None:
             # 方案推荐必须直接读写真实客户档案，因此只有本次启动确实关联了
             # CustomerProfileMemoryModule 时才注册其 Workflow。零模块部署仍可运行
             # 保障检视，但启动方案推荐会通过 customer_profiles 明确报告模块不可用；
             # 绝不能为了让定义看似存在而临时创建内存 Repository 或使用 mock_data。
-            # V8 把“保额分配→保费试算”提取为独立 Workflow Convergence 子 Workflow。
+            # V9 延续“保额分配→保费试算”的独立 Workflow Convergence 子 Workflow，
+            # 并要求主任务和 child 在创建时已经继承同一主体。
             # 两份 TaskRegistration 必须同时加入同一个 WorkflowCatalog：主定义需要解析
             # 子定义，子定义又必须拥有自己隔离的 Skill/Evaluator Registry。这里使用
             # extend 而不是保留旧的单注册包装，避免新代码看似只注册主 DAG、实际在
             # Catalog 装配时才发现子 Workflow 缺失。
             registrations.extend(
-                build_plan_recommendation_task_registrations(profile_module)
+                build_plan_recommendation_task_registrations(self._customer_profiles)
             )
         engine = WorkflowCatalog(
             registrations,
@@ -171,19 +286,20 @@ class InsuranceService:
         self,
         *,
         owner_id: str,
-        customer_id: str | None = None,
+        customer_id: str,
         thread_id: str | None = None,
-        coverage_needs: dict[str, Any] | None = None,
-        premium_budget: dict[str, Any] | None = None,
+        coverage_needs: CoverageNeeds | None = None,
+        premium_budget: AnnualPremiumBudget | None = None,
+        on_task_created: Callable[[TaskInstance], Awaitable[None]] | None = None,
     ) -> TaskInstance:
-        """启动保险方案推荐，并立即推进到档案 Review 或缺失资料请求。
+        """为已存在正式客户档案的主体启动保险方案，并立即推进到档案 Review。
 
-        ``customer_id`` 可以为空或错误：工作流会产生精确 ``InputRequest``，且不会
-        自动创建客户。为了让任务列表尽可能按主体筛选，本方法只在真实档案确实存在于
-        当前 owner 下时才把编码写入 ``TaskInstance.subject_id``；未提供或错误编码不会
-        被当成已验证主体元数据。客户随后在交互中纠正编码时，直接只读的
-        ``insurance-plan-load-profile`` Handler 会在真实查询成功后请求公共 Engine
-        一次性绑定主体并采集全部模块，不需要本服务猜测 input_data 字段。
+        ``customer_id`` 是创建期身份，不能留空后再由 Workflow 节点补写。本方法处在
+        创建 ``TaskInstance`` 之前，会再次按 ``owner_id + customer_id`` 读取正式档案，
+        并核对正文身份。TargetPolicy 已经为正常对话做过同样的领域检查；这里的第二次
+        读取用于尽量缩小“策略检查通过后、Task 创建前档案被并发删除或替换”的时间窗口。
+        如果检查失败，本方法在没有创建 Workflow Task 的情况下抛错，绝不换用旧焦点或
+        另一个客户继续。
 
         ``coverage_needs`` 只在档案字段为空时作为阶段 1 草稿补充；``premium_budget``
         则允许调用方在启动时一并提供阶段 2 输入。两者均会先经过
@@ -191,56 +307,55 @@ class InsuranceService:
         """
 
         profiles = self.customer_profiles
-        normalized_customer_id = (
-            customer_id.strip()
-            if isinstance(customer_id, str) and customer_id.strip()
-            else None
+        normalized_customer_id = customer_id.strip()
+        if not normalized_customer_id:
+            raise ValueError("insurance plan customer_id must not be empty")
+        found = await profiles.read_profile(
+            owner_id=owner_id,
+            customer_id=normalized_customer_id,
         )
-        subject_id: str | None = None
-        if normalized_customer_id is not None:
-            found = await profiles.get(
-                owner_id=owner_id,
-                customer_id=normalized_customer_id,
+        if found is None:
+            raise ValueError(
+                "insurance plan requires an accessible formal customer profile"
             )
-            if found is not None:
-                subject_id = normalized_customer_id
+        if found.profile.customer_id != normalized_customer_id:
+            raise ValueError(
+                "customer profile identity does not match insurance plan subject"
+            )
 
-        input_data: dict[str, Any] = {}
-        if normalized_customer_id is not None:
-            input_data["customer_id"] = normalized_customer_id
+        input_data: dict[str, Any] = {"customer_id": normalized_customer_id}
         if coverage_needs is not None:
-            input_data["coverage_needs"] = coverage_needs
+            input_data["coverage_needs"] = coverage_needs.model_dump(mode="json")
         if premium_budget is not None:
-            input_data["premium_budget"] = premium_budget
+            input_data["premium_budget"] = premium_budget.model_dump(mode="json")
 
         task = await self.tasks.start_task(
             workflow_namespace=INSURANCE_WORKFLOW_NAMESPACE,
             task_name=PLAN_RECOMMENDATION_TASK_NAME,
             owner_id=owner_id,
-            subject_id=subject_id,
+            subject_id=normalized_customer_id,
             thread_id=thread_id,
             input_data=input_data,
         )
+        if on_task_created is not None:
+            # 垂直服务 Runtime 需要在 ``advance_task`` 之前拿到真实 Task ID，才能在进程
+            # 中断或推进异常时通过只读 Probe 对账。回调只上报定位信息，不接管 Task。
+            await on_task_created(task)
         return await self.tasks.advance_task(task.id, owner_id=owner_id)
 
     @property
-    def customer_profiles(self) -> CustomerProfileMemoryModule:
-        """返回当前服务关联的 ``CustomerProfileMemoryModule``。
+    def customer_profiles(self) -> CustomerProfileService:
+        """返回当前服务关联的 ``CustomerProfileService``。
 
-        客户档案是可删除模块，因此不能在 ``__init__`` 中无条件创建或长期保存一个
-        ``profiles`` 属性。Profile 专用 HTTP Route 和 Agent Tool 每次通过本属性查询
-        ``memory_catalog``；目录未关联该模块时，``require`` 会抛出
-        ``MemoryModuleNotRegisteredError``，宿主随后将其转换为清晰的模块不可用响应。
+        客户档案是可选模块。未关联时仍通过 ``memory_catalog.require`` 产生统一的
+        ``MemoryModuleNotRegisteredError``；已关联时，所有业务调用都得到带写入策略的
+        应用服务，而不是可以绕过活动 Review 保护的底层 Module。
         """
 
-        module = self.memory_catalog.require(CUSTOMER_PROFILE_MEMORY_TYPE)
-        if not isinstance(module, CustomerProfileMemoryModule):
-            # 同一 ``memory_type`` 只能注册一次。若宿主错误地用不兼容实现占用了客户
-            # 档案类型，继续调用 create/update 会绕过本领域规则，因此必须立即拒绝。
-            raise TypeError(
-                "customer profile memory type must use CustomerProfileMemoryModule"
-            )
-        return module
+        if self._customer_profiles is None:
+            self.memory_catalog.require(CUSTOMER_PROFILE_MEMORY_TYPE)
+            raise RuntimeError("customer profile service is unavailable")
+        return self._customer_profiles
 
     async def start_coverage_review(
         self,
@@ -257,13 +372,55 @@ class InsuranceService:
         ``advance`` 执行所有当前可达的 DAG 步骤。
         """
         # ``CustomerDataAdapter`` 只服务于客户档案。该模块未关联时不得调用 Adapter，
-        # 否则一个已被启动配置删除的能力仍会通过旁路执行。当前 Mock 不返回任何变更；
-        # 真实 Adapter 应在生成快照前通过 ``CustomerProfileMemoryModule`` 提交
-        # ``AUTHORITATIVE_API`` 来源的 Patch。
+        # 否则一个已被启动配置删除的能力仍会通过旁路执行。真实 Adapter 只返回完整
+        # CustomerProfile，下面仍通过 CustomerProfileService 执行来源、Review 写保护、
+        # Schema 和乐观锁；不能因为资料来自权威接口就绕过应用服务直接写 Repository。
         if self.memory_catalog.get(CUSTOMER_PROFILE_MEMORY_TYPE) is not None:
-            await self._data_adapter.fetch_profile_patch(
+            authoritative_profile = await self._data_adapter.fetch_profile(
                 owner_id=owner_id, customer_id=customer_id
             )
+            if authoritative_profile is not None:
+                if authoritative_profile.customer_id != customer_id:
+                    raise ValueError(
+                        "authoritative customer profile does not match customer_id"
+                    )
+                current = await self.customer_profiles.read_profile(
+                    owner_id=owner_id,
+                    customer_id=customer_id,
+                )
+                write_context = CustomerProfileWriteContext(
+                    owner_id=owner_id,
+                    purpose=CustomerProfileWritePurpose.AUTHORITATIVE_SYNC,
+                    thread_id=thread_id,
+                )
+                if current is None:
+                    await self.customer_profiles.create_profile(
+                        owner_id=owner_id,
+                        profile=authoritative_profile.model_copy(
+                            update={"field_evidence": {}}
+                        ),
+                        source=MemoryUpdateSource.AUTHORITATIVE_API,
+                        context=write_context,
+                        reason="authoritative customer data sync",
+                    )
+                else:
+                    synchronized = authoritative_profile.model_copy(
+                        update={
+                            # ``field_evidence`` 由 CustomerProfileMemoryModule 根据真实
+                            # 文档差异维护，外部 Adapter 不能伪造或覆盖这部分系统字段。
+                            "field_evidence": current.profile.field_evidence,
+                        }
+                    )
+                    if synchronized != current.profile:
+                        await self.customer_profiles.update_profile(
+                            owner_id=owner_id,
+                            customer_id=customer_id,
+                            expected_version=current.version,
+                            profile=synchronized,
+                            source=MemoryUpdateSource.AUTHORITATIVE_API,
+                            context=write_context,
+                            reason="authoritative customer data sync",
+                        )
         parameters = build_draft_parameters()
         task = await self.tasks.start_task(
             workflow_namespace=INSURANCE_WORKFLOW_NAMESPACE,
@@ -295,16 +452,14 @@ class InsuranceService:
         task_id: str,
         customer_id: str,
         expected_version: int,
-        patch: dict[str, Any],
-        inferred: bool,
+        profile: CustomerProfile,
         reason: str = "",
         thread_id: str | None = None,
-    ) -> tuple[TaskInstance | None, Any]:
-        """更新客户档案，并在更新获接受后继续关联的保障检视任务。
+    ) -> tuple[TaskInstance, Any]:
+        """提交用户明确提供的完整客户档案，并继续关联的保障检视任务。
 
-        用户明确提供的事实会立即写入档案并推进任务；模型推断的事实会先创建待确认
-        Candidate，此时返回 (None, candidate)，不会提前推进工作流。只有档案更新
-        实际生效后，才返回更新后的任务和档案版本信息。
+        模型推断必须走 ``SubjectMemoryDraft`` 和受控 Confirmation，不能从这个 HTTP/
+        Workflow 便捷入口直接写入或创建旧 Candidate。
         """
         task = await self.tasks.get_task(task_id, owner_id=owner_id)
         if task is None:
@@ -332,29 +487,24 @@ class InsuranceService:
                 "profile update-and-advance requires a coverage review waiting for input"
             )
 
-        source = (
-            MemoryUpdateSource.MODEL_INFERENCE
-            if inferred
-            else MemoryUpdateSource.USER_EXPLICIT
-        )
-        profile, version, candidate = await self.customer_profiles.update(
+        update_result = await self.customer_profiles.update_profile(
             owner_id=owner_id,
             customer_id=customer_id,
             expected_version=expected_version,
-            patch=patch,
-            source=source,
+            profile=profile,
+            source=MemoryUpdateSource.USER_EXPLICIT,
             reason=reason,
-            thread_id=thread_id,
-            task_id=task_id,
+            context=CustomerProfileWriteContext(
+                owner_id=owner_id,
+                purpose=CustomerProfileWritePurpose.USER_SERVICE,
+                thread_id=thread_id,
+                task_id=task_id,
+            ),
         )
-        if candidate is not None:
-            # 候选仍未进入正式档案，使用旧快照继续任务会把未经确认的推断带入报告，
-            # 因而必须在此返回而不能调用 advance_task。
-            return None, candidate
         # 只有正式档案更新已经成功，才重采集根任务记忆并让这张纯只读 DAG 从头重算。
         # 普通 advance_task 永远不会做这件事，外部并发修改也不会在任务中静默生效。
         await self.tasks.refresh_memory_context(task_id, owner_id=owner_id)
         return await self.advance_task(task_id, owner_id=owner_id), {
-            "profile": profile,
-            "version": version,
+            "profile": update_result.profile,
+            "version": update_result.version,
         }
