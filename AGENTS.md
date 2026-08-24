@@ -191,6 +191,18 @@ Handler、Evaluator、Dispatch Rule、WorkflowAgent 的 Dispatch/Subworkflow 请
 `pop`；投影失败必须记录 `workflow_business_input_projection_failed` 的完整 JSON 现场并继续
 抛出。
 
+Subworkflow handoff 必须作为调用边上的显式策略保存：直接 Subworkflow Step 和 Dispatch
+Subworkflow 候选都使用 `SubworkflowCallDefinition(target, handoff)`，并强制选择
+`SubworkflowHandoffMode.MAPPER` 或 `LLM`，不得提供默认模式、混合模式或失败后自动回退。
+可从父业务输入、固定依赖输出、冻结记忆或迭代反馈确定性形成的 child 输入必须使用父
+Workflow 局部注册的 `SubworkflowInputMapper`；Catalog 在启动期校验 Mapper 绑定，Mapper
+只能读取业务投影深拷贝并返回封闭的 `SubworkflowInputMapperResult`，不得执行外部副作用或
+生成 owner/subject/root/parent/depth/`__workflow_parent__`。Mapper 与 LLM 的结果都必须通过
+child 精确 `TaskDefinition.input_model` 并保存统一 `SubworkflowHandoffDecision`；Mapper 路径
+不产生模型消息或 Usage，异常和 child 校验失败必须形成真实 Step 的 `WorkflowFailure`，不能
+伪装成 `REQUEST_INPUT` 或转交 LLM。Node 新 iteration 和 Workflow 新 Run 重新执行 handoff，
+同轮补充输入也使用最新业务事实重跑当前策略。
+
 DeerFlow 业务 Adapter 使用 LangChain 公开接口直接返回普通 `ToolMessage`，不创建额外
 `AIMessage`，也不返回 `Command(goto=END)`。该消息同时带有模型可见 `content`、可信
 `artifact` 和明确的 `success/error` 状态。同一 Lead Run 由持久化

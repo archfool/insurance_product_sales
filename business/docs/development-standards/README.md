@@ -21,7 +21,7 @@
 
 | 规范 | 什么时候必须阅读 | 状态 |
 | --- | --- | --- |
-| [Tool 调用可靠性开发指南](TOOL_CALL_RELIABILITY_GUIDE.md) | 新增或修改模型可调用的 Tool、Capability、输入输出 Model、Tool description、Agent Prompt、参数校验、失败修正、Tool 结果、Interaction 续接或诊断日志时 | 2.6，已生效；已完成活动 Tool 全量静态检视和 Workflow 内部输入/业务输入隔离规则，后续随动态验证继续更新 |
+| [Tool 调用可靠性开发指南](TOOL_CALL_RELIABILITY_GUIDE.md) | 新增或修改模型可调用的 Tool、Capability、输入输出 Model、Tool description、Agent Prompt、参数校验、失败修正、Tool 结果、Interaction 续接或诊断日志时 | 2.8，已生效；已覆盖活动 Tool 静态检视、Workflow 输入隔离、Dispatch 和 Subworkflow 确定性 Input Mapper 规则，后续随动态验证继续更新 |
 
 ## 规范用语
 

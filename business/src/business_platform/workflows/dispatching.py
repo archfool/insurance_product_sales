@@ -108,10 +108,10 @@ class DispatchCoordinator:
     ) -> WorkflowStep:
         """把选中的 child 候选投影为受控 ``SUBWORKFLOW`` 步骤。
 
-        ``agent_mode`` 对 Subworkflow 不适用；child 输入仍由现有
-        ``WorkflowAgent.prepare_subworkflow()`` 协议准备。保留原 Step ID 和
-        ``convergence``，可以确保 Node Loop 重做的是已经选定的分支，而不是重新执行
-        Dispatch。
+        ``agent_mode`` 对 Subworkflow 不适用；完整 ``SubworkflowCallDefinition`` 会原样
+        保留，因此被选分支可继续按自己的 ``MAPPER`` 或 ``LLM`` handoff 策略准备 child
+        输入。保留原 Step ID 和 ``convergence``，可以确保 Node Loop 重做的是已经选定的
+        分支，而不是重新执行 Dispatch。
         """
 
         assert candidate.subworkflow is not None

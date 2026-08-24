@@ -45,7 +45,7 @@ def _validate_object_input_model(
 ) -> type[BaseModel]:
     """确认输入 Model 能生成与工作流字典协议一致的 object Schema。
 
-    ``StepAgentDecision.skill_input``、``SubworkflowAgentDecision.child_input`` 和
+    ``StepAgentDecision.skill_input``、``SubworkflowHandoffDecision.child_input`` 和
     ``TaskInstance.input_data`` 都明确使用 JSON object。Pydantic 的 ``RootModel`` 也
     继承 ``BaseModel``，但可能生成 array、string 等根类型；若允许它进入 Definition，
     LLM Tool Schema 与运行时字典字段会在第一次调用时才发生冲突。
@@ -971,55 +971,127 @@ class DispatchLlmDecision(BaseModel):
     prompt_version: str = "1"
 
 
-class SubworkflowAgentDecision(BaseModel):
-    """父 ``WorkflowAgent`` 对一个 ``SUBWORKFLOW`` 节点生成的显式交接契约。
+class SubworkflowHandoffMode(StrEnum):
+    """声明一条 Subworkflow 调用边怎样准备 child 业务输入。
 
-    父 Agent 只能生成 child ``TaskDefinition.input_model`` 允许的 ``child_input``，并可
-    在资料不足时请求输入；JSON Schema 只用于约束模型 Tool Call，可信服务端仍会执行
-    原始 Pydantic Model 的完整 Validator。父 Agent 不能传递自己的 ``agent_messages``、
-    Tool schema、owner 或租约。``TaskTreeOrchestrator`` 使用这份已规范化的业务数据创建
-    child，使父子上下文共享变为明确、可审计的数据流，而不是复制可变会话状态。
+    ``MAPPER`` 调用工作流局部注册的确定性 Python Mapper；``LLM`` 才进入
+    ``WorkflowAgent.prepare_subworkflow()`` 的唯一 Tool 协议。该选择属于父 Workflow
+    到 child Workflow 的调用边，而不属于 child 本身：同一个 child 被不同父步骤调用时，
+    完全可以使用不同的数据来源和准备方式。
+
+    如果没有这个显式枚举，运行时只能继续默认调用 LLM，或者根据是否恰好绑定 Mapper
+    猜测行为；前者浪费模型调用，后者又会让 Definition 无法准确审计和恢复。
+    """
+
+    MAPPER = "mapper"
+    LLM = "llm"
+
+
+class SubworkflowHandoffSource(StrEnum):
+    """记录一份已持久化 Subworkflow handoff 决定的真实来源。"""
+
+    MAPPER = "mapper"
+    LLM = "llm"
+
+
+def _validate_subworkflow_handoff_action_payload(
+    *,
+    action: StepAgentAction,
+    child_input: dict[str, Any],
+    input_requests: tuple[InputRequest, ...],
+) -> None:
+    """统一复核 Mapper 临时结果和最终 handoff 决定的 Action 分支。
+
+    ``StepAgentAction`` 同时服务普通 Skill，因此还包含 ``SKIP``。Subworkflow 不能消失，
+    只能提交完整 child 输入或明确请求资料。把校验集中在一个函数中，可以防止 Mapper
+    Result 与持久化 Decision 对同一字段组合给出不同答案。
+    """
+
+    if action not in {StepAgentAction.EXECUTE, StepAgentAction.REQUEST_INPUT}:
+        raise ValueError("subworkflow handoff only supports execute or request_input")
+    if action is StepAgentAction.REQUEST_INPUT and not input_requests:
+        raise ValueError("subworkflow request_input requires input_requests")
+    if action is StepAgentAction.EXECUTE and input_requests:
+        raise ValueError("subworkflow execute must not include input_requests")
+    if action is StepAgentAction.REQUEST_INPUT and child_input:
+        raise ValueError("subworkflow request_input must not include child_input")
+
+
+class SubworkflowInputMapperResult(BaseModel):
+    """确定性 Input Mapper 返回给 Runtime 的最小、封闭结果。
+
+    Mapper 只负责根据可信 Context 形成 child 业务输入，或者明确说明还缺哪些用户事实；
+    它不能填写 child 身份、模型信息、父子谱系或最终来源。``WorkflowEngine`` 会使用 child
+    ``TaskDefinition.input_model`` 重新校验 ``child_input``，再包装成
+    ``SubworkflowHandoffDecision``。若直接让 Mapper 返回最终 Decision，领域函数就可以
+    伪造 Runtime 已知字段，Mapper 和 LLM 也会形成两套不一致的可信边界。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     action: StepAgentAction
-    # child ``TaskDefinition`` 所在的 Workflow 命名空间。该值来自受信任的
-    # ``SubworkflowRef``，不是由 LLM 自由选择；持久化它可以在审计时准确说明本次
-    # handoff 最终解析了哪一个命名空间中的定义。
+    child_input: dict[str, Any] = Field(default_factory=dict)
+    input_requests: tuple[InputRequest, ...] = ()
+    decision_reason: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_action_payload(self) -> SubworkflowInputMapperResult:
+        if not self.decision_reason.strip():
+            raise ValueError("subworkflow mapper decision_reason must not be blank")
+        _validate_subworkflow_handoff_action_payload(
+            action=self.action,
+            child_input=self.child_input,
+            input_requests=self.input_requests,
+        )
+        return self
+
+
+class SubworkflowHandoffDecision(BaseModel):
+    """Mapper 或 LLM 准备完成后的统一、可恢复 Subworkflow handoff 快照。
+
+    ``source`` 决定审计元数据的合法形状：Mapper 必须保存精确 ``mapper_name``，LLM 必须
+    保存 Prompt 版本。两种来源最后都提交相同的 Action、child 身份和已规范化业务输入，
+    因此 ``WorkflowEngine`` 后半段不需要维护两套 child 创建状态机。
+
+    该模型不保存父子谱系字段。``TaskTreeOrchestrator`` 会在 child 的业务
+    ``input_model`` 校验完成后注入那些运行时受控值，Mapper 和 LLM 都没有伪造入口。
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source: SubworkflowHandoffSource
+    action: StepAgentAction
     workflow_namespace: str = Field(min_length=1)
     task_name: str = Field(min_length=1)
     definition_version: str = Field(min_length=1)
     child_input: dict[str, Any] = Field(default_factory=dict)
     input_requests: tuple[InputRequest, ...] = ()
-    decision_reason: str = ""
+    decision_reason: str = Field(min_length=1)
+    mapper_name: str | None = Field(default=None, min_length=1)
     model_name: str | None = None
-    prompt_version: str = "1"
+    prompt_version: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
-    def validate_action_payload(self) -> SubworkflowAgentDecision:
-        if self.action not in {
-            StepAgentAction.EXECUTE,
-            StepAgentAction.REQUEST_INPUT,
-        }:
-            # `StepAgentAction` 还服务于普通 Skill，因此枚举中包含 SKIP；Subworkflow
-            # 本身不允许消失。即使 Provider 绕过 Tool Schema 返回 skip，持久化模型也
-            # 必须拒绝，不能把它误解释为一个没有 InputRequest 的 WAITING_INPUT。
-            raise ValueError(
-                "subworkflow decision only supports execute or request_input"
-            )
-        if self.action is StepAgentAction.REQUEST_INPUT and not self.input_requests:
-            raise ValueError(
-                "subworkflow request_input decision requires input_requests"
-            )
-        if self.action is StepAgentAction.EXECUTE and self.input_requests:
-            raise ValueError(
-                "subworkflow execute decision must not include input_requests"
-            )
-        if self.action is StepAgentAction.REQUEST_INPUT and self.child_input:
-            raise ValueError(
-                "subworkflow request_input decision must not include child_input"
-            )
+    def validate_handoff(self) -> SubworkflowHandoffDecision:
+        if not self.decision_reason.strip():
+            raise ValueError("subworkflow handoff decision_reason must not be blank")
+        _validate_subworkflow_handoff_action_payload(
+            action=self.action,
+            child_input=self.child_input,
+            input_requests=self.input_requests,
+        )
+        if self.source is SubworkflowHandoffSource.MAPPER:
+            if self.mapper_name is None:
+                raise ValueError("mapper subworkflow handoff requires mapper_name")
+            if self.model_name is not None or self.prompt_version is not None:
+                raise ValueError(
+                    "mapper subworkflow handoff must not carry LLM metadata"
+                )
+        else:
+            if self.mapper_name is not None:
+                raise ValueError("LLM subworkflow handoff must not carry mapper_name")
+            if self.prompt_version is None:
+                raise ValueError("LLM subworkflow handoff requires prompt_version")
         return self
 
 
@@ -1219,6 +1291,63 @@ class SubworkflowRef(BaseModel):
         )
 
 
+class SubworkflowHandoffDefinition(BaseModel):
+    """一条 Subworkflow 调用边使用的显式 input preparation 策略。
+
+    ``mode`` 没有默认值，Definition 作者必须主动选择确定性 Mapper 或 LLM。使用 Mapper
+    时只能填写 ``mapper_name``；使用 LLM 时只能填写可选 ``handoff_prompt``。这项互斥
+    校验可以阻止“配置了 Mapper，但运行时仍悄悄调用 LLM”一类隐式组合，也为未来单独
+    设计受限的混合模式保留清楚边界。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: SubworkflowHandoffMode
+    mapper_name: str | None = Field(default=None, min_length=1)
+    handoff_prompt: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_configuration(self) -> SubworkflowHandoffDefinition:
+        if self.mapper_name is not None and not self.mapper_name.strip():
+            raise ValueError("subworkflow handoff mapper_name must not be blank")
+        if self.handoff_prompt is not None and not self.handoff_prompt.strip():
+            raise ValueError("subworkflow handoff_prompt must not be blank")
+        if self.mode is SubworkflowHandoffMode.MAPPER:
+            if self.mapper_name is None:
+                raise ValueError("mapper subworkflow handoff requires mapper_name")
+            if self.handoff_prompt is not None:
+                raise ValueError(
+                    "mapper subworkflow handoff must not declare handoff_prompt"
+                )
+        elif self.mapper_name is not None:
+            raise ValueError("LLM subworkflow handoff must not declare mapper_name")
+        return self
+
+
+class SubworkflowCallDefinition(BaseModel):
+    """把固定 child 引用与当前父调用边的 handoff 策略组合起来。
+
+    ``SubworkflowRef`` 只回答“调用哪个 child”，``SubworkflowHandoffDefinition`` 只回答
+    “怎样形成 child 输入”。二者必须在父 DAG 的同一调用边上冻结，才能让直接
+    Subworkflow Step 和 Dispatch 的 Subworkflow 候选共享一套恢复、审计与启动期校验。
+
+    如果把 handoff 策略放进 child ``TaskDefinition``，同一个 child 就无法由不同父步骤
+    使用不同 Mapper；如果仍只持久化裸 ``SubworkflowRef``，恢复时又无法知道历史任务
+    原本是否应调用 LLM。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    target: SubworkflowRef
+    handoff: SubworkflowHandoffDefinition
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        """返回固定 child 定义键，供 Registry 和 Catalog 统一解析。"""
+
+        return self.target.key
+
+
 class DispatchSelector(StrEnum):
     """声明 ``DISPATCH`` 用什么方式形成单一候选结论。
 
@@ -1281,8 +1410,8 @@ class DispatchCandidate(BaseModel):
     skill: str | None = None
     # skill 非空时所引用的精确 Skill 版本；对子工作流候选不生效。
     skill_version: str = Field(default="1", min_length=1)
-    # 子工作流目标；与 skill 二选一。
-    subworkflow: SubworkflowRef | None = None
+    # 子工作流调用目标和 handoff 策略；与 skill 二选一。
+    subworkflow: SubworkflowCallDefinition | None = None
 
     @model_validator(mode="after")
     def validate_target(self) -> DispatchCandidate:
@@ -1444,7 +1573,9 @@ class DispatchDecision(BaseModel):
         if self.resolution_status is DispatchResolutionStatus.RESOLVED:
             if self.resolved_candidate_id is None or self.resolution_source is None:
                 raise ValueError("resolved dispatch requires candidate and source")
-        elif self.resolved_candidate_id is not None or self.resolution_source is not None:
+        elif (
+            self.resolved_candidate_id is not None or self.resolution_source is not None
+        ):
             raise ValueError("ambiguous dispatch must not carry a resolved candidate")
         if (self.selected_candidate_id is None) != (self.selected_candidate is None):
             raise ValueError("dispatch selected candidate snapshot must be complete")
@@ -1878,8 +2009,8 @@ class WorkflowStep(BaseModel):
     skill: str | None = None
     # skill 对应的精确版本；SKILL 外的节点类型不使用该字段。
     skill_version: str = Field(default="1", min_length=1)
-    # kind 为 SUBWORKFLOW 时必填的 ``SubworkflowRef``；其他类型必须为空。
-    subworkflow: SubworkflowRef | None = None
+    # kind 为 SUBWORKFLOW 时必填的 child 引用与 handoff 策略；其他类型必须为空。
+    subworkflow: SubworkflowCallDefinition | None = None
     # kind 为 DISPATCH 时必填的受控候选、Selector 和确认策略定义；其他类型必须为空。
     dispatch: DispatchDefinition | None = None
     # 当前步骤开始前必须成功结束的直接前置步骤 ID；声明顺序不影响依赖语义。
@@ -1973,9 +2104,9 @@ class TaskDefinition(BaseModel):
     发布版本的拓扑和步骤标识应保持稳定，行为变更通常应创建新版本而不是改写旧版本。
 
     ``input_model`` 是根任务输入、跨轮 ``input_patch`` 以及 subworkflow handoff 共同
-    使用的 Pydantic 契约。没有这份统一 Model 时，根任务启动、用户补充资料和父 Agent
-    创建 child 可能采用不同校验规则，使同一个 ``TaskInstance.input_data`` 在不同入口
-    具有不同语义。定义只存在于应用启动期和进程内 Registry；Repository 持久化的是
+    使用的 Pydantic 契约。没有这份统一 Model 时，根任务启动、用户补充资料以及 Mapper/
+    Agent 创建 child 可能采用不同校验规则，使同一个 ``TaskInstance.input_data`` 在不同
+    入口具有不同语义。定义只存在于应用启动期和进程内 Registry；Repository 持久化的是
     定义名称、版本和规范化后的 JSON 输入，不会序列化 Python Model 类。
     """
 
@@ -2034,7 +2165,7 @@ class TaskDefinition(BaseModel):
         return _validate_object_input_model(result_model, contract_name="task result")
 
     def input_json_schema(self) -> dict[str, Any]:
-        """生成供父 ``WorkflowAgent`` 准备 subworkflow handoff 的 JSON Schema。"""
+        """生成 LLM handoff Tool 与其它调用方使用的任务输入 JSON Schema。"""
 
         return self.input_model.model_json_schema()
 
@@ -2244,10 +2375,12 @@ class StepExecution(BaseModel):
     # 消耗，因此不能只在某次 advance() 的局部变量中累加。Node Convergence 的逐轮明细
     # 仍以 LoopExecution/IterationRecord 为准；该字段保存步骤级已提交总量，便于统一读取。
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
-    # 最近一次 LLM 预处理的受控决定；重试写操作时可复用这份已审计的参数而非重新猜测。
-    agent_decision: (
-        StepAgentDecision | DispatchLlmDecision | SubworkflowAgentDecision | None
-    ) = None
+    # 最近一次普通 Skill 或 Dispatch 的 LLM 预处理决定。Subworkflow 可能完全不调用
+    # 模型，因此使用下面独立的 subworkflow_handoff_decision 保存来源中立的交接结果。
+    agent_decision: StepAgentDecision | DispatchLlmDecision | None = None
+    # Mapper 或 LLM 已经形成的完整 child 输入/补充资料决定。恢复时 EXECUTE 可以复用，
+    # REQUEST_INPUT 在用户回答后会根据最新业务输入重新准备。
+    subworkflow_handoff_decision: SubworkflowHandoffDecision | None = None
     # WAITING_INPUT 时尚未满足的结构化问题集合；全部解决后 ``WorkflowEngine`` 才重新
     # 调度该 ``WorkflowStep``。
     input_requests: tuple[InputRequest, ...] = ()
@@ -2693,3 +2826,33 @@ class DispatchRuleContext(BaseModel):
     dependency_outputs: dict[str, dict[str, Any]]
     # 声明期候选白名单的完整快照；Rule 返回值只能从该集合中选择 ID。
     candidates: tuple[DispatchCandidate, ...]
+
+
+class SubworkflowInputMapperContext(BaseModel):
+    """确定性 Input Mapper 在一次 handoff 中可以读取的隔离快照。
+
+    ``WorkflowEngine`` 只用经过公共业务投影的父任务和 ``input_data`` 构造本 Context，
+    并深拷贝依赖输出、记忆和反馈。Mapper 可以据此复制、重命名、组合或确定性计算 child
+    字段，但不能读取 ``__workflow_parent__`` 等编排保留字段，也不能直接修改 Repository。
+
+    如果只把完整 ``TaskInstance`` 或一个任意字典交给 Mapper，领域代码可能无意中把父子
+    谱系、owner 或其它内部状态写进 child 输入；如果完全不提供结构化 Context，每个业务
+    Mapper 又会各自发明输入参数，无法由 Registry 和 Engine 统一校验。
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # 已移除编排保留输入字段的父任务深拷贝，只用于确定性读取。
+    task: TaskInstance
+    # 根任务冻结的主体记忆副本；Mapper 不得刷新或写回正式记忆。
+    memory_context: TaskMemoryContext | None
+    # 当前真实父 DAG Step；Dispatch 投影仍保留原 Step ID 和本次固定 call。
+    step: WorkflowStep
+    # 当前 Subworkflow 调用边冻结的 child 目标与 handoff 策略。
+    call: SubworkflowCallDefinition
+    # 父任务累积业务输入的深拷贝，不包含 ``__workflow_parent__``。
+    input_data: dict[str, Any]
+    # 当前父 Step 的直接依赖输出深拷贝，键为依赖 Step ID。
+    dependency_outputs: dict[str, dict[str, Any]]
+    # 当前 Producer 获准看到的 Node 或 Workflow 改进意见；首次运行时为空。
+    iteration_feedback: IterationFeedback | None = None

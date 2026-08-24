@@ -49,8 +49,12 @@ from business_platform.workflows import (
     SkillExecutionContext,
     SkillExecutionResult,
     SkillNeedsInput,
+    StepAgentAction,
     StepAgentMode,
     StepStatus,
+    SubworkflowHandoffMode,
+    SubworkflowInputMapperContext,
+    SubworkflowInputMapperResult,
     TaskDefinition,
     TaskRegistration,
     TaskStatus,
@@ -60,6 +64,7 @@ from business_platform.workflows import (
     WorkflowModelFactory,
     bind_dispatch,
     bind_skill,
+    bind_subworkflow_input_mapper,
     dispatch,
     node,
     skill,
@@ -78,6 +83,12 @@ _TUTORIAL_SUPPORTING_TEXT_MAX_LENGTH = 20_000
 _TUTORIAL_ARTICLE_MAX_LENGTH = 100_000
 _TUTORIAL_REVIEW_FIELD_MAX_LENGTH = 4_000
 _TUTORIAL_REVIEW_MAX_ISSUES = 12
+
+# Mapper 名称属于父 Workflow Definition 的持久化调用合同，必须在版本内保持稳定。
+# 编辑审阅与归档虽然都生成 ``ArticleHandoffTaskInput``，但它们读取不同的依赖节点；分成
+# 两个名称可以让 Catalog 独立检查每条调用边，也避免以后修改其中一条时意外改变另一条。
+_EDITORIAL_REVIEW_HANDOFF_MAPPER = "tutorial-editorial-review-handoff"
+_ARCHIVE_ARTICLE_HANDOFF_MAPPER = "tutorial-archive-article-handoff"
 
 
 class ArticleTaskInput(BaseModel):
@@ -121,10 +132,11 @@ class ArticleTaskInput(BaseModel):
 class ArticleHandoffTaskInput(BaseModel):
     """编辑和归档 child 在创建时必须收到的显式父子交接数据。
 
-    与 `ArticleTaskInput` 不同，`topic` 和 `article` 在这里必须有值；父
-    `WorkflowAgent` 无法生成这两个必需字段时必须请求补充资料，不能创建缺少文章正文
-    的 child `TaskInstance`。`writing_requirements` 保持可选：父任务已经收集到要求时
-    通过 handoff 显式传递，没有收集到时 child 仍可执行，且不得自行虚构要求。
+    与 `ArticleTaskInput` 不同，`topic` 和 `article` 在这里必须有值；父 Workflow 的
+    handoff Mapper 无法取得这些必需字段时，必须明确请求补充资料或按依赖损坏失败，
+    不能创建缺少文章正文的 child `TaskInstance`。`writing_requirements` 保持可选：父任务
+    已经收集到要求时通过 handoff 显式传递，没有收集到时 child 仍可执行，且不得自行
+    虚构要求。
 
     `ArticleHandoffTaskInput` 让编辑审阅和归档 child 只依赖父任务明确交接的数据，而不
     读取父 `WorkflowAgent` 的消息历史。若没有这个 Model，child 无法在创建前验证文章
@@ -464,6 +476,102 @@ class ArticleConfirmationOutput(BaseModel):
     )
     review_clarity: ClarityReviewResult
     review_style: StyleReviewResult
+
+
+def _build_article_handoff_result(
+    context: SubworkflowInputMapperContext,
+    *,
+    article: str,
+    decision_reason: str,
+) -> SubworkflowInputMapperResult:
+    """把父业务输入和一份受检文章确定性组装为 child handoff。
+
+    主题与可选 ``writing_requirements`` 的权威来源始终是父任务业务输入，文章正文则由
+    调用方从当前调用边的固定依赖 Model 中取得。本函数只组装
+    ``ArticleHandoffTaskInput``，不会填写 owner、subject、parent 或 root 等任务树字段；
+    那些身份仍由 ``TaskTreeOrchestrator`` 在 child 业务输入校验后统一注入。
+
+    如果主题确实缺失，Mapper 明确返回 ``REQUEST_INPUT``，让现有 Interaction 状态机收集
+    用户事实。依赖输出缺失或结构错误不会走到本函数，而会由具体 Mapper 抛出异常并形成
+    ``WorkflowFailure``；这两类情况不能都伪装成“请用户补资料”。
+    """
+
+    parent_input = ArticleTaskInput.model_validate(context.input_data)
+    if parent_input.topic is None:
+        return SubworkflowInputMapperResult(
+            action=StepAgentAction.REQUEST_INPUT,
+            input_requests=(
+                InputRequest(
+                    path="/topic",
+                    prompt="请补充这篇文章的明确主题。",
+                    reason="创建文章子流程前必须知道父任务已经确认的主题。",
+                    sensitive=False,
+                ),
+            ),
+            decision_reason="父任务业务输入中仍缺少 child 必需的文章主题。",
+        )
+
+    raw_child_input: dict[str, object] = {
+        "topic": parent_input.topic,
+        "article": article,
+    }
+    # ``TaskDefinition.normalize_input()`` 会保留“字段未提交”和“显式提交 null”的区别。
+    # Mapper 同样只在父业务输入中实际出现该键时交接它，避免把未提供的可选要求改写成
+    # 一份看似由用户明确提交的 null。
+    if "writing_requirements" in context.input_data:
+        raw_child_input["writing_requirements"] = parent_input.writing_requirements
+    child_input = ArticleHandoffTaskInput.model_validate(raw_child_input).model_dump(
+        mode="json",
+        exclude_unset=True,
+    )
+    return SubworkflowInputMapperResult(
+        action=StepAgentAction.EXECUTE,
+        child_input=child_input,
+        decision_reason=decision_reason,
+    )
+
+
+def _map_editorial_review_handoff(
+    context: SubworkflowInputMapperContext,
+) -> SubworkflowInputMapperResult:
+    """从 ``draft-article`` 原样提取初稿，创建编辑审阅 child 输入。
+
+    ``choose-channel`` 的 Dispatch 只负责选中一路，不负责重新生成文章。这个 Mapper 使用
+    ``ArticleOutputInput`` 复核固定依赖，再把正文与父任务主题、可选要求组合起来；因此
+    选择编辑审阅分支不会产生第二次 LLM handoff，也不会让模型改写刚展示给用户的初稿。
+    """
+
+    draft_output = context.dependency_outputs.get("draft-article")
+    if draft_output is None:
+        raise ValueError("editorial review handoff requires draft-article output")
+    draft = ArticleOutputInput.model_validate(draft_output)
+    return _build_article_handoff_result(
+        context,
+        article=draft.article,
+        decision_reason="已从固定 draft-article 输出和父业务输入组装编辑审阅 handoff。",
+    )
+
+
+def _map_archive_article_handoff(
+    context: SubworkflowInputMapperContext,
+) -> SubworkflowInputMapperResult:
+    """从 ``confirm-article`` 原样提取已确认文章，创建归档 child 输入。
+
+    归档必须使用用户确认屏障保存的正式文章，不能退回较早的草稿，也不能让 LLM 再次
+    生成一篇正文。``ArticleConfirmationOutput`` 的完整校验同时确认审阅结果和文章外壳
+    没有损坏；Mapper 只取其中的 ``article``，归档 child 需要的主题和可选要求继续来自
+    父任务业务输入。
+    """
+
+    confirmation_output = context.dependency_outputs.get("confirm-article")
+    if confirmation_output is None:
+        raise ValueError("archive handoff requires confirm-article output")
+    confirmation = ArticleConfirmationOutput.model_validate(confirmation_output)
+    return _build_article_handoff_result(
+        context,
+        article=confirmation.article,
+        decision_reason="已从固定 confirm-article 输出和父业务输入组装归档 handoff。",
+    )
 
 
 def _tutorial_agent(*, system_prompt: str) -> WorkflowAgentDefinition:
@@ -1005,6 +1113,8 @@ def build_tutorial_definition() -> TaskDefinition:
                     workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
                     task_name=EDITORIAL_REVIEW_TASK_NAME,
                     definition_version=TUTORIAL_VERSION,
+                    handoff_mode=SubworkflowHandoffMode.MAPPER,
+                    mapper_name=_EDITORIAL_REVIEW_HANDOFF_MAPPER,
                 ),
             },
             selector=DispatchSelector.RULE_AND_LLM,
@@ -1051,13 +1161,15 @@ def build_tutorial_definition() -> TaskDefinition:
             ),
         )
         # 9. 用户批准 `confirm-article` 后再显式创建独立、可持久化的归档子任务。父
-        #    `WorkflowAgent` 从确认步骤的结构化 output 取得完整文章并按 child
-        #    `ArticleHandoffTaskInput` 交接；未经确认时本节点不会启动。
+        #    确定性 Mapper 从确认步骤的结构化 output 取得完整文章并按 child
+        #    `ArticleHandoffTaskInput` 交接，不调用 LLM；未经确认时本节点不会启动。
         .subworkflow(
             step_id="archive-article",
             workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
             task_name=ARCHIVE_TASK_NAME,
             definition_version=TUTORIAL_VERSION,
+            handoff_mode=SubworkflowHandoffMode.MAPPER,
+            mapper_name=_ARCHIVE_ARTICLE_HANDOFF_MAPPER,
             after="confirm-article",
             description=(
                 "用户确认后，把主题、已确认的待发布文章和 writing_requirements 显式"
@@ -1083,8 +1195,8 @@ def build_tutorial_definition() -> TaskDefinition:
 def build_editorial_review_definition() -> TaskDefinition:
     """定义 Dispatch 候选会启动的编辑审阅子工作流。
 
-    该定义独立持久化，父任务只等待其终态。父 Agent 必须通过受 schema 约束的
-    handoff 显式交接主题、文章和已经收集的可选 `writing_requirements`，子任务不会
+    该定义独立持久化，父任务只等待其终态。父 Workflow 的确定性 Mapper 必须通过受
+    schema 约束的 handoff 显式交接主题、文章和已经收集的可选 `writing_requirements`，子任务不会
     读取父 Agent 的消息历史。这样既能让 child 按用户要求审阅，又不会把父对话中未经
     schema 验证的内容泄漏到 child；如果没有这个独立定义，编辑审阅将无法形成可恢复、
     可审计的 `TaskInstance`。
@@ -1116,7 +1228,7 @@ def build_archive_definition() -> TaskDefinition:
     """定义主流程显式调用的归档跟进子工作流。
 
     它展示即使没有 Dispatch，主 DAG 也能通过 ``subworkflow`` 创建独立、可恢复的子
-    任务，用于隔离归档、审批或异步处理等责任。父 `WorkflowAgent` 通过
+    任务，用于隔离归档、审批或异步处理等责任。父 Workflow 的确定性 Mapper 通过
     `ArticleHandoffTaskInput` 交接主题、文章和可选 `writing_requirements`；没有这项
     显式 handoff，归档 child 就只能依赖父消息历史，无法获得稳定、可验证的业务输入。
     """
@@ -1337,6 +1449,16 @@ def build_tutorial_catalog() -> WorkflowCatalog:
         dispatches=(
             bind_dispatch(name="tutorial-filter-channels", rule=_filter_channels),
         ),
+        subworkflow_mappers=(
+            bind_subworkflow_input_mapper(
+                _EDITORIAL_REVIEW_HANDOFF_MAPPER,
+                _map_editorial_review_handoff,
+            ),
+            bind_subworkflow_input_mapper(
+                _ARCHIVE_ARTICLE_HANDOFF_MAPPER,
+                _map_archive_article_handoff,
+            ),
+        ),
     )
     editorial_review_registration = TaskRegistration(
         definition=build_editorial_review_definition(),
@@ -1410,6 +1532,8 @@ def build_dispatch_policy_recipes() -> dict[str, DispatchDefinition]:
             workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
             task_name=EDITORIAL_REVIEW_TASK_NAME,
             definition_version=TUTORIAL_VERSION,
+            handoff_mode=SubworkflowHandoffMode.MAPPER,
+            mapper_name=_EDITORIAL_REVIEW_HANDOFF_MAPPER,
         ),
     }
     return {
@@ -1555,8 +1679,8 @@ TEST_CONVERSATION_GUIDE = """
 
 第 4 轮：用户说“请选择交给编辑审阅。”
   - 宿主把 editor-review 作为 Dispatch 选择提交。最终选择来源是 USER。
-  - Dispatch 启动 editorial-review 子任务；父任务会经历 WAITING_CHILD。父 Agent 通过
-    受 schema 约束的 handoff 显式交接主题、文章和已经提供的可选
+  - Dispatch 启动 editorial-review 子任务；父任务会经历 WAITING_CHILD。确定性 Mapper
+    通过受 schema 约束的 handoff 显式交接主题、文章和已经提供的可选
     writing_requirements，子 Agent 按这些要求生成编辑意见；没有写作要求时不得虚构。
   - 子任务完成后，review fan-out 的两个节点并行审阅。
   - confirm-article 综合草稿、渠道结果和两个 review 输出生成待发布文章，并在

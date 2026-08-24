@@ -25,10 +25,11 @@
 
 ``catalog.py``
     负责应用启动期的静态装配。它把一张 ``TaskDefinition``、该工作流局部可见的
-    ``SkillBinding`` / ``DispatchBinding`` / ``EvaluatorBinding`` 以及模型工厂组合成独立
-    ``WorkflowAgent``、``WorkflowToolScope`` 和最终可复用的 ``WorkflowEngine``。
-    Catalog 同时验证 Skill、Dispatch、Evaluator、Convergence 正式结果、SideEffect 上限
-    和子工作流引用，并在首次创建 Engine 后冻结；
+    ``SkillBinding`` / ``DispatchBinding`` / ``SubworkflowInputMapperBinding`` /
+    ``EvaluatorBinding`` 以及模型工厂组合成独立 ``WorkflowAgent``、
+    ``WorkflowToolScope`` 和最终可复用的 ``WorkflowEngine``。Catalog 同时验证 Skill、
+    Dispatch、Mapper、Evaluator、Convergence 正式结果、SideEffect 上限和子工作流引用，
+    并在首次创建 Engine 后冻结；
     它不保存运行中的 ``TaskInstance``，也不允许用户或 LLM 动态注册能力。
 
 ``agent.py``
@@ -36,10 +37,11 @@
     它只向模型绑定当前 DAG 节点唯一允许的 Tool schema；该 Schema 由
     ``SkillDefinition.input_model`` 自动生成。模型准备结构化参数或 ``InputRequest``
     后，可信服务端使用原始 Pydantic Model 执行 Validator，再复核 Tool 名和 Skill
-    版本。对于需要 LLM 的 Dispatch 与 Subworkflow，它分别准备受白名单约束的决定和受 child
-    ``TaskDefinition.input_model`` 约束的 handoff。父子工作流拥有独立 Prompt、消息
-    历史和 Tool scope，不共享逻辑 Agent；底层模型 provider 连接可以由宿主复用。若只
-    保存生成后的 JSON Schema 而不保留 Model，自定义 Validator 和默认值将无法执行。
+    版本。对于需要 LLM 的 Dispatch 与 Subworkflow handoff，它分别准备受白名单约束的决定
+    和受 child ``TaskDefinition.input_model`` 约束的输入。Subworkflow 也可改用工作流局部
+    注册的确定性 Mapper，此时完全不调用模型。父子工作流拥有独立 Prompt、消息历史和
+    Tool scope，不共享逻辑 Agent；底层模型 provider 连接可以由宿主复用。若只保存生成后
+    的 JSON Schema 而不保留 Model，自定义 Validator 和默认值将无法执行。
 
 ``execution.py``
     定义单个 Skill step 的可替换执行边界。默认 ``AgentStepExecutor`` 在受控并发槽位
@@ -84,13 +86,14 @@
     schema 校验的业务 handoff 和受控谱系元数据。
 
 ``registry.py``
-    提供进程内的定义、Skill Handler、Dispatch Rule 和 Workflow 局部 Evaluator 查找表。``DefinitionRegistry``
-    按 workflow_namespace、任务名和精确版本恢复静态 DAG，并验证命名空间依赖、
-    跨定义子工作流引用与嵌套环；
+    提供进程内的定义、Skill Handler、Dispatch Rule、Subworkflow Input Mapper 和 Workflow
+    局部 Evaluator 查找表。``DefinitionRegistry`` 按 workflow_namespace、任务名和精确版本
+    恢复静态 DAG，并验证命名空间依赖、跨定义子工作流引用与嵌套环；
     ``SkillRegistry`` 将版本化 ``SkillDefinition`` 绑定到同步或异步 Handler；
-    ``DispatchRuleRegistry`` 保存只允许筛选既有候选的规则；``EvaluatorRegistry`` 绑定
-    Rule/AI/Human/External/Composite 的版本化实现。Registry 是启动期/运行期
-    查找结构，不是任务状态数据库，也不应成为跨 Workflow 的隐式全局 Tool 表。
+    ``DispatchRuleRegistry`` 保存只允许筛选既有候选的规则；
+    ``SubworkflowInputMapperRegistry`` 保存只负责组装 child 业务输入的确定性函数；
+    ``EvaluatorRegistry`` 绑定 Rule/AI/Human/External/Composite 的版本化实现。Registry 是
+    启动期/运行期查找结构，不是任务状态数据库，也不应成为跨 Workflow 的隐式全局 Tool 表。
 
 ``repository.py``
     定义任务与任务焦点的存储协议、分页和乐观并发契约，并提供内存实现。Repository
@@ -159,11 +162,13 @@ from business_platform.workflows.catalog import (
     DispatchBinding,
     EvaluatorBinding,
     SkillBinding,
+    SubworkflowInputMapperBinding,
     TaskRegistration,
     WorkflowCatalog,
     bind_dispatch,
     bind_evaluator,
     bind_skill,
+    bind_subworkflow_input_mapper,
     task_registration,
 )
 from business_platform.workflows.effects import (
@@ -256,7 +261,13 @@ from business_platform.workflows.models import (
     StepAgentMode,
     StepExecution,
     StepStatus,
-    SubworkflowAgentDecision,
+    SubworkflowCallDefinition,
+    SubworkflowHandoffDecision,
+    SubworkflowHandoffDefinition,
+    SubworkflowHandoffMode,
+    SubworkflowHandoffSource,
+    SubworkflowInputMapperContext,
+    SubworkflowInputMapperResult,
     SubworkflowRef,
     TaskDefinition,
     TaskExecutionKind,
@@ -297,6 +308,8 @@ from business_platform.workflows.registry import (
     EvaluatorRegistry,
     EvaluatorRegistryCollection,
     SkillRegistry,
+    SubworkflowInputMapper,
+    SubworkflowInputMapperRegistry,
 )
 from business_platform.workflows.repository import (
     EvaluationLease,
@@ -406,7 +419,16 @@ __all__ = [
     "StepAgentMode",
     "StepExecution",
     "StepStatus",
-    "SubworkflowAgentDecision",
+    "SubworkflowCallDefinition",
+    "SubworkflowHandoffDecision",
+    "SubworkflowHandoffDefinition",
+    "SubworkflowHandoffMode",
+    "SubworkflowHandoffSource",
+    "SubworkflowInputMapper",
+    "SubworkflowInputMapperBinding",
+    "SubworkflowInputMapperContext",
+    "SubworkflowInputMapperRegistry",
+    "SubworkflowInputMapperResult",
     "SubworkflowRef",
     "TaskConflictError",
     "TaskDefinition",
@@ -452,6 +474,7 @@ __all__ = [
     "bind_dispatch",
     "bind_evaluator",
     "bind_skill",
+    "bind_subworkflow_input_mapper",
     "composite_component_evaluation_id",
     "dispatch",
     "dispatch_candidate",

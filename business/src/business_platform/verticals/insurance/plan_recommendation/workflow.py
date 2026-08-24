@@ -68,7 +68,11 @@ from business_platform.workflows import (
     SkillExecutionContext,
     SkillExecutionResult,
     SkillNeedsInput,
+    StepAgentAction,
     StepAgentMode,
+    SubworkflowHandoffMode,
+    SubworkflowInputMapperContext,
+    SubworkflowInputMapperResult,
     TaskDefinition,
     TaskRegistration,
     WorkflowAgentDefinition,
@@ -76,6 +80,7 @@ from business_platform.workflows import (
     WorkflowHandlerExecutionError,
     bind_evaluator,
     bind_skill,
+    bind_subworkflow_input_mapper,
     skill,
     task_registration,
     workflow,
@@ -90,8 +95,8 @@ PLAN_RECOMMENDATION_PRICING_TASK_NAME = "insurance-plan-pricing-convergence"
 # 保费试算的模型输入合同在本次断代中收窄：旧版本要求模型同时填写多层说明文字，
 # 新版本只让模型提交必要的产品事实，说明、合计和固定档位由 Handler 生成。
 # 不兼容旧的持久化输入，直接发布新版本，避免恢复旧任务时把旧字段误当成新合同。
-PLAN_RECOMMENDATION_TASK_VERSION = "10"
-PLAN_RECOMMENDATION_SKILL_VERSION = "10"
+PLAN_RECOMMENDATION_TASK_VERSION = "11"
+PLAN_RECOMMENDATION_SKILL_VERSION = "11"
 
 # 该示例会同时放入 Workflow Prompt 和保费 Skill description。它只展示当前 Tool
 # 的最小合法层级，避免模型把 recommendation_reason、budget_adjustment_summary 等
@@ -143,6 +148,10 @@ _ALLOCATION_STEP = "allocate-coverage"
 _PREMIUM_CALCULATION_STEP = "calculate-premiums"
 _PRICING_RESULT_STEP = "assemble-pricing-result"
 _PRICING_SUBWORKFLOW_STEP = "converge-coverage-and-premiums"
+# 该名称冻结在主 Workflow 的 Subworkflow 调用边中，并由主注册项局部绑定。Mapper 只
+# 复制三份已经确认的依赖输出；若把它做成全局函数或 LLM Prompt，版本恢复时就无法确认
+# 实际使用的输入组装规则，也可能把另一个 Workflow 的同名实现误接进来。
+_PRICING_HANDOFF_MAPPER = "insurance-plan-pricing-handoff"
 _CLAIMS_VERIFICATION_STEP = "verify-claims"
 _FINAL_REPORT_STEP = "assemble-final-plan"
 # 主 Workflow 的全部步骤结果保存在 `TaskInstance.output_data`，但垂直服务对外只允许
@@ -562,12 +571,53 @@ class CoveragePricingWorkflowInput(_ClosedModel):
     三个字段分别来自主 Workflow 的 `archive-profile`、`confirm-premium-budget` 和
     `confirm-existing-coverage`。它们都是用户已确认或确定性 Handler 已核对的事实，
     子 Workflow 只能据此生成新 Candidate，不能接收任意主任务输入。没有这层强类型
-    handoff，父 Agent 可能漏传警告或把尚未确认的数据带进新的 Workflow Run。
+    handoff，父 Mapper 可能漏传警告或把尚未确认的数据带进新的 Workflow Run。
     """
 
     archived_profile: PricingArchivedProfile
     budget_snapshot: PricingBudgetSnapshot
     existing_coverage_snapshot: PricingExistingCoverageSnapshot
+
+
+def _map_pricing_subworkflow_input(
+    context: SubworkflowInputMapperContext,
+) -> SubworkflowInputMapperResult:
+    """把主 Workflow 的三份固定依赖确定性映射为定价 Subworkflow 输入。
+
+    字段来源是一一对应的：``archived_profile`` 只能来自 ``archive-profile``，
+    ``budget_snapshot`` 只能来自 ``confirm-premium-budget``，
+    ``existing_coverage_snapshot`` 只能来自 ``confirm-existing-coverage``。每份依赖先用
+    自己的 Pydantic Model 完整复核，再由 ``CoveragePricingWorkflowInput`` 复核组合结果；
+    Mapper 不概括、不补写、不重新推断任何客户事实，也完全不调用 LLM。
+
+    这三个上游节点已经成功并经过用户确认后，本调用边才会就绪。因此缺少或损坏依赖是
+    Workflow 接线/快照错误，不是用户尚未提供某个普通字段：函数应抛出异常，让 Engine 在
+    真实 Subworkflow Step 上保存 ``WorkflowFailure``，不能错误地返回
+    ``REQUEST_INPUT``，更不能回退到模型猜测缺失内容。
+    """
+
+    archived_output = context.dependency_outputs.get(_ARCHIVE_PROFILE_STEP)
+    if archived_output is None:
+        raise ValueError(f"pricing handoff requires {_ARCHIVE_PROFILE_STEP!r} output")
+    budget_output = context.dependency_outputs.get(_PREMIUM_BUDGET_STEP)
+    if budget_output is None:
+        raise ValueError(f"pricing handoff requires {_PREMIUM_BUDGET_STEP!r} output")
+    existing_output = context.dependency_outputs.get(_EXISTING_COVERAGE_STEP)
+    if existing_output is None:
+        raise ValueError(f"pricing handoff requires {_EXISTING_COVERAGE_STEP!r} output")
+
+    child_input = CoveragePricingWorkflowInput(
+        archived_profile=PricingArchivedProfile.model_validate(archived_output),
+        budget_snapshot=PricingBudgetSnapshot.model_validate(budget_output),
+        existing_coverage_snapshot=PricingExistingCoverageSnapshot.model_validate(
+            existing_output
+        ),
+    ).model_dump(mode="json")
+    return SubworkflowInputMapperResult(
+        action=StepAgentAction.EXECUTE,
+        child_input=child_input,
+        decision_reason="已逐字段复制并校验三份已确认上游输出，形成定价 Subworkflow 输入。",
+    )
 
 
 class EmptySkillInput(_ClosedModel):
@@ -2897,9 +2947,7 @@ def _premium_calculation_handler(
         "本轮只生成一套 balanced 平衡档；价格比较基于 "
         f"{len(products)} 款中国平安产品的首年及续期年度保费，由 Handler 计算合计。"
     )
-    recommendation_reason = (
-        "根据本 Run 已接受的 balanced 保额分配、已确认预算和已有保障快照生成具体产品组合。"
-    )
+    recommendation_reason = "根据本 Run 已接受的 balanced 保额分配、已确认预算和已有保障快照生成具体产品组合。"
     budget_adjustment_summary = affordability_summary
     option = PremiumPlanOption(
         plan_label="平衡档",
@@ -3351,12 +3399,8 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                     "用户明确指定的字段，禁止根据收入、职业等修改自动联动其它档案字段；"
                     "例如只修改年收入时不得同时改写身故或伤残目标，派生目标调整应留到"
                     "保额分配阶段。不得修改客户编码、owner、档案版本、DAG 或反馈目标。"
-                    "进入 converge-coverage-and-premiums 时，必须把 archive-profile、"
-                    "confirm-premium-budget 和 confirm-existing-coverage 的完成输出逐字段"
-                    "原样复制到 Subworkflow 输入：archived_profile 对应 archive-profile，"
-                    "budget_snapshot 对应 confirm-premium-budget，"
-                    "existing_coverage_snapshot 对应 confirm-existing-coverage。不能概括、"
-                    "补写或重新推断任何事实。"
+                    "converge-coverage-and-premiums 的 child 输入由确定性 Mapper 逐字段复制"
+                    "并校验，你不负责生成或改写这份 handoff。"
                     "理赔阶段尽量说明能赔、赔多少、不能赔、材料和健康告知风险；缺少"
                     "部分说明会被保留为警告，不应编造内容。按当前演示要求，不输出"
                     "“非正式报价”“仅供参考”“需人工核保或条款核验”等总括免责声明；"
@@ -3367,7 +3411,7 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
                     "更新；本工作流不得自行写回方案目标。"
                 ),
                 model_name=None,
-                prompt_version="10",
+                prompt_version="11",
             ),
             input_model=PlanRecommendationTaskInput,
         )
@@ -3434,6 +3478,8 @@ def build_plan_recommendation_task_definition() -> TaskDefinition:
             INSURANCE_WORKFLOW_NAMESPACE,
             PLAN_RECOMMENDATION_PRICING_TASK_NAME,
             definition_version=PLAN_RECOMMENDATION_TASK_VERSION,
+            handoff_mode=SubworkflowHandoffMode.MAPPER,
+            mapper_name=_PRICING_HANDOFF_MAPPER,
             after=(
                 _ARCHIVE_PROFILE_STEP,
                 _PREMIUM_BUDGET_STEP,
@@ -3517,7 +3563,7 @@ def build_plan_recommendation_pricing_task_definition() -> TaskDefinition:
                     + _PREMIUM_CALCULATION_MINIMAL_JSON_EXAMPLE
                 ),
                 model_name=None,
-                prompt_version="10",
+                prompt_version="11",
             ),
             input_model=CoveragePricingWorkflowInput,
             convergence=_human_convergence(_PRICING_REVIEW_EVALUATOR),
@@ -3593,6 +3639,12 @@ def build_plan_recommendation_task_registrations(
     main_registration = task_registration(
         build_plan_recommendation_task_definition(),
         *(by_name[name] for name in main_skill_names),
+        subworkflow_mappers=(
+            bind_subworkflow_input_mapper(
+                _PRICING_HANDOFF_MAPPER,
+                _map_pricing_subworkflow_input,
+            ),
+        ),
         evaluators=(
             bind_evaluator(
                 _PROFILE_REVIEW_EVALUATOR,

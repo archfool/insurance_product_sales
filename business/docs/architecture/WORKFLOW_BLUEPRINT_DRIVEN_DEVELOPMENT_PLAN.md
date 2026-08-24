@@ -249,7 +249,7 @@ Subworkflow 输入、输出和版本引用相连。
 | Workflow 总体输入 | TaskDefinition.input_model |
 | Workflow 正式结果 | result_step_id + result_model |
 | 普通节点 | WorkflowStepKind.SKILL |
-| 子流程节点 | WorkflowStepKind.SUBWORKFLOW + SubworkflowRef |
+| 子流程节点 | WorkflowStepKind.SUBWORKFLOW + SubworkflowCallDefinition(target + handoff) |
 | 受控单目标派发 | WorkflowStepKind.DISPATCH + DispatchDefinition |
 | 直接依赖边 | WorkflowStep.depends_on |
 | 普通 Skill 的模型参与方式 | WorkflowStep.agent_mode |
@@ -840,7 +840,8 @@ flowchart LR
 - 并行是“拥有相同已满足依赖且可同时就绪”，不能只因为图上并排就称为并行；
 - fan_out 在当前 Runtime 中仍是定义期展开的固定节点，不能写成运行时任意增图；
 - Dispatch 候选必须是固定 Skill 或固定版本 Subworkflow；
-- Subworkflow 必须写完整 namespace、name、version。
+- Subworkflow 必须写完整 namespace、name、version，以及显式 `MAPPER` 或 `LLM` handoff；
+- 可由固定输入和依赖确定取得的字段使用父 Workflow 局部 Mapper，不能用 LLM 复制。
 
 ### 9.8 数据流与所有权
 
@@ -888,6 +889,7 @@ flowchart LR
 - 为什么需要独立 TaskDefinition；
 - child 的精确版本引用；
 - parent → child 字段映射；
+- handoff mode；使用 Mapper 时写稳定名称和逐字段来源，使用 LLM 时写必须由模型判断的内容；
 - 哪些字段必须原样复制，哪些由 Runtime 注入；
 - child 是否需要 subject；
 - child 正式结果合同；
@@ -1076,7 +1078,8 @@ Review；不修改档案，也不推断缺失字段。”
 - DISABLED：为什么可信输入足以确定性执行；
 
 Dispatch 不使用 `agent_mode`，必须单独说明 `selector` 与 `confirmation`；Subworkflow 也不
-使用 `agent_mode`，应说明自己的受控 handoff 协议。两者都不能伪装成 DISABLED Skill。
+使用 `agent_mode`，必须说明 `MAPPER` 或 `LLM` handoff。两者都不能伪装成 DISABLED Skill；
+Mapper 也不是一个单独的 Workflow Step。
 
 #### F. 处理步骤
 
@@ -1433,6 +1436,8 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 ### 14.4 Subworkflow
 
 - 使用精确 namespace、task_name、definition_version；
+- 调用边显式选择 `MAPPER` 或 `LLM`，不允许默认模式、混合模式或错误后回退；
+- Mapper 由父 Workflow 局部绑定，只读取业务投影和固定快照，不产生模型 Usage；
 - parent 只传显式业务输入；
 - child 不读取 parent Agent 消息历史；
 - 编排保留字段不能进入领域 input_model；
@@ -1525,6 +1530,7 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 - MUST Requirement 都有映射；
 - 阻塞问题为零时才允许 APPROVED；
 - Subworkflow 引用包含精确版本；
+- Subworkflow 调用边包含显式 handoff mode；Mapper 名称和每个 child 字段来源均已登记；
 - 写操作包含副作用与恢复说明；
 - APPROVED 文档包含批准信息。
 

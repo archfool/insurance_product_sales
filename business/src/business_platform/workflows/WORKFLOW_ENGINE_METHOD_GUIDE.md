@@ -54,8 +54,8 @@ Lead Agent / 宿主判断消息意图
 - 使用哪个 `WorkflowAgentDefinition`；
 - 有哪些 `WorkflowStep`；
 - Step 之间的 `depends_on` DAG；
-- 工作流输入 Pydantic `input_model`；它同时生成 handoff JSON Schema，并在根任务、
-  交互补丁和 child 创建路径执行运行时校验。
+- 工作流输入 Pydantic `input_model`；它为 `LLM` handoff 生成 JSON Schema，并在根任务、
+  交互补丁以及 `MAPPER` / `LLM` 两种 child 创建路径执行运行时校验。
 - 可选的 `TaskDefinition.convergence`、唯一 `result_step_id`、`result_model` 和根
   `loop_budget`。它们共同定义整个 Workflow 怎样产生、评价和提交正式结果。
 
@@ -110,6 +110,10 @@ TaskInstance B
 - `SKILL`：调用受控 Skill Handler；
 - `DISPATCH`：按显式 Selector 在静态候选白名单中选择一个目标；
 - `SUBWORKFLOW`：创建并等待独立 child `TaskInstance`。
+
+`SUBWORKFLOW` 的静态字段是 `SubworkflowCallDefinition`：`target` 固定 child 的命名空间、
+名称和版本，`handoff` 强制选择工作流局部 `MAPPER` 或 `LLM`。它不是新的 Mapper 节点；
+Mapper 只是 child 创建前的输入 preparation 策略。
 
 wave 是一次 `_advance_one()` 中当前同时就绪的一组 Step。相互独立的 Step 可以在同一
 wave 并行执行；后续 wave 再执行依赖它们的节点。
@@ -166,6 +170,11 @@ Agent、消息历史、Step DAG 和状态。
 
 Dispatch 选择一个 subworkflow candidate 后创建 child，也属于这里所说的一次
 subworkflow 调用，并遵守相同关系。
+
+调用准备本身由 `StepExecution.subworkflow_handoff_decision` 独立记录，不再混入普通 Skill
+或 Dispatch 的 `agent_decision`。Mapper 与 LLM 都形成同一个
+`SubworkflowHandoffDecision`；Mapper 路径不写模型消息或 Usage。`REQUEST_INPUT` 回答后
+重跑当前策略，Node 新 iteration 和 Workflow 新 Run 也重新准备；Mapper 失败不会回退 LLM。
 
 Workflow Convergence 的 `WORKFLOW_RUN` 不是业务 Subworkflow 调用，因此不使用
 `parent_task_id + parent_step_id`。它通过
@@ -247,7 +256,8 @@ Step。
 7. 对 DIRECT/WORKFLOW_RUN 对账直属 child，再查找当前 DAG 已就绪的 Step；
 8. 处理 Dispatch 的 Rule、可选 LLM 结论、歧义归约和选择；
 9. 为 Skill Step 建立 execution token、lease、iteration 和 `SkillExecutionContext`；
-10. 为 Subworkflow Step 创建当前 iteration 的 child `TaskInstance`；
+10. 按调用边执行 Mapper 或 LLM handoff、用 child Model 复核，并为 Subworkflow Step 创建
+    当前 iteration 的 child `TaskInstance`；
 11. 按 wave 并行执行就绪 Skill；
 12. 把 `SkillNeedsInput` 或 `SkillCandidate` 通过 fenced commit 写回；
 13. 对 Candidate 认领独立 evaluation lease，处理接受、下一轮、人工/外部等待或失败；

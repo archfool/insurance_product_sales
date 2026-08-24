@@ -45,6 +45,9 @@ from business_platform.workflows.models import (
     DispatchSelector,
     LoopBudget,
     StepAgentMode,
+    SubworkflowCallDefinition,
+    SubworkflowHandoffDefinition,
+    SubworkflowHandoffMode,
     SubworkflowRef,
     TaskDefinition,
     WorkflowAgentDefinition,
@@ -81,7 +84,8 @@ class SkillRef:
 class PipelineNode:
     """一个显式命名的流水线节点。
 
-    ``target`` 可以是 ``SkillRef``、``SubworkflowRef`` 或 ``DispatchDefinition``。
+    ``target`` 可以是 ``SkillRef``、``SubworkflowCallDefinition`` 或
+    ``DispatchDefinition``。
     ``description``、``allow_skip``、``agent_mode`` 和 ``convergence`` 会被
     ``_workflow_step`` 原样编译为 ``WorkflowStep`` 的同名字段；它们分别声明节点
     说明、显式跳过权限、当前 Skill 是否需要 LLM Agent，以及是否对当前 Node 的
@@ -125,7 +129,7 @@ class PipelineNode:
             )
 
 
-WorkflowTarget = SkillRef | SubworkflowRef | DispatchDefinition
+WorkflowTarget = SkillRef | SubworkflowCallDefinition | DispatchDefinition
 WorkflowTargetReference = WorkflowTarget | str
 FanOutItem = TypeVar("FanOutItem")
 
@@ -148,8 +152,12 @@ def subworkflow(
     workflow_namespace: str,  # 被引用子工作流定义所在的命名空间。
     task_name: str,  # 被引用子工作流的稳定任务名称。
     definition_version: str = "1",  # 被引用子工作流定义的精确版本号。
-) -> SubworkflowRef:
-    """创建一个命名空间与版本都精确固定的子工作流引用。
+    *,
+    handoff_mode: SubworkflowHandoffMode,  # 必填：确定性 Mapper 或 LLM handoff。
+    mapper_name: str | None = None,  # MAPPER 模式绑定的 Workflow 局部 Mapper 名称。
+    handoff_prompt: str | None = None,  # LLM 模式可见的本次交接补充说明。
+) -> SubworkflowCallDefinition:
+    """创建固定 child 引用和显式 handoff 策略组成的调用定义。
 
     返回值可传给 ``node``、``WorkflowPipeline.step`` 或 ``dispatch_candidate``；
     ``_workflow_step`` 会将其编译为 ``WorkflowStepKind.SUBWORKFLOW``，供执行器创建
@@ -157,18 +165,30 @@ def subworkflow(
     显式值既能表达对 ``common`` 公共 Workflow 的依赖，也能让
     ``WorkflowCatalog`` 在启动期校验调用方向；若只保存 ``task_name``，同名定义会
     失去稳定解析边界。
+
+    ``handoff_mode`` 同样要求显式填写。没有默认模式可以避免旧调用在升级后悄悄继续
+    使用 LLM，也避免 Catalog 根据是否绑定 Mapper 猜测 Definition 原意。
     """
 
-    return SubworkflowRef(
-        workflow_namespace=workflow_namespace,
-        task_name=task_name,
-        definition_version=definition_version,
+    return SubworkflowCallDefinition(
+        target=SubworkflowRef(
+            workflow_namespace=workflow_namespace,
+            task_name=task_name,
+            definition_version=definition_version,
+        ),
+        handoff=SubworkflowHandoffDefinition(
+            mode=handoff_mode,
+            mapper_name=mapper_name,
+            handoff_prompt=handoff_prompt,
+        ),
     )
 
 
 def dispatch_candidate(
     candidate_id: str,  # Dispatch 内候选分支的唯一标识。
-    target: SkillRef | SubworkflowRef | str,  # 候选分支所指向的 Skill 或子工作流。
+    target: SkillRef
+    | SubworkflowCallDefinition
+    | str,  # 固定 Skill 或 Subworkflow 调用。
     *,
     # 候选分支说明；需要 LLM 时进入模型上下文，也可展示给用户，不是 Skill Tool 说明。
     description: str = "",
@@ -186,9 +206,7 @@ def dispatch_candidate(
 
     resolved = _coerce_target(target)
     if isinstance(resolved, DispatchDefinition):
-        raise WorkflowPipelineError(
-            "dispatch candidate cannot target another dispatch"
-        )
+        raise WorkflowPipelineError("dispatch candidate cannot target another dispatch")
     if isinstance(resolved, SkillRef):
         return DispatchCandidate(
             id=candidate_id,
@@ -204,7 +222,7 @@ def dispatch_candidate(
 def dispatch(
     *,
     candidates: Mapping[
-        str, SkillRef | SubworkflowRef | str
+        str, SkillRef | SubworkflowCallDefinition | str
     ],  # 候选 ID 到目标的白名单映射。
     selector: DispatchSelector,  # 必填：使用 Rule、LLM，还是两者共同选择。
     confirmation: DispatchConfirmation,  # 必填：始终确认、仅歧义确认或从不确认。
@@ -240,7 +258,8 @@ def node(
     *,
     description: str = "",  # 当前节点任务说明；编译为 WorkflowStep.description，进入执行请求的 active_step 上下文，不进入 Tool schema。
     allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可设为 True；模型必须通过唯一 Tool 显式返回 SKIP。
-    agent_mode: StepAgentMode | None = None,  # 只适用于普通 Skill；None 编译为 Skill 的 REQUIRED，非 Skill 保持不适用。
+    agent_mode: StepAgentMode
+    | None = None,  # 只适用于普通 Skill；None 编译为 Skill 的 REQUIRED，非 Skill 保持不适用。
     convergence: ConvergencePolicy
     | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Dispatch。
 ) -> PipelineNode:
@@ -335,7 +354,8 @@ class WorkflowPipeline:
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # 当前步骤任务说明；编译为 WorkflowStep.description，执行时进入 active_step 上下文，不影响 Tool 绑定或 Skill 选择。
         allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可开启；通过 Tool 显式返回 SKIP。
-        agent_mode: StepAgentMode | None = None,  # 只适用于普通 Skill；None 会编译为 REQUIRED。
+        agent_mode: StepAgentMode
+        | None = None,  # 只适用于普通 Skill；None 会编译为 REQUIRED。
         convergence: ConvergencePolicy
         | None = None,  # 可选 Node Convergence；Candidate 接受前不会解锁下游。
     ) -> Self:
@@ -374,26 +394,32 @@ class WorkflowPipeline:
         task_name: str,  # 被调用子工作流的稳定任务名称。
         *,
         definition_version: str = "1",  # 被调用子工作流定义的精确版本号。
+        handoff_mode: SubworkflowHandoffMode,  # 必填：Mapper 或 LLM。
+        mapper_name: str | None = None,  # MAPPER 模式绑定的局部 Mapper 名称。
+        handoff_prompt: str | None = None,  # LLM 模式可见的补充说明。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
-        description: str = "",  # 子工作流节点说明；编译为 WorkflowStep.description，进入父 Agent 的 handoff 准备上下文，不进入子任务的 Tool schema。
+        description: str = "",  # 子工作流节点说明；LLM 模式进入 handoff 上下文，Mapper 模式供审计阅读。
         convergence: ConvergencePolicy
         | None = None,  # 对 child 的正式结果做父级 Node Convergence；ITERATE 时创建新 child。
     ) -> Self:
         """追加一个调用并等待独立子工作流的步骤。
 
-        本方法将命名空间、任务名称和版本封装为 ``SubworkflowRef``，再调用 ``step``
-        完成依赖解析与接图；``description`` 由 ``step`` 编译为父节点的
-        ``WorkflowStep.description``，并在父 Agent 准备 child handoff 时作为当前节点
-        上下文。它不会自动复制为 child workflow 的 system prompt 或 Tool description；
-        ``_workflow_step`` 最终把它编译成子工作流类型的 ``WorkflowStep``。
+        本方法调用模块级 ``subworkflow``，把精确 ``SubworkflowRef`` 与
+        ``SubworkflowHandoffDefinition`` 一起冻结，再交给 ``step`` 完成依赖解析与接图。
+        ``description`` 由 ``step`` 编译为父节点的 ``WorkflowStep.description``；LLM
+        模式会把它作为当前 handoff 上下文，Mapper 模式则只供配置审阅和日志说明。
+        它不会自动复制为 child workflow 的 system prompt 或 Tool description。
         """
 
         return self.step(
             step_id,
-            SubworkflowRef(
-                workflow_namespace=workflow_namespace,
-                task_name=task_name,
-                definition_version=definition_version,
+            subworkflow(
+                workflow_namespace,
+                task_name,
+                definition_version,
+                handoff_mode=handoff_mode,
+                mapper_name=mapper_name,
+                handoff_prompt=handoff_prompt,
             ),
             after=after,
             description=description,
@@ -405,7 +431,7 @@ class WorkflowPipeline:
         step_id: str,  # 新 Dispatch 步骤的稳定唯一 ID。
         *,
         candidates: Mapping[
-            str, SkillRef | SubworkflowRef | str
+            str, SkillRef | SubworkflowCallDefinition | str
         ],  # 候选 ID 到目标的白名单映射。
         selector: DispatchSelector,  # 必填：Rule、LLM 或 Rule 与 LLM 共同选择。
         confirmation: DispatchConfirmation,  # 必填：人工选择策略。
@@ -671,7 +697,8 @@ class WorkflowPipeline:
         """将 ``PipelineNode`` 的目标编译为持久化 ``WorkflowStep``。
 
         ``_append_stage`` 在已解析依赖后调用本方法。它依据 ``SkillRef``、
-        ``SubworkflowRef`` 或 ``DispatchDefinition`` 选择对应的 ``WorkflowStepKind``；
+        ``SubworkflowCallDefinition`` 或 ``DispatchDefinition`` 选择对应的
+        ``WorkflowStepKind``；
         ``build`` 随后将生成的步骤汇总进 ``TaskDefinition``，供工作流执行器使用。
         """
 
@@ -688,7 +715,7 @@ class WorkflowPipeline:
                 agent_mode=pipeline_node.agent_mode or StepAgentMode.REQUIRED,
                 convergence=pipeline_node.convergence,
             )
-        if isinstance(target, SubworkflowRef):
+        if isinstance(target, SubworkflowCallDefinition):
             return WorkflowStep(
                 id=pipeline_node.id,
                 kind=WorkflowStepKind.SUBWORKFLOW,
@@ -764,12 +791,16 @@ def _coerce_target(
     """将字符串快捷写法标准化为显式工作流目标。
 
     ``node`` 和 ``dispatch_candidate`` 均调用本函数：已有的 ``SkillRef``、
-    ``SubworkflowRef`` 或 ``DispatchDefinition`` 会原样保留，字符串则转换为默认版本的
-    ``SkillRef``。这使 ``_workflow_step`` 始终面对统一的目标联合类型。
+    ``SubworkflowCallDefinition`` 或 ``DispatchDefinition`` 会原样保留，字符串则转换为
+    默认版本的 ``SkillRef``。裸 ``SubworkflowRef`` 不再属于合法调用目标，因为它缺少
+    必填 handoff 策略。
     """
     return (
         value
-        if isinstance(value, (SkillRef, SubworkflowRef, DispatchDefinition))
+        if isinstance(
+            value,
+            (SkillRef, SubworkflowCallDefinition, DispatchDefinition),
+        )
         else SkillRef(name=value)
     )
 

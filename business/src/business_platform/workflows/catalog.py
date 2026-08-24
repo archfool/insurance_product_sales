@@ -2,10 +2,11 @@
 
 本模块把“定义一个任务”和“让任务可以运行”分成明确的几层：
 
-* ``bind_skill`` / ``bind_dispatch`` / ``bind_evaluator``：把声明信息和对应实现配对；
+* ``bind_skill`` / ``bind_dispatch`` / ``bind_subworkflow_input_mapper`` /
+  ``bind_evaluator``：把声明信息和对应实现配对；
 * ``task_registration``：把一张 ``TaskDefinition`` 与它专属的绑定打包为静态注册项；
 * ``WorkflowCatalog``：校验多个注册项，为每个工作流分别创建 ``WorkflowAgent``、
-  ``WorkflowToolScope``、Dispatch Rule 表和 Evaluator Registry，最后创建
+  ``WorkflowToolScope``、Dispatch Rule 表、Subworkflow Mapper 表和 Evaluator Registry，最后创建
   ``WorkflowEngine``。
 
 目录不是持久化注册中心，也不允许用户或模型在运行中临时加入任务或替换 Handler。
@@ -27,20 +28,21 @@ from business_platform.workflows.agent import (
 )
 from business_platform.workflows.effects import ExternalEffectLedger
 from business_platform.workflows.engine import WorkflowEngine
-from business_platform.workflows.execution import (
-    ExecutionPolicy,
-    WorkflowStepExecutor,
-)
 from business_platform.workflows.evaluation import (
     ExternalRequestBuilder,
     HumanPromptBuilder,
     RuleEvaluatorHandler,
+)
+from business_platform.workflows.execution import (
+    ExecutionPolicy,
+    WorkflowStepExecutor,
 )
 from business_platform.workflows.models import (
     EvaluatorDefinition,
     EvaluatorKind,
     SideEffectLevel,
     SkillDefinition,
+    SubworkflowHandoffMode,
     TaskDefinition,
     WorkflowAgentDefinition,
     WorkflowStepKind,
@@ -52,9 +54,10 @@ from business_platform.workflows.registry import (
     EvaluatorRegistryCollection,
     SkillHandler,
     SkillRegistry,
+    SubworkflowInputMapper,
+    SubworkflowInputMapperRegistry,
 )
 from business_platform.workflows.repository import TaskFocusRepository, TaskRepository
-
 
 # `insurance_coverage_review` 已经没有产品 Tool 配置入口，用户要求把它作为只读历史模块，
 # 不再为新的公共合同做常规改造。这里的精确例外同时跳过新增的模型输入
@@ -101,6 +104,25 @@ class DispatchBinding:
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise ValueError("dispatch binding name must not be empty")
+
+
+@dataclass(frozen=True, slots=True)
+class SubworkflowInputMapperBinding:
+    """将 handoff ``mapper_name`` 与父 Workflow 局部 Python Mapper 配对。
+
+    ``SubworkflowCallDefinition`` 是静态调用边，只保存稳定名称，不能序列化 Python
+    callable。本绑定在 Catalog 装配期补上实际实现，并且只进入当前
+    ``TaskRegistration`` 的 ``SubworkflowInputMapperRegistry``。如果没有这层显式绑定，
+    Runtime 只能使用全局函数表或在执行时动态导入，都会让同名 Mapper 跨 Workflow
+    串用，也无法在启动时发现 Definition 写了一个不存在的名称。
+    """
+
+    name: str
+    mapper: SubworkflowInputMapper
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("subworkflow input mapper binding name must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,10 +175,10 @@ class EvaluatorBinding:
 class TaskRegistration:
     """一个工作流模块交给应用装配层的完整、局部能力声明。
 
-    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills``、``dispatches`` 和
-    ``evaluators`` 则声明该 DAG 唯一可见的 Python/AI 能力。创建注册项不会执行、持久化
-    或注册任何内容；只有交给 ``WorkflowCatalog`` 后，它们才会组成独立 Tool scope 和
-    Evaluator Registry。
+    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills``、``dispatches``、
+    ``subworkflow_mappers`` 和 ``evaluators`` 则声明该 DAG 唯一可见的 Python/AI 能力。
+    创建注册项不会执行、持久化或注册任何内容；只有交给 ``WorkflowCatalog`` 后，它们
+    才会组成独立 Tool scope 和 Evaluator Registry。
 
     同名 Skill 或 Evaluator 即使版本相同，也不能借由其它 ``TaskRegistration`` 隐式
     共享。需要复用时，调用方必须在两个注册项中显式绑定各自认可的实现。这是父子
@@ -167,6 +189,7 @@ class TaskRegistration:
     definition: TaskDefinition
     skills: tuple[SkillBinding, ...]
     dispatches: tuple[DispatchBinding, ...] = ()
+    subworkflow_mappers: tuple[SubworkflowInputMapperBinding, ...] = ()
     evaluators: tuple[EvaluatorBinding, ...] = ()
 
     def __post_init__(self) -> None:
@@ -179,6 +202,12 @@ class TaskRegistration:
         if len(dispatch_names) != len(set(dispatch_names)):
             raise ValueError(
                 "task registration has duplicate dispatch bindings: "
+                f"{self.definition.key}"
+            )
+        mapper_names = [binding.name for binding in self.subworkflow_mappers]
+        if len(mapper_names) != len(set(mapper_names)):
+            raise ValueError(
+                "task registration has duplicate subworkflow input mapper bindings: "
                 f"{self.definition.key}"
             )
         evaluator_keys = [binding.definition.key for binding in self.evaluators]
@@ -207,6 +236,20 @@ def bind_dispatch(name: str, rule: DispatchRule) -> DispatchBinding:
     return DispatchBinding(name=name, rule=rule)
 
 
+def bind_subworkflow_input_mapper(
+    name: str,
+    mapper: SubworkflowInputMapper,
+) -> SubworkflowInputMapperBinding:
+    """创建一个父 Workflow 局部可见的确定性 handoff Mapper 绑定。
+
+    该函数只负责声明名称与 callable 的对应关系，不会执行 Mapper，也不会提前猜测 child
+    定义。Catalog 会确认每条 ``MAPPER`` 调用边都能解析这个名称；Engine 执行时还会用
+    调用边固定的 child ``TaskDefinition.input_model`` 校验最终 ``child_input``。
+    """
+
+    return SubworkflowInputMapperBinding(name=name, mapper=mapper)
+
+
 def bind_evaluator(
     definition: EvaluatorDefinition,
     *,
@@ -233,6 +276,7 @@ def task_registration(
     definition: TaskDefinition,
     *skills: SkillBinding,
     dispatches: Iterable[DispatchBinding] = (),
+    subworkflow_mappers: Iterable[SubworkflowInputMapperBinding] = (),
     evaluators: Iterable[EvaluatorBinding] = (),
 ) -> TaskRegistration:
     """用紧凑的声明式写法创建一个工作流注册项。
@@ -245,6 +289,7 @@ def task_registration(
         definition=definition,
         skills=skills,
         dispatches=tuple(dispatches),
+        subworkflow_mappers=tuple(subworkflow_mappers),
         evaluators=tuple(evaluators),
     )
 
@@ -254,8 +299,8 @@ class WorkflowCatalog:
 
     Catalog 收集多个 ``TaskRegistration``，但不会把它们的 Skills 合并进一张全局表。
     ``create_engine`` 会为每个注册项创建独立的 ``SkillRegistry``、``DispatchRuleRegistry``、
-    ``EvaluatorRegistry``、``WorkflowToolScope`` 和 ``WorkflowAgent``，再以定义键交给
-    同一个 Engine 调度。
+    ``SubworkflowInputMapperRegistry``、``EvaluatorRegistry``、``WorkflowToolScope`` 和
+    ``WorkflowAgent``，再以定义键交给同一个 Engine 调度。
     因此子任务能在同一任务树和同一 Repository 中被推进，却不会看到父任务的 Tools。
 
     首次创建引擎后目录会冻结。冻结保证同一 Catalog 创建的 Engine 都采用一致的定义、
@@ -340,10 +385,14 @@ class WorkflowCatalog:
             dispatches = DispatchRuleRegistry()
             for binding in registration.dispatches:
                 dispatches.register(binding.name, binding.rule)
+            subworkflow_mappers = SubworkflowInputMapperRegistry()
+            for binding in registration.subworkflow_mappers:
+                subworkflow_mappers.register(binding.name, binding.mapper)
             scope = WorkflowToolScope(
                 definition=registration.definition,
                 skills=skills,
                 dispatches=dispatches,
+                subworkflow_mappers=subworkflow_mappers,
             )
             agents.register(
                 WorkflowAgent(
@@ -397,7 +446,7 @@ class WorkflowCatalog:
         )
 
     def _validate_references(self) -> None:
-        """验证局部 Skill、Dispatch、Evaluator 引用和 Convergence 外部操作上限。
+        """验证局部 Skill、Dispatch、Mapper、Evaluator 引用和外部操作上限。
 
         跨定义的子工作流存在性和循环由 ``WorkflowEngine`` 的 ``DefinitionRegistry`` 校验；
         这里刻意只允许当前注册项中的 Tool/Evaluator，防止“其它 Workflow 恰好注册过”
@@ -473,6 +522,9 @@ class WorkflowCatalog:
                         )
             skill_keys = {binding.definition.key for binding in registration.skills}
             dispatch_names = {binding.name for binding in registration.dispatches}
+            mapper_names = {
+                binding.name for binding in registration.subworkflow_mappers
+            }
             evaluators_by_key = {
                 binding.definition.key: binding.definition
                 for binding in registration.evaluators
@@ -483,9 +535,19 @@ class WorkflowCatalog:
                         missing.append(
                             f"{definition.name}@{definition.version}:{step.id} -> {step.skill}@{step.skill_version}"
                         )
+                elif step.kind is WorkflowStepKind.SUBWORKFLOW:
+                    assert step.subworkflow is not None
+                    handoff = step.subworkflow.handoff
+                    if (
+                        handoff.mode is SubworkflowHandoffMode.MAPPER
+                        and handoff.mapper_name not in mapper_names
+                    ):
+                        missing.append(
+                            f"{definition.name}@{definition.version}:{step.id} -> "
+                            f"subworkflow_mapper:{handoff.mapper_name}"
+                        )
                 elif (
-                    step.kind is WorkflowStepKind.DISPATCH
-                    and step.dispatch is not None
+                    step.kind is WorkflowStepKind.DISPATCH and step.dispatch is not None
                 ):
                     if (
                         step.dispatch.rule_name is not None
@@ -507,6 +569,17 @@ class WorkflowCatalog:
                             missing.append(
                                 f"{definition.name}@{definition.version}:{step.id}:{candidate.id} -> {candidate.skill}@{candidate.skill_version}"
                             )
+                        if candidate.subworkflow is not None:
+                            handoff = candidate.subworkflow.handoff
+                            if (
+                                handoff.mode is SubworkflowHandoffMode.MAPPER
+                                and handoff.mapper_name not in mapper_names
+                            ):
+                                missing.append(
+                                    f"{definition.name}@{definition.version}:{step.id}:"
+                                    f"{candidate.id} -> subworkflow_mapper:"
+                                    f"{handoff.mapper_name}"
+                                )
             policies = [
                 ("workflow", definition.convergence),
                 *[
@@ -699,7 +772,7 @@ class WorkflowCatalog:
                 elif step.kind is WorkflowStepKind.SUBWORKFLOW:
                     assert step.subworkflow is not None
                     walk_definition(
-                        step.subworkflow.key,
+                        step.subworkflow.target.key,
                         inherited_limit=step_limit,
                         path=step_path,
                         active_definitions=next_active_definitions,
@@ -713,7 +786,7 @@ class WorkflowCatalog:
                             )
                         elif candidate.subworkflow is not None:
                             walk_definition(
-                                candidate.subworkflow.key,
+                                candidate.subworkflow.target.key,
                                 inherited_limit=step_limit,
                                 path=(*step_path, f"candidate:{candidate.id}"),
                                 active_definitions=next_active_definitions,

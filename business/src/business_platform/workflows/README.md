@@ -144,6 +144,8 @@ definition = (
         "common",
         "coverage-review",
         definition_version="2",
+        handoff_mode=SubworkflowHandoffMode.LLM,
+        handoff_prompt="只交接 coverage-review 输入合同要求的已确认案件事实。",
         after="collect",
     )
     .step("publish", "publish-result", after="review")
@@ -156,6 +158,11 @@ definition = (
 `task_domain` 不由 child 定义决定：公共 Subworkflow 仍继承根任务领域，使完整任务树
 保持同一个 Repository 查询与生命周期隔离边界。Dispatch 与外部等待也沿用这种显式
 节点模型，不会伪装成普通 Skill。
+
+`handoff_mode` 没有默认值。字段能从父业务输入和固定依赖输出确定取得时，应使用
+`SubworkflowHandoffMode.MAPPER`，同时填写稳定 `mapper_name`，并通过父
+`TaskRegistration.subworkflow_mappers` / `bind_subworkflow_input_mapper()` 局部绑定 Python
+Mapper；只有确实需要语义判断时才使用上例的 `LLM`。Mapper 失败不会自动改用 LLM。
 
 ## 受控动态选择
 
@@ -257,14 +264,23 @@ SHA-256 指纹，而不复制回答正文。相同 `interaction_id` 携带完全
 每个 `SUBWORKFLOW` 步骤在每个 Node iteration 中至多创建一个独立、可持久化的 child
 `TaskInstance`。未配置 Node Convergence 时只有第一轮，因此仍只创建一个 child；配置后
 每轮会保留自己的 child，不能复用或覆盖上一轮。创建与父步骤写入 child ID 使用同一
-原子提交；child 会继承 task_domain、owner、subject、
-thread、根任务 ID、深度及由父 Workflow LLM 按 child `input_model` 生成的 Tool Schema 构造、再经
-原始 Pydantic Model 校验的显式 handoff，并在
+原子提交；child 会继承 task_domain、owner、subject、thread、根任务 ID 和深度。父调用边
+使用 `SubworkflowCallDefinition` 同时冻结精确 target 与 handoff 策略：`MAPPER` 调用当前
+父 Workflow 局部注册的确定性函数，`LLM` 才由 `WorkflowAgent` 按 child `input_model`
+生成的 Tool Schema 准备输入。两条路径都要再经 child 的原始 Pydantic Model 校验，并在
 `input_data["__workflow_parent__"]` 中取得只读的父级元数据。父任务的完整输入和
 `agent_messages` 不会隐式复制给 child。
 
-父 Agent 生成 handoff 时同样被强制调用当前 Subworkflow 节点的唯一控制 Tool，并关闭
-并行 Tool Call；普通文本不能替代结构化 handoff。
+Mapper 只接收去除编排保留字段的父任务业务快照、直接依赖、冻结记忆和获准传递的迭代
+反馈；它不能填写任务树身份，也不能访问易变外部状态。Mapper 返回
+`SubworkflowInputMapperResult`，LLM 返回唯一控制 Tool 结果，Runtime 最终统一保存
+`SubworkflowHandoffDecision`。Mapper 路径不创建模型消息或 Usage；包含 LLM 的路径强制
+唯一 Tool 并关闭并行 Tool Call，普通文本不能替代结构化 handoff。
+
+`REQUEST_INPUT` 回答后会用最新业务输入重新运行当前策略。Node Convergence 开始新
+iteration、或 Workflow Convergence 创建新 Run 时也会重新 preparation；Mapper/LLM 异常、
+child Model 拒绝和 child 创建失败都作为真实 Subworkflow Step 的强类型失败处理，不存在
+Mapper 到 LLM 的隐式回退。
 
 - 父步骤进入 `WAITING_CHILD`，父任务不会复制 child 的问题或确认；通过树级
   `get_pending_interactions()` 取得的交互会携带 child `task_id`，答案必须精确投递给它。
@@ -405,9 +421,10 @@ token 和成本。Producer、协议修复、Evaluator 和 child Workflow 的已�
 
 模型请求中的 `dependency_statuses` 让下游明确识别已执行和未执行的依赖。完整输入
 JSON Schema 只存在于当前唯一 Tool parameters，不会再复制进 request payload；
-Subworkflow child input Schema 采用同一规则。服务端仍校验 Tool 名、Skill 版本、
-Prompt/模型标识，并使用 `input_model` 执行 Pydantic Validator 和 JSON 规范化后，才把
-`prepared_input` 交给 Handler。`REQUEST_INPUT` 是正常等待决定，不进入协议修复；
+`LLM` Subworkflow child input Schema 采用同一规则；`MAPPER` 不创建 Tool Schema。服务端
+仍校验 Tool 名、Skill 版本、Prompt/模型标识，并使用对应 `input_model` 执行 Pydantic
+Validator 和 JSON 规范化后，才把 `prepared_input` 交给 Handler 或把 `child_input` 交给
+任务树编排器。`REQUEST_INPUT` 是正常等待决定，不进入协议修复；
 Handler 已开始执行后的异常也不会触发模型协议重试。
 
 成功的 assistant 历史将完整 `content` 与带非空 `id` 的原生 `tool_calls` 分开保存，

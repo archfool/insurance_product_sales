@@ -76,7 +76,7 @@ orchestration.py / execution.py / effects.py → engine.py → repository.py →
 | 类型 | 关键字段 | 当前代码实际保证 |
 | --- | --- | --- |
 | `TaskDefinition` | `name`、`version`、`steps`、`input_model`、`convergence`、`result_step_id`、`result_model`、`loop_budget` | DAG 合法；配置 Workflow Convergence 时拥有唯一、受检的正式结果契约 |
-| `WorkflowStep` | `id`、`kind`、Skill 或 `subworkflow`、`depends_on`、`agent_mode`、`convergence` | 描述一个节点、直接依赖、执行模式及可选 Node Convergence |
+| `WorkflowStep` | `id`、`kind`、Skill 或 `SubworkflowCallDefinition`、`depends_on`、`agent_mode`、`convergence` | 描述一个节点、直接依赖、执行模式及可选 Node Convergence |
 | `SkillDefinition` | 名称/版本、`input_model`、`output_model`、工具/副作用/超时元数据 | 生成 Tool 输入 Schema，并在 Handler 前校验输入、Handler 后校验正式 Candidate 输出 |
 | `ConvergencePolicy` | Evaluator、Producer 反馈开关、局部预算、外部操作上限、耗尽与评价错误策略 | 静态限定 Node 或 Workflow Loop 的评价、反馈投影和停止边界 |
 | `EvaluatorDefinition` | Rule/AI/Human/External/Composite 的名称、版本与协议参数 | 让 Catalog 能在启动期完成引用和能力校验 |
@@ -205,6 +205,12 @@ Handler 可以是同步函数或 awaitable；`invoke()` 等待异步结果并验
 Composite；Catalog 会验证主 Evaluator、人工升级 Evaluator、Composite component 和
 Subworkflow 的全部精确引用，并拒绝 Composite 嵌套。
 
+`SubworkflowInputMapperRegistry` 同样属于单个父 `TaskRegistration`。Definition 的调用边
+只保存稳定 `mapper_name`，Catalog 在启动期确认直接 Subworkflow 和 Dispatch Subworkflow
+候选引用的名称都已局部绑定；另一个 Workflow 的同名 Mapper 不能被隐式解析。Registry
+统一适配同步/异步返回，但只接受 `SubworkflowInputMapperResult`，最终 child 输入仍由 Engine
+使用目标 `TaskDefinition.input_model` 校验。
+
 `ExecutionPolicy` 和 `WorkflowStepExecutor` 将状态机与具体执行策略分开。未注入自定义
 执行器时，Engine 使用 `AgentStepExecutor`：它以单台 Engine 共享的
 `asyncio.Semaphore` 限制实际模型/Handler 并发（默认 8），然后依据
@@ -249,7 +255,8 @@ Call。日志会包含完整业务数据，部署方必须限制读取权限、�
   和，DISABLED 仅为 Handler 预算。
 
 普通 Skill request payload 不复制已经绑定在唯一 Tool parameters 中的 input Schema；
-Subworkflow child input Schema 也只存在于控制 Tool。`TaskInstance.agent_messages` 继续
+`LLM` Subworkflow child input Schema 也只存在于控制 Tool，`MAPPER` 路径不创建 Tool。
+`TaskInstance.agent_messages` 继续
 保存完整审计内容，但模型侧历史使用只读投影：旧 user 请求仅保留步骤、attempt、
 iteration 和反馈摘要，旧 Tool args 仅保留 `action/reason`。最新 `input_data`、
 `dependency_outputs` 和当前 Policy 获准传递的 `iteration_feedback` 只由当前 request
@@ -260,8 +267,9 @@ Workflow Run 会接收 Supervisor 的上一轮反馈，Node Loop 则优先使用
 
 `WorkflowStep.agent_mode` 只适用于普通 Skill。Dispatch 是否使用 LLM 由
 `DispatchDefinition.selector` 决定，Subworkflow 使用自己的 handoff 准备协议；二者的
-`agent_mode` 都必须为 `None`。包含 LLM 的 Dispatch 和 Subworkflow 都使用唯一控制 Tool，
-强制 `tool_choice` 并关闭并行调用；Rule-only Dispatch 不创建模型请求，也不产生模型用量。
+`agent_mode` 都必须为 `None`。包含 LLM 的 Dispatch 和 Subworkflow handoff 都使用唯一控制
+Tool，强制 `tool_choice` 并关闭并行调用；Rule-only Dispatch 和 Mapper handoff 不创建模型
+请求，也不产生模型用量。
 `WorkflowCatalog.create_engine()` 可接收执行策略或
 自定义执行器；普通 Skill 的两个独立预算由上述默认 `AgentStepExecutor` 实施。
 
@@ -325,17 +333,29 @@ Convergence 的正式结果会由 `result_model`
 ### 4.3 Subworkflow：持久化任务树
 
 Pipeline 的
-`.subworkflow("review", "common", "coverage-review", after="collect")` 会编译成
-`WorkflowStep(kind=SUBWORKFLOW, subworkflow=SubworkflowRef(...))`。当全部依赖完成时，
+`.subworkflow(..., handoff_mode=SubworkflowHandoffMode.MAPPER, mapper_name="map-review")`
+会编译成
+`WorkflowStep(kind=SUBWORKFLOW, subworkflow=SubworkflowCallDefinition(...))`。调用定义内部
+用 `target: SubworkflowRef` 固定 child 精确版本，并用 `handoff` 固定 `MAPPER` 或 `LLM`；
+两项都没有运行时猜测或旧形状兼容。当全部依赖完成时，
 引擎不会进入 Python 递归调用，而会：
 
-1. 由父 `WorkflowAgent` 根据 child 的 `TaskDefinition.input_model` 生成并校验显式
-   handoff，不复制父任务的完整输入；
-2. 用目标定义的 `workflow_namespace`，以及继承自父任务的 `task_domain`、owner、
+1. 使用公共业务投影构造父输入和任务快照，不把 `__workflow_parent__` 交给 Mapper 或模型；
+2. `MAPPER` 调用当前父 Workflow 局部 Registry，`LLM` 才调用
+   `WorkflowAgent.prepare_subworkflow()` 的唯一控制 Tool；
+3. 两条路径都归一成 `SubworkflowHandoffDecision`，并用 child 精确
+   `TaskDefinition.normalize_input()` 校验完整 `child_input`；
+4. 用目标定义的 `workflow_namespace`，以及继承自父任务的 `task_domain`、owner、
    subject、thread、root ID 和深度创建独立 child；
-3. 在业务输入校验完成后写入只读的 `__workflow_parent__` 元数据；
-4. 在一次 `TaskRepository.attach_children()` 事务中写入父步骤的 child ID 并创建 child；
-5. 用持久化 task ID 的迭代队列首次推进 child，再把 child 状态投影回父步骤。
+5. 在业务输入校验完成后写入只读的 `__workflow_parent__` 元数据；
+6. 在一次 `TaskRepository.attach_children()` 事务中写入父步骤的 child ID 并创建 child；
+7. 用持久化 task ID 的迭代队列首次推进 child，再把 child 状态投影回父步骤。
+
+`MAPPER` 与 `LLM` 必须显式互斥，不支持失败回退。Mapper 只获得业务快照、直接依赖、
+冻结记忆和获准传递的迭代反馈，不得执行外部副作用或填写任务树身份；它明确返回
+`REQUEST_INPUT` 才进入交互。异常、错误返回类型、child Model 拒绝和 child 创建失败都
+保存为真实 Subworkflow Step 的 `WorkflowFailure`。Node 新 iteration 和 Workflow 新 Run
+会重新 preparation；同轮补充输入回答后也用最新业务输入重跑当前策略。
 
 未配置 Workflow Convergence 的 `COMPLETED` child 以 `output_data` 作为父步骤结果。
 配置了 Workflow Convergence 时，父步骤最先创建的是逻辑

@@ -5,6 +5,11 @@
 和有限消息历史构造业务参数，或提出补充资料请求，但不会把模型的自由输出直接变成
 状态机跳转或 Python 函数调用。
 
+Subworkflow 调用边选择 ``LLM`` 时，本模块也用 child ``input_model`` 的唯一控制 Tool
+准备 handoff；选择 ``MAPPER`` 时，``WorkflowEngine`` 直接调用 scope 中工作流局部的
+``SubworkflowInputMapperRegistry``，不会进入模型。本模块仍持有该 Registry 的只读访问口，
+是为了保持每张 Workflow 的能力闭包，而不是把 Mapper 伪装成 Agent Tool。
+
 一个 ``WorkflowAgent`` 只拥有一个 ``WorkflowToolScope``。父任务和子任务即使由同一
 ``WorkflowEngine`` 调度，也会按各自 ``TaskDefinition`` 解析不同 Agent 和不同 scope。
 若退回共享的进程级 Skill 表，模型或定义作者便可能意外看到其他工作流的能力，隔离
@@ -61,14 +66,20 @@ from business_platform.workflows.models import (
     StepAgentAction,
     StepAgentDecision,
     StepAgentMode,
-    SubworkflowAgentDecision,
+    SubworkflowHandoffDecision,
+    SubworkflowHandoffMode,
+    SubworkflowHandoffSource,
     TaskDefinition,
     TaskInstance,
     WorkflowAgentDefinition,
     WorkflowAgentMessage,
     WorkflowStep,
 )
-from business_platform.workflows.registry import DispatchRuleRegistry, SkillRegistry
+from business_platform.workflows.registry import (
+    DispatchRuleRegistry,
+    SkillRegistry,
+    SubworkflowInputMapperRegistry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +166,13 @@ class _WorkflowAgentInvocationError(RuntimeError):
 
 
 class WorkflowToolScope:
-    """一个 ``TaskDefinition`` 唯一可见的 Skill 与 Dispatch Rule 集合。
+    """一个 ``TaskDefinition`` 唯一可见的 Skill、Dispatch Rule 与 Mapper 集合。
 
     该类是 Agent 的能力边界，而非方便访问的全局缓存。它只保存当前注册项携带的
-    ``SkillRegistry`` 与 ``DispatchRuleRegistry``；``WorkflowEngine`` 每次推进任务时按
-    ``(task_name, definition_version)`` 选择对应 scope。没有这一层时，多个工作流会在
-    共享注册表中互相解析 Handler，无法满足父子工作流的能力隔离要求。
+    ``SkillRegistry``、``DispatchRuleRegistry`` 与 ``SubworkflowInputMapperRegistry``；
+    ``WorkflowEngine`` 每次推进任务时按完整 Definition 键选择对应 scope。没有这一层时，
+    多个工作流会在共享注册表中互相解析 Handler、Rule 或 Mapper，无法满足父子工作流的
+    能力隔离要求。
     """
 
     def __init__(
@@ -169,10 +181,12 @@ class WorkflowToolScope:
         definition: TaskDefinition,
         skills: SkillRegistry,
         dispatches: DispatchRuleRegistry,
+        subworkflow_mappers: SubworkflowInputMapperRegistry,
     ) -> None:
         self._definition = definition
         self._skills = skills
         self._dispatches = dispatches
+        self._subworkflow_mappers = subworkflow_mappers
 
     @property
     def definition_key(self) -> tuple[str, str, str]:
@@ -185,6 +199,12 @@ class WorkflowToolScope:
         """返回仅供当前工作流 Dispatch 使用的 Rule 注册表。"""
 
         return self._dispatches
+
+    @property
+    def subworkflow_mappers(self) -> SubworkflowInputMapperRegistry:
+        """返回只供当前父 Workflow handoff 使用的确定性 Mapper 注册表。"""
+
+        return self._subworkflow_mappers
 
     def get_skill(self, name: str, version: str) -> tuple[SkillDefinition, Any]:
         """在本工作流局部范围内解析一个精确版本的 Skill。"""
@@ -236,6 +256,12 @@ class WorkflowAgent:
         """暴露当前工作流局部的 Dispatch Rule；Engine 不访问其它 Agent 的 Rule。"""
 
         return self._scope.dispatches
+
+    @property
+    def subworkflow_mappers(self) -> SubworkflowInputMapperRegistry:
+        """暴露当前 Workflow 局部 Mapper；Engine 不访问其它 Agent 的 Mapper。"""
+
+        return self._scope.subworkflow_mappers
 
     def skill_definition(self, name: str, version: str) -> SkillDefinition:
         """仅从当前 Workflow 的 Tool scope 取得 Skill 声明。"""
@@ -940,9 +966,7 @@ class WorkflowAgent:
         # 校验中被拒绝；此处直接使用空摘要并依靠完整 `model_response` 保存对象，避免
         # 第三方对象的动态属性访问异常反过来吞掉最重要的返回日志。
         is_ai_message = isinstance(response, AIMessage)
-        response_metadata_value = (
-            response.response_metadata if is_ai_message else None
-        )
+        response_metadata_value = response.response_metadata if is_ai_message else None
         response_metadata = (
             response_metadata_value
             if isinstance(response_metadata_value, Mapping)
@@ -1307,17 +1331,30 @@ class WorkflowAgent:
         step: WorkflowStep,
         child_definition: TaskDefinition,
         dependency_outputs: dict[str, dict[str, Any]],
-    ) -> tuple[SubworkflowAgentDecision, tuple[WorkflowAgentMessage, ...]]:
-        """准备创建 child 前唯一允许传递的结构化业务 handoff。
+    ) -> tuple[SubworkflowHandoffDecision, tuple[WorkflowAgentMessage, ...]]:
+        """按显式 ``LLM`` handoff 配置准备 child 的结构化业务输入。
 
-        child 的完整任务输入不再默认复制父任务的 ``input_data``。LLM 只能按照 child
-        ``TaskDefinition.input_model`` 生成的 JSON Schema 构造 ``child_input``，可信
-        服务端随后用原始 Pydantic Model 运行完整 Validator；``TaskTreeOrchestrator`` 再
-        注入不可伪造的谱系元数据。此机制同时实现每个 SUBWORKFLOW 节点的 LLM 预处理、
-        父子 Agent 上下文隔离和父子 handoff 的类型安全。
+        本方法只服务 ``SubworkflowHandoffMode.LLM``。确定性 ``MAPPER`` 由
+        ``WorkflowEngine`` 调用工作流局部 Registry，不会经过模型。LLM 只能按照 child
+        ``TaskDefinition.input_model`` 生成的 JSON Schema 构造 ``child_input``，可信服务端
+        随后用原始 Pydantic Model 运行完整 Validator；``TaskTreeOrchestrator`` 再注入不可
+        伪造的谱系元数据。
+
+        如果这里不核对调用边的模式和 child 身份，Engine 的一次装配错误就可能让本应纯
+        规则执行的 Mapper 路径悄悄调用模型，或者让模型按另一张 child Schema 生成输入。
+        因此这两项既由 Engine 固定，也在 Agent 边界重复复核。
         """
 
         assert step.subworkflow is not None
+        call = step.subworkflow
+        if call.handoff.mode is not SubworkflowHandoffMode.LLM:
+            raise ValueError(
+                "WorkflowAgent.prepare_subworkflow only accepts LLM handoff calls"
+            )
+        if call.target.key != child_definition.key:
+            raise ValueError(
+                "subworkflow call target does not match the child definition"
+            )
         iteration_feedback = self._iteration_feedback_for_step(task, step)
         tool_name = self._control_tool_name("start_subworkflow", step.id)
         child_schema = child_definition.input_json_schema()
@@ -1330,6 +1367,9 @@ class WorkflowAgent:
                 "id": step.id,
                 "description": step.description,
                 "allow_skip": step.allow_skip,
+                # ``handoff_prompt`` 是 Definition 作者对这条调用边的补充说明，不是
+                # child 的系统 Prompt，也不会改变 Tool Schema 或运行时输入校验。
+                "handoff_prompt": call.handoff.handoff_prompt,
                 "child_workflow": {
                     "name": child_definition.name,
                     "version": child_definition.version,
@@ -1410,10 +1450,12 @@ class WorkflowAgent:
                 },
             },
             request_payload=request_payload,
-            response_parser=lambda response: self._subworkflow_decision_from_response(
-                response=response,
-                expected_tool_name=tool_name,
-                child_definition=child_definition,
+            response_parser=lambda response: (
+                self._subworkflow_handoff_decision_from_response(
+                    response=response,
+                    expected_tool_name=tool_name,
+                    child_definition=child_definition,
+                )
             ),
         )
         request_message, response, decision, usage = control_result
@@ -1900,13 +1942,13 @@ class WorkflowAgent:
                 )
             ) from exc
 
-    def _subworkflow_decision_from_response(
+    def _subworkflow_handoff_decision_from_response(
         self,
         *,
         response: AIMessage,
         expected_tool_name: str,
         child_definition: TaskDefinition,
-    ) -> SubworkflowAgentDecision:
+    ) -> SubworkflowHandoffDecision:
         """校验 child handoff 的 Action 分支和完整 ``child_input``。
 
         ``EXECUTE`` 只能携带完整 ``child_input``，``REQUEST_INPUT`` 只能携带非空
@@ -1983,7 +2025,8 @@ class WorkflowAgent:
                 contract_name="subworkflow request_input",
             )
         try:
-            return SubworkflowAgentDecision(
+            return SubworkflowHandoffDecision(
+                source=SubworkflowHandoffSource.LLM,
                 action=action,
                 workflow_namespace=child_definition.workflow_namespace,
                 task_name=child_definition.name,
@@ -1991,13 +2034,14 @@ class WorkflowAgent:
                 child_input=child_input,
                 input_requests=input_requests,
                 decision_reason=decision_reason,
+                mapper_name=None,
                 model_name=self._definition.agent.model_name,
                 prompt_version=self._definition.agent.prompt_version,
             )
         except PydanticValidationError as exc:
             raise WorkflowAgentProtocolError(
                 _pydantic_protocol_error(
-                    contract_name="SubworkflowAgentDecision",
+                    contract_name="SubworkflowHandoffDecision",
                     error=exc,
                     allowed_fields=allowed_fields,
                     path_prefix=(),

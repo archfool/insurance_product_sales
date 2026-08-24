@@ -94,6 +94,12 @@ Workflow 不是一串临时函数调用，而是一张被编译并版本化的�
 [`engine.py`](../../src/business_platform/workflows/engine.py) 负责找出就绪节点、领取 lease、
 推进任务、等待用户、协调子工作流并提交状态。
 
+Subworkflow 的 child 输入准备不是固定由 LLM 完成。每条调用边都显式保存
+`SubworkflowCallDefinition`：`target` 固定 child 精确版本，`handoff` 选择父 Workflow 局部
+的确定性 `MAPPER` 或受控 `LLM`。字段可以从父业务输入和固定依赖取得时使用 Mapper；它
+不会产生模型消息或用量，结果仍要通过 child 的 Pydantic `input_model`。Mapper 异常不会
+自动改用 LLM，也不会被伪装成用户缺少资料。
+
 这里有两个容易混淆但很有价值的循环：
 
 - **Node Convergence**：只重做一个业务节点，例如客户要求修改保额分配；
@@ -184,7 +190,7 @@ sequenceDiagram
 **处理机制**：
 
 - 输入、输出都由封闭 Pydantic Model 定义，未知字段在边界被拒绝；
-- ServiceAgent、WorkflowAgent、包含 LLM 的 Dispatch、Subworkflow 和 AI Evaluator 都有各自的有界协议修正；Rule-only Dispatch 不调用模型；
+- ServiceAgent、WorkflowAgent、包含 LLM 的 Dispatch/Subworkflow handoff 和 AI Evaluator 都有各自的有界协议修正；Rule-only Dispatch 与确定性 Subworkflow Mapper 不调用模型；
 - 修正反馈给出字段路径、错误码、应增加/删除/替换的动作和最小正确结构；
 - 重复同一语义错误会被稳定指纹识别，不会无限重试；
 - Handler 开始后发生的异常不再伪装成参数错误自动重放；

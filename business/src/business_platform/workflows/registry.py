@@ -1,9 +1,9 @@
-"""任务定义、Skill Handler、Dispatch Rule 和 Evaluator 的进程内注册表。
+"""任务定义、Skill Handler、Dispatch Rule、Subworkflow Mapper 和 Evaluator 注册表。
 
 定义注册表负责按名称和版本恢复同一张 DAG；Skill 注册表则把同样版本化的契约绑定
-到实际 Python Handler；Evaluator 注册表为每个 Workflow 隔离质量评价能力。这些都是
-运行时装配对象，不承担任务实例的持久化或并发控制，相关职责由 ``TaskRepository`` 和
-``WorkflowEngine`` 完成。
+到实际 Python Handler；Subworkflow Mapper 注册表保存父工作流局部的确定性输入组装函数；
+Evaluator 注册表为每个 Workflow 隔离质量评价能力。这些都是运行时装配对象，不承担任务
+实例的持久化或并发控制，相关职责由 ``TaskRepository`` 和 ``WorkflowEngine`` 完成。
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ from business_platform.workflows.models import (
     SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
+    SubworkflowInputMapperContext,
+    SubworkflowInputMapperResult,
     TaskDefinition,
     WorkflowStepKind,
 )
@@ -55,6 +57,14 @@ SkillHandler = Callable[
 ]
 DispatchRule = Callable[
     [DispatchRuleContext], Awaitable[DispatchRuleResult] | DispatchRuleResult
+]
+# Mapper 和 Skill Handler 一样允许同步或异步实现，但它只接收只读的
+# ``SubworkflowInputMapperContext``，也只能返回封闭的 ``SubworkflowInputMapperResult``。
+# 谱系、owner、subject 和 child Task 身份都不在这个协议中，避免领域 Mapper 越过
+# ``WorkflowEngine`` 创建任务的可信边界。
+SubworkflowInputMapper = Callable[
+    [SubworkflowInputMapperContext],
+    Awaitable[SubworkflowInputMapperResult] | SubworkflowInputMapperResult,
 ]
 
 
@@ -162,9 +172,7 @@ def validate_subworkflow_references(
             if step.kind is WorkflowStepKind.SUBWORKFLOW:
                 assert step.subworkflow is not None
                 references = ((step.id, step.subworkflow),)
-            elif (
-                step.kind is WorkflowStepKind.DISPATCH and step.dispatch is not None
-            ):
+            elif step.kind is WorkflowStepKind.DISPATCH and step.dispatch is not None:
                 references = tuple(
                     (f"{step.id}:{candidate.id}", candidate.subworkflow)
                     for candidate in step.dispatch.candidates
@@ -180,7 +188,7 @@ def validate_subworkflow_references(
                         f"@{definition.version}:{reference_id} -> "
                         f"{target[0]}:{target[1]}@{target[2]}"
                     )
-                target_namespace = reference.workflow_namespace
+                target_namespace = reference.target.workflow_namespace
                 if (
                     target_namespace != definition.workflow_namespace
                     and target_namespace
@@ -343,6 +351,67 @@ class DispatchRuleRegistry:
         return value
 
 
+class SubworkflowInputMapperRegistry:
+    """一个父 Workflow 独享的确定性 Subworkflow Input Mapper 表。
+
+    Definition 只保存稳定的 ``mapper_name``，Catalog 在应用启动时把它绑定到当前
+    ``TaskRegistration`` 明确声明的 Python 函数。``WorkflowEngine`` 解析 Subworkflow
+    调用边时，只能从当前父 Workflow 的本 Registry 查找 Mapper；即使另一个 Workflow
+    注册了同名函数，也不能被隐式借用。
+
+    这层隔离很重要：Mapper 能读取父任务的业务输入、依赖输出和迭代反馈，随后形成 child
+    输入。如果把它放进进程级全局函数表，定义中一个拼错或漏绑的名字可能在另一张
+    Workflow 上“碰巧成功”，既破坏能力闭包，也让恢复任务难以判断当时实际使用了哪个
+    实现。Registry 本身不校验 child ``TaskDefinition.input_model``；最终输入规范化由
+    ``WorkflowEngine`` 使用被调用 child 的精确版本完成。
+    """
+
+    def __init__(self) -> None:
+        """创建一个尚未绑定任何 Mapper 的空注册表。"""
+
+        self._entries: dict[str, SubworkflowInputMapper] = {}
+
+    def register(self, name: str, mapper: SubworkflowInputMapper) -> None:
+        """绑定一个稳定名称，并拒绝空名称和同一 Workflow 内的覆盖。"""
+
+        if not name.strip():
+            raise ValueError("subworkflow input mapper name must not be empty")
+        if name in self._entries:
+            raise ValueError(f"subworkflow input mapper already registered: {name}")
+        self._entries[name] = mapper
+
+    def get(self, name: str) -> SubworkflowInputMapper:
+        """返回当前 Workflow 局部 Mapper，缺失时抛出带名称的 ``KeyError``。"""
+
+        try:
+            return self._entries[name]
+        except KeyError as exc:
+            raise KeyError(f"unknown subworkflow input mapper: {name}") from exc
+
+    async def invoke(
+        self,
+        name: str,
+        context: SubworkflowInputMapperContext,
+    ) -> SubworkflowInputMapperResult:
+        """调用同步或异步 Mapper，并在进入 Engine 前封住自由返回值。
+
+        Mapper 抛出的业务异常原样向上交给 ``WorkflowEngine``，由统一失败路径创建
+        ``WorkflowFailure``；这里不把异常改写成 ``REQUEST_INPUT``，也不会退回 LLM。
+        只有显式返回 ``SubworkflowInputMapperResult(action=REQUEST_INPUT, ...)`` 才表示
+        Mapper 判断确实缺少用户资料。
+        """
+
+        value = self.get(name)(context)
+        if inspect.isawaitable(value):
+            value = await value
+        if not isinstance(value, SubworkflowInputMapperResult):
+            raise TypeError(
+                f"subworkflow input mapper {name} returned "
+                f"{type(value).__name__}, expected SubworkflowInputMapperResult"
+            )
+        return value
+
+
 @dataclass(frozen=True, slots=True)
 class _EvaluatorEntry:
     """``EvaluatorRegistry`` 内部保存的一项已装配实现。
@@ -421,9 +490,7 @@ class EvaluatorRegistry:
                 or external_request_builder is not None
                 or model is not None
             ):
-                raise ValueError(
-                    "human evaluator requires only human_prompt_builder"
-                )
+                raise ValueError("human evaluator requires only human_prompt_builder")
         elif definition.kind is EvaluatorKind.EXTERNAL:
             if (
                 external_request_builder is None
@@ -760,8 +827,7 @@ class EvaluatorRegistryCollection:
 
         if registry.definition_key in self._entries:
             raise ValueError(
-                "evaluator registry already registered: "
-                f"{registry.definition_key}"
+                f"evaluator registry already registered: {registry.definition_key}"
             )
         self._entries[registry.definition_key] = registry
 

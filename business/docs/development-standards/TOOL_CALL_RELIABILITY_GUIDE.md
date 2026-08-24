@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | 已生效，已完成业务 Tool 早期完整方案的第二轮逐项验收 |
-| 版本 | 2.7 |
+| 版本 | 2.8 |
 | 最近更新 | 2026-08-24 |
 | 主要适用范围 | `business/` 内由 LLM 选择、填参或消费结果的 Tool、Service Capability、Workflow Tool 和业务 Adapter |
-| 当前验证基础 | `ServiceAgent`、Workflow Skill/Dispatch/Subworkflow、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
+| 当前验证基础 | `ServiceAgent`、Workflow Skill/Dispatch/Subworkflow（含确定性 Input Mapper）、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
 | 后续工作 | 依照项目测试安排做动态验证；发现新的跨业务规律时继续修订 |
 
 ## 1. 为什么需要这份指南
@@ -345,10 +345,10 @@ JSON Pointer、JSON Patch 或 `dict[str, Any]` 看起来很通用，但让模型
 专用结果合同不能证明审阅判断本身一定正确，但能保证“提交了一份什么类型的结果”可以被
 程序验证。只有真正跨步骤且语义完全相同的文本，才适合继续共用通用 `content` Model。
 
-### 5.16 包含 LLM 的 Dispatch、Subworkflow 和 Evaluator 也属于 Tool 协议
+### 5.16 包含 LLM 的 Dispatch、Subworkflow handoff 和 Evaluator 也属于 Tool 协议
 
 只有 Python Handler 才需要可靠 Tool 协议，是一个常见误区。包含 LLM 的 Dispatch 选择候选、
-父 Workflow 生成 `child_input`、AI Evaluator 提交评价，都会影响持久化状态和下一步执行，
+父 Workflow 用 LLM 生成 `child_input`、AI Evaluator 提交评价，都会影响持久化状态和下一步执行，
 也必须具备：
 
 - 当前轮只绑定唯一 Tool，并要求恰好一次原生 Tool Call；
@@ -536,6 +536,7 @@ Runtime 不应硬编码保险字段名。
 - `SkillExecutionContext` 中的 Handler；
 - `EvaluationContext`、Evaluator 和 Human prompt builder；
 - WorkflowAgent 的 Dispatch/Subworkflow 模型请求；
+- Subworkflow Input Mapper 的 `SubworkflowInputMapperContext`；
 - Dispatch Rule 的 `DispatchRuleContext`；
 - 新建 `WORKFLOW_RUN` 的业务输入。
 
@@ -592,6 +593,45 @@ Model、主体、TargetPolicy、Confirmation 一次性消费和 Handler 前复�
 精确 Schema 和单 Tool 绑定不等于自动替用户作答。模型仍负责把用户原话归约成 approved、
 input_text 或 selected_option；Runtime 负责保证它只能回答当前真实待答项。Prompt 只解释接受、
 修改、放弃等语义，不再承担执行顺序安全。
+
+### 5.29 Subworkflow 的确定性字段映射必须使用显式 Input Mapper
+
+Subworkflow handoff 是“父 Workflow 怎样形成 child 业务输入”的调用边策略，不是 child
+自身的一项 Agent 能力，也不是新的 `WorkflowStepKind`。如果 child 字段可以从父业务输入、
+固定依赖输出、冻结记忆或当前迭代反馈中确定性取得，应使用工作流局部注册的 Python Input
+Mapper，不应为了复制、改名或组合字段再调用 LLM。
+
+实现必须遵守以下规则：
+
+- 直接 Subworkflow Step 和 Dispatch 的 Subworkflow 候选都保存完整
+  `SubworkflowCallDefinition(target, handoff)`；`handoff.mode` 必须显式选择 `MAPPER` 或
+  `LLM`，不得根据是否“碰巧注册了 Mapper”猜测；
+- `MAPPER` 只允许填写稳定 `mapper_name`，`LLM` 只允许填写可选 `handoff_prompt`；当前
+  不支持混合模式，也禁止 Mapper 失败后自动回退到 LLM；
+- Mapper 必须通过父 `TaskRegistration` 局部绑定，Catalog 在启动期校验每条调用边的名称；
+  另一个 Workflow 注册的同名 Mapper 不能被借用；
+- Mapper 只接收经过 `business_task_snapshot()` / `business_input_snapshot()` 投影并深拷贝的
+  父任务业务输入、直接依赖输出、冻结记忆、当前策略允许的迭代反馈、Step 和调用边；
+- Mapper 只能返回封闭的 `SubworkflowInputMapperResult`：`EXECUTE + child_input` 或
+  `REQUEST_INPUT + input_requests`。owner、subject、root、parent、depth 和
+  `__workflow_parent__` 继续由 Runtime 独占；
+- 两种模式最终都必须使用 child 精确版本的 `TaskDefinition.normalize_input()` 完整校验，
+  再保存统一的 `SubworkflowHandoffDecision`。Mapper 返回类型不能代替 child Model；
+- Mapper 异常、错误返回类型或 child Model 拒绝都创建真实 Subworkflow Step 的
+  `WorkflowFailure`，不能改写成补充资料；只有 Mapper 明确返回 `REQUEST_INPUT` 才进入
+  Interaction；
+- `MAPPER` 路径不创建 `AIMessage`、`ToolMessage`、模型 Usage 或伪造模型决定。`LLM` 路径
+  继续遵守唯一 Tool、有界修正、完整诊断和用量预算；
+- 同一 iteration 已创建的 child 不重新 preparation；`REQUEST_INPUT` 回答后用最新业务输入
+  重跑当前策略。Node Convergence 的新 iteration 与 Workflow Convergence 的新 Run 都重新
+  执行 handoff；
+- Mapper 必须没有外部副作用，不读取易变外部状态。需要的事实必须放进 Context 快照；需要
+  查询或写入外部系统时，应由正式 Skill/Service Capability 承担。
+
+这项规则不会删除 `LLM` handoff。只有当 child 输入确实需要语义判断，而且无法由强类型、
+确定性来源完整形成时，才使用 `LLM`，并明确它可判断什么。以后若需要“Mapper 固定字段、
+LLM 只填开放字段”的组合，必须另行设计可填写路径、覆盖权和冲突处理，不能暗中改变现有
+`MAPPER` 语义。
 
 ## 6. Tool 合同怎样设计
 
@@ -1309,6 +1349,7 @@ ToolMessage status、日志完整性和最终结束方式。
 - 把 Repository 内部 JSON Patch/JSON Pointer 直接暴露给模型修改复杂文档；
 - 让 AI Evaluator 回填 revision、进展指纹或任意评分字典；
 - 包含 LLM 的 Dispatch、Subworkflow 或 Evaluator 只调用模型一次，失败后既无结构化反馈也无独立预算；
+- 明明可以从强类型依赖确定复制 Subworkflow 输入，却仍调用 LLM，或在 Mapper 失败后静默回退到 LLM；
 - 只记录异常摘要，不记录原始 Tool JSON、Schema 和消息历史；
 - 把完整审计历史不加投影地反复回放给模型；
 - 只限制历史条数，不限制单项和总上下文大小；
@@ -1347,6 +1388,8 @@ ToolMessage status、日志完整性和最终结束方式。
 - [ ] 当前 Schema 是否大到需要状态投影、拆分或分步生成？
 - [ ] 哪些内容只应进入审计历史，哪些内容才应回放给模型？
 - [ ] Draft 与正式结果中的每个字段是否只有一个明确所有者？
+- [ ] Subworkflow 每个 child 字段能否确定性取得；调用边是否显式选择了 `MAPPER` 或 `LLM`？
+- [ ] Mapper 是否只读取业务投影和固定快照，且没有外部副作用或 LLM 回退？
 
 任何一个问题答不清，都应先补设计，而不是先写 Prompt 试运行。
 
@@ -1370,6 +1413,10 @@ ToolMessage status、日志完整性和最终结束方式。
 - [ ] Repository 通用 Patch、任意字典和审计对象已投影成领域专属输出，没有直接进入 Agent 上下文；
 - [ ] 输出中的状态、动作和结论使用 Enum/判别联合，没有退化为任意字符串；
 - [ ] 不同审阅维度使用各自的封闭结果合同，下游会再次校验并确定性展示全部字段；
+- [ ] 每条 Subworkflow 调用边都携带完整 handoff 配置；Mapper 名称由父 Workflow 局部绑定
+      并在 Catalog 启动期校验；
+- [ ] Mapper/LLM 结果都通过 child 精确 `input_model` 校验并保存统一 handoff Decision；
+- [ ] Mapper 路径没有模型消息或 Usage，异常不会变成 `REQUEST_INPUT` 或 LLM 回退；
 - [ ] 错误包含绝对路径、稳定错误码、修正动作和保留路径；
 - [ ] 修正 ToolMessage 使用 `status="error"`；
 - [ ] 修正有独立预算，并能识别重复语义错误；
@@ -1425,13 +1472,16 @@ ToolMessage status、日志完整性和最终结束方式。
 - [`../../src/business_platform/services/catalog.py`](../../src/business_platform/services/catalog.py)：
   Capability 装配、启动期输入/输出合同审计和动态 Schema 投影安全复核；
 - [`../../src/business_platform/workflows/agent.py`](../../src/business_platform/workflows/agent.py)：
-  Skill、包含 LLM 的 Dispatch 和 Subworkflow 的唯一 Tool、有界修正及完整诊断；
+  Skill、包含 LLM 的 Dispatch 和 Subworkflow handoff 的唯一 Tool、有界修正及完整诊断；
 - [`../../src/business_platform/workflows/dispatching.py`](../../src/business_platform/workflows/dispatching.py)：
   Dispatch 的 Rule 硬过滤、Rule/LLM 归约、Confirmation 策略和单目标投影；
 - [`../../src/business_platform/workflows/catalog.py`](../../src/business_platform/workflows/catalog.py)：
-  活动 Workflow Task/Skill 输入 Schema 与正式 Skill 输出 Schema 的启动期审计；
+  活动 Workflow Task/Skill 输入 Schema、正式 Skill 输出 Schema、Mapper 局部绑定和调用边
+  名称的启动期审计；
 - [`../../src/business_platform/workflows/registry.py`](../../src/business_platform/workflows/registry.py)：
-  Handler 返回后、Workflow Candidate 提交前的正式输出校验边界；
+  Handler 返回后的正式输出校验边界，以及同步/异步 Subworkflow Input Mapper 的局部调用协议；
+- [`../../src/business_platform/workflows/engine.py`](../../src/business_platform/workflows/engine.py)：
+  Mapper/LLM handoff 归一、child Model 复核、Interaction、恢复和 Convergence 重跑语义；
 - [`../../src/business_platform/workflows/evaluation.py`](../../src/business_platform/workflows/evaluation.py)：
   AI Evaluator 的最小模型字段、类型化评分、有界修正和可信系统字段注入；
 - [`../../src/business_platform/verticals/insurance/plan_service.py`](../../src/business_platform/verticals/insurance/plan_service.py)：
@@ -1459,7 +1509,7 @@ ToolMessage status、日志完整性和最终结束方式。
 | 客户档案 Service Capability | 已完成静态专项检视：模型事实、版本/证据所有权、确认、输出合同和启动期 Schema 审计已落实 | 后续按项目测试安排观察真实模型首次成功率 |
 | 教学指导服务 | 已迁移为垂直服务，并完成强类型命令、动态 Interaction Schema、Workflow Skill 输出合同检视 | 后续按项目测试安排观察长文本 Provider 限制和并行实例选择 |
 | `insurance_coverage_review` | 已确认没有产品入口，停止常规维护 | 只在删除历史模块或处理安全问题时单独评估 |
-| WorkflowAgent 原生 Tool | 已完成 Skill、Dispatch、Subworkflow、AI Evaluator 的静态协议检视和公共修正；Rule-only Dispatch 不调用模型 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
+| WorkflowAgent 原生 Tool | 已完成 Skill、Dispatch、LLM Subworkflow handoff、AI Evaluator 的静态协议检视和公共修正；Rule-only Dispatch 与 Mapper handoff 不调用模型 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
 | Lead Agent 业务 Tool | 已完成 `business/src` 现有产品入口静态检视；Lead 只见客户档案、保险方案、教学三个垂直服务 Tool | 新服务继续遵守“一个服务一个 Lead Tool” |
 | DeerFlow 内置、MCP 和社区 Tool | 不属于本指南第一版的业务实现结论 | 如需统一全仓规范，先阅读对应模块 `AGENTS.md` 并专项检视 |
 | 其它模型 Provider | 当前以现有 DeepSeek 调用经验为主 | 验证 Tool Schema、严格模式、截断和错误返回差异 |
@@ -1491,6 +1541,7 @@ ToolMessage status、日志完整性和最终结束方式。
 
 | 版本 | 日期 | 变化 |
 | --- | --- | --- |
+| 2.8 | 2026-08-24 | 增加 Subworkflow 确定性 Input Mapper 规则：handoff 策略位于调用边，MAPPER/LLM 必须显式互斥，Mapper 按父 Workflow 局部绑定并只读取业务快照，两种来源统一通过 child Model 和 handoff Decision；禁止模型用量伪造、错误型 REQUEST_INPUT 与 LLM 回退，并明确恢复和 Convergence 重跑语义。 |
 | 2.7 | 2026-08-24 | 将 Workflow Router 硬切换为 Dispatch；明确 `selector=RULE/LLM/RULE_AND_LLM` 与 `confirmation=ALWAYS/WHEN_AMBIGUOUS/NEVER` 的独立职责，规定 Rule-only 不创建模型协议、Rule 是 LLM 的硬过滤器、冲突才进入歧义处理，并补充 `dispatching.py` 检视入口。 |
 | 2.6 | 2026-08-14 | 增加 Workflow 内部输入与业务输入的公共投影规则：保留完整 `TaskInstance` 供 Repository/审计，Handler、Evaluator、Dispatch、Subworkflow Agent 和 `WORKFLOW_RUN` 只使用去除 `__workflow_parent__` 的业务快照；投影失败必须记录完整 JSON 诊断。 |
 | 2.5 | 2026-08-14 | 把强类型失败链从 Handler 扩展到所有 Workflow 终态失败：补充任务级失败位置、Result Contract、Evaluator/Human prompt builder、Loop、Supervisor、Workflow Run 用量归集、child 对账和终态无根因统一围栏的规则。 |

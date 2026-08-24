@@ -706,15 +706,15 @@ class TaskTreeOrchestrator:
     ) -> TaskInstance:
         """从已验证的子流程引用和显式 handoff 构造 child ``TaskInstance``。
 
-        ``input_data`` 必须来自父 ``WorkflowAgent.prepare_subworkflow``，并已按 child
-        ``TaskDefinition.input_model`` 校验。``TaskInstance.from_definition()`` 会在此处
-        再执行一次 Pydantic 校验，形成 child 创建前的第二道可信边界。这里刻意不再深拷贝
-        父任务的完整输入：那会把无关或敏感事实隐式泄露给 child，也会让父子 Agent 的
-        逻辑上下文边界形同虚设。
+        ``input_data`` 必须来自父 Workflow 显式配置的 Mapper 或
+        ``WorkflowAgent.prepare_subworkflow``，并已按 child ``TaskDefinition.input_model``
+        校验。``TaskInstance.from_definition()`` 会在此处再执行一次 Pydantic 校验，形成
+        child 创建前的第二道可信边界。这里刻意不再深拷贝父任务的完整输入：那会把无关
+        或敏感事实隐式泄露给 child，也会让父子 Workflow 的逻辑上下文边界形同虚设。
 
         ``__workflow_parent__`` 必须在业务输入校验完成后注入。若提前注入，所有使用
         ``extra="forbid"`` 的 child Model 都会把 Engine 自己的保留字段误判成非法业务
-        参数；若交给父 Agent 生成，模型又可能伪造父任务身份和调用步骤。
+        参数；若交给父 Mapper 或 Agent 生成，领域代码/模型又可能伪造父任务身份和调用步骤。
 
         ``parent_iteration`` 只在父 Node 配置 Convergence 时由 Engine 传入，表示该
         child 属于哪一轮。普通 Subworkflow 保持 ``None``；Node Loop 每次 ITERATE 都创建
@@ -722,7 +722,12 @@ class TaskTreeOrchestrator:
         把新一轮误当成重复创建，任务树也无法判断某个历史 child 属于哪一轮。
         """
 
-        target = subworkflow or step.subworkflow
+        # Engine 正常路径会传入已经从 ``SubworkflowCallDefinition`` 解出的 target。
+        # 保留从 step 读取的分支供窄 API 直接使用，但也必须只取 ``target``，不能把
+        # 包含 handoff 策略的整个调用定义误当成 ``SubworkflowRef``。
+        target = subworkflow or (
+            step.subworkflow.target if step.subworkflow is not None else None
+        )
         assert target is not None
         if parent.depth >= self._max_subworkflow_depth:
             raise WorkflowStateError(

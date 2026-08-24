@@ -4,6 +4,10 @@
 调用栈或一轮 LangGraph Run 中。普通 ``SKILL`` 节点在同一波次并行执行；
 ``SUBWORKFLOW`` 节点则原子地附着一个独立子任务。子任务的完成、失败和等待状态
 会投影回父步骤，因此一个任务树可以跨进程、跨对话轮次继续推进。
+
+每条 Subworkflow 调用边还会显式选择确定性 ``MAPPER`` 或受控 ``LLM`` handoff。Engine
+负责把两种来源归一为同一 ``SubworkflowHandoffDecision``、用 child Model 复核并进入同一
+创建/恢复状态机；Mapper 不产生模型消息或用量，失败时也不会自动回退到 LLM。
 """
 
 from __future__ import annotations
@@ -85,7 +89,11 @@ from business_platform.workflows.models import (
     StepAgentDecision,
     StepAgentMode,
     StepStatus,
-    SubworkflowRef,
+    SubworkflowCallDefinition,
+    SubworkflowHandoffDecision,
+    SubworkflowHandoffMode,
+    SubworkflowHandoffSource,
+    SubworkflowInputMapperContext,
     TaskDefinition,
     TaskExecutionKind,
     TaskInstance,
@@ -700,6 +708,7 @@ class WorkflowEngine:
             # 的业务字段，只会要求 Handler/Agent 从新的可信事实重新计算。
             state.output = {}
             state.agent_decision = None
+            state.subworkflow_handoff_decision = None
             state.confirmation_request = None
             state.dispatch_decision = None
             state.selection_request = None
@@ -2417,6 +2426,9 @@ class WorkflowEngine:
             state.confirmation_request = None
             state.child_task_id = None
             state.child_task_status = None
+            # 新的 Node iteration 必须重新读取依赖输出和反馈形成 handoff；只保留
+            # Dispatch 已冻结的目标，不能复用上一轮 child_input。
+            state.subworkflow_handoff_decision = None
             state.execution_id = None
             state.idempotency_key = None
             state.error = None
@@ -2761,6 +2773,8 @@ class WorkflowEngine:
         self,
         task: TaskInstance,
         step: WorkflowStep,
+        *,
+        consumer: str = "skill_execution",
     ) -> TaskInstance:
         """构造不会从完整任务副本绕过反馈开关的 Producer 只读快照。
 
@@ -2782,7 +2796,7 @@ class WorkflowEngine:
         # 与 WorkflowAgent 都只拿到业务输入，但完整 Task 仍由 Engine 保存并用于审计。
         snapshot = self._tree.business_task_snapshot(
             task,
-            consumer="skill_execution",
+            consumer=consumer,
         )
         policy = step.convergence
         if policy is None or policy.pass_feedback_to_producer:
@@ -2814,6 +2828,180 @@ class WorkflowEngine:
             if interaction.loop_id != loop.loop_id
         )
         return snapshot
+
+    @staticmethod
+    def _validate_frozen_subworkflow_handoff(
+        *,
+        decision: SubworkflowHandoffDecision,
+        call: SubworkflowCallDefinition,
+        child_definition: TaskDefinition,
+    ) -> None:
+        """确认同一 iteration 中可复用的 EXECUTE handoff 仍符合冻结调用边。
+
+        正常情况下，Decision 与 child 创建会在同一次父子原子提交中落库；本检查主要保护
+        进程恢复、人工修复或可替换 Repository 返回的中间快照。只要来源、Mapper 名称、
+        child 精确版本或规范化输入有一项不一致，就拒绝重新解释历史 Decision。否则运行时
+        可能把旧 Mapper 的结果送往新 child，或者在恢复时悄悄补默认值，审计值与实际创建
+        输入便会分叉。
+        """
+
+        if decision.action is not StepAgentAction.EXECUTE:
+            raise WorkflowStateError(
+                "only an execute subworkflow handoff decision can be reused"
+            )
+        target = call.target
+        if (
+            decision.workflow_namespace,
+            decision.task_name,
+            decision.definition_version,
+        ) != target.key:
+            raise WorkflowStateError(
+                "persisted subworkflow handoff target does not match the call definition"
+            )
+        expected_source = (
+            SubworkflowHandoffSource.MAPPER
+            if call.handoff.mode is SubworkflowHandoffMode.MAPPER
+            else SubworkflowHandoffSource.LLM
+        )
+        if decision.source is not expected_source:
+            raise WorkflowStateError(
+                "persisted subworkflow handoff source does not match the call definition"
+            )
+        if (
+            expected_source is SubworkflowHandoffSource.MAPPER
+            and decision.mapper_name != call.handoff.mapper_name
+        ):
+            raise WorkflowStateError(
+                "persisted subworkflow handoff mapper does not match the call definition"
+            )
+        normalized = child_definition.normalize_input(decision.child_input)
+        if normalized != decision.child_input:
+            raise WorkflowStateError(
+                "persisted subworkflow handoff input is not the canonical child input"
+            )
+
+    async def _prepare_subworkflow_handoff(
+        self,
+        task: TaskInstance,
+        *,
+        step: WorkflowStep,
+        call: SubworkflowCallDefinition,
+        child_definition: TaskDefinition,
+        agent: WorkflowAgent,
+        memory_context: TaskMemoryContext | None,
+    ) -> tuple[TaskInstance, SubworkflowHandoffDecision]:
+        """按调用边选择 Mapper 或 LLM，并归一成唯一可持久化 Decision。
+
+        ``MAPPER`` 和 ``LLM`` 只在“怎样准备输入”这一段分流：两者都必须提交
+        ``SubworkflowHandoffDecision``，都由 child 的原始 Pydantic Model 校验，后续等待
+        Input、创建 child、父子谱系和 Convergence 逻辑完全共用。Mapper 路径不会创建
+        ``WorkflowAgentMessage``、不会写 ``ExecutionUsage``，也绝不会在异常时退回 LLM。
+
+        同一 Node iteration 中已经持久化的 ``EXECUTE`` Decision 可以直接复用；
+        ``REQUEST_INPUT`` 在用户补充资料后必须重新运行 preparation，才能读取合并后的最新
+        业务输入。Node Convergence 开始新 iteration 时会清除此字段，Workflow Convergence
+        则创建全新的 ``WORKFLOW_RUN``，两者都会自然重新执行 handoff。
+        """
+
+        state = task.steps[step.id]
+        if step.subworkflow != call:
+            raise WorkflowStateError(
+                "runtime subworkflow step does not match its selected call definition"
+            )
+        if child_definition.key != call.target.key:
+            raise WorkflowStateError(
+                "resolved child definition does not match the subworkflow call target"
+            )
+        existing = state.subworkflow_handoff_decision
+        if existing is not None and existing.action is StepAgentAction.EXECUTE:
+            self._validate_frozen_subworkflow_handoff(
+                decision=existing,
+                call=call,
+                child_definition=child_definition,
+            )
+            return task, existing
+
+        # WAITING_INPUT 的旧 Decision 只表示上一轮确实询问过什么；回答记录已经保存在
+        # WorkflowInteraction。重新 preparation 前清空当前槽，避免新 Mapper/LLM 失败后
+        # 仍把旧请求误展示成这一次的有效决定。
+        state.subworkflow_handoff_decision = None
+        dependency_outputs = self._control.dependency_outputs(task, step)
+        if call.handoff.mode is SubworkflowHandoffMode.MAPPER:
+            mapper_name = call.handoff.mapper_name
+            assert mapper_name is not None
+            producer_task = self._producer_task_snapshot(
+                task,
+                step,
+                consumer=f"subworkflow_mapper:{step.id}",
+            )
+            mapper_result = await agent.subworkflow_mappers.invoke(
+                mapper_name,
+                SubworkflowInputMapperContext(
+                    task=producer_task,
+                    memory_context=(
+                        memory_context.model_copy(deep=True)
+                        if memory_context is not None
+                        else None
+                    ),
+                    step=step.model_copy(deep=True),
+                    call=call.model_copy(deep=True),
+                    input_data=deepcopy(producer_task.input_data),
+                    dependency_outputs=deepcopy(dependency_outputs),
+                    iteration_feedback=deepcopy(
+                        self._producer_iteration_feedback(task, step)
+                    ),
+                ),
+            )
+            child_input = (
+                child_definition.normalize_input(mapper_result.child_input)
+                if mapper_result.action is StepAgentAction.EXECUTE
+                else {}
+            )
+            decision = SubworkflowHandoffDecision(
+                source=SubworkflowHandoffSource.MAPPER,
+                action=mapper_result.action,
+                workflow_namespace=call.target.workflow_namespace,
+                task_name=call.target.task_name,
+                definition_version=call.target.definition_version,
+                child_input=child_input,
+                input_requests=mapper_result.input_requests,
+                decision_reason=mapper_result.decision_reason,
+                mapper_name=mapper_name,
+            )
+        else:
+            business_input_data = self._tree.business_input_snapshot(
+                task,
+                consumer=f"subworkflow:{step.id}",
+            )
+            decision, messages = await agent.prepare_subworkflow(
+                task=task,
+                business_input_data=business_input_data,
+                memory_context=memory_context,
+                step=step,
+                child_definition=child_definition,
+                dependency_outputs=dependency_outputs,
+            )
+            # 模型决定已经完整通过 Tool 与 child Model 校验；即使用量报告随后不符合
+            # 上限协议而令步骤失败，这份真实决定仍应随失败快照保留用于审计。
+            state.subworkflow_handoff_decision = decision
+            task.agent_messages = (*task.agent_messages, *messages)
+            agent_usage = self._record_agent_message_usage(state, messages)
+            task = await self._account_producer_usage(
+                task,
+                step=step,
+                usage=agent_usage,
+                source=f"subworkflow handoff agent for step {step.id}",
+                managed_model_call=True,
+            )
+
+        if decision.action is StepAgentAction.EXECUTE:
+            self._validate_frozen_subworkflow_handoff(
+                decision=decision,
+                call=call,
+                child_definition=child_definition,
+            )
+        state.subworkflow_handoff_decision = decision
+        return task, decision
 
     async def _execute_skill_wave(
         self,
@@ -4561,7 +4749,7 @@ class WorkflowEngine:
             skill_steps: list[tuple[WorkflowStep, WorkflowStep]] = [
                 (step, step) for step in ready if step.kind is WorkflowStepKind.SKILL
             ]
-            subworkflow_steps: list[tuple[WorkflowStep, SubworkflowRef]] = [
+            subworkflow_steps: list[tuple[WorkflowStep, SubworkflowCallDefinition]] = [
                 (step, step.subworkflow)
                 for step in ready
                 if step.kind is WorkflowStepKind.SUBWORKFLOW
@@ -4605,9 +4793,7 @@ class WorkflowEngine:
                                 business_input_data=business_input_data,
                                 memory_context=memory_context,
                                 step=step,
-                                allowed_candidates=(
-                                    rule_evaluation.allowed_candidates
-                                ),
+                                allowed_candidates=(rule_evaluation.allowed_candidates),
                                 rule_recommended_candidate_id=(
                                     rule_evaluation.rule_recommended_candidate_id
                                 ),
@@ -4794,42 +4980,30 @@ class WorkflowEngine:
             children: list[TaskInstance] = []
             active_subworkflow_step: WorkflowStep | None = None
             try:
-                for step, target in subworkflow_steps:
+                for step, call in subworkflow_steps:
                     active_subworkflow_step = step
                     state = task.steps[step.id]
+                    target = call.target
                     child_definition = self._definitions.get(
                         target.workflow_namespace,
                         target.task_name,
                         target.definition_version,
                     )
-                    business_input_data = self._tree.business_input_snapshot(
+                    task, decision = await self._prepare_subworkflow_handoff(
                         task,
-                        consumer=f"subworkflow:{step.id}",
-                    )
-                    decision, messages = await agent.prepare_subworkflow(
-                        task=task,
-                        business_input_data=business_input_data,
-                        memory_context=memory_context,
                         step=step,
+                        call=call,
                         child_definition=child_definition,
-                        dependency_outputs=self._control.dependency_outputs(task, step),
+                        agent=agent,
+                        memory_context=memory_context,
                     )
-                    state.agent_decision = decision
-                    task.agent_messages = (*task.agent_messages, *messages)
-                    agent_usage = self._record_agent_message_usage(state, messages)
-                    task = await self._account_producer_usage(
-                        task,
-                        step=step,
-                        usage=agent_usage,
-                        source=f"subworkflow agent for step {step.id}",
-                        managed_model_call=True,
-                    )
+                    state = task.steps[step.id]
                     attempted.add(step.id)
                     if decision.action is not StepAgentAction.EXECUTE:
                         self._control.cancel_step_interactions(
                             task,
                             state,
-                            reason="subworkflow agent requested additional input",
+                            reason="subworkflow handoff requested additional input",
                         )
                         state.status = StepStatus.WAITING_INPUT
                         state.attempts += 1
@@ -4841,8 +5015,8 @@ class WorkflowEngine:
                         continue
                     # 子任务由编排器根据父任务冻结的定义与步骤引用构造，并在后续
                     # attach_children 中与父步骤 WAITING_CHILD 状态同一事务提交。传入的
-                    # input_data 是 Agent 按 child Schema 生成的显式 handoff，不复制父
-                    # 任务的 Agent history、Tool scope 或完整 input_data。
+                    # input_data 是 Mapper 或 Agent 按 child Schema 形成的显式 handoff，
+                    # 不复制父任务的 Agent history、Tool scope 或完整 input_data。
                     child = self._tree.new_child_task(
                         task,
                         step,
@@ -4882,7 +5056,7 @@ class WorkflowEngine:
                             state=failed_state,
                             error=exc,
                             source=(
-                                "failed subworkflow agent for step "
+                                "failed subworkflow handoff for step "
                                 f"{active_subworkflow_step.id}"
                             ),
                         )
@@ -4891,10 +5065,10 @@ class WorkflowEngine:
                             f"{type(exc).__name__}: {exc}; usage accounting: "
                             f"{type(usage_error).__name__}: {usage_error}"
                         )
-                # child handoff 的模型错误、Schema 拒绝或深度保护都属于本节点的
-                # 受控执行失败；不启动同波尚未调用的 Skill，避免在已知无法完成的父
-                # 任务下继续产生无必要的外部副作用。
-                for step, _target in subworkflow_steps:
+                # Mapper/模型错误、child Schema 拒绝或深度保护都属于本节点的受控执行
+                # 失败；不会从 Mapper 回退到 LLM，也不启动同波尚未调用的 Skill，避免在
+                # 已知无法完成的父任务下继续产生无必要的外部副作用。
+                for step, _call in subworkflow_steps:
                     state = task.steps[step.id]
                     if state.child_task_id is None:
                         failure = _log_step_failure(

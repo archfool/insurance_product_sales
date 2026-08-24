@@ -382,10 +382,11 @@ Handler 结果重新引入任意结构。
 这个校验是运行时稳定性的关键。错误的任务定义会在注册或创建阶段暴露，而不是让任务在执行时永久卡住。
 
 `input_model` 保存的是启动期、进程内的 Python Model 类，不会直接写入
-`TaskInstance`。Repository 只持久化规范化后的 JSON `input_data`；需要向父
-`WorkflowAgent` 暴露 child handoff 契约时，再由 `input_model.model_json_schema()`
-生成 JSON Schema。框架保留的 `__workflow_parent__` 由 Engine 在业务校验后独立注入，
-业务 Model 不得声明或修改该字段。
+`TaskInstance`。Repository 只持久化规范化后的 JSON `input_data`；调用边选择 `LLM`
+handoff 时，由 `input_model.model_json_schema()` 生成唯一控制 Tool 的 JSON Schema；选择
+工作流局部 `MAPPER` 时不创建模型 Tool，但 Mapper 结果仍由同一个 `input_model` 完整校验。
+框架保留的 `__workflow_parent__` 由 Engine 在业务校验后独立注入，业务 Model 和 Mapper
+不得声明或修改该字段。Mapper 失败不会自动回退到 LLM。
 
 #### 3.2.9 `StepExecution`
 
