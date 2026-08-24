@@ -32,7 +32,11 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from business_platform.observability.json_logging import exception_diagnostic, json_log
+from business_platform.observability.json_logging import (
+    exception_diagnostic,
+    json_log,
+    model_response_diagnostic,
+)
 from business_platform.workflows.models import (
     EvaluationContext,
     EvaluationIssue,
@@ -351,6 +355,35 @@ class AIEvaluator:
                     ),
                     usage=sum_execution_usages(usages),
                 ) from exc
+            # `AIEvaluator` 的合法返回此前会直接进入 usage 提取和 Tool 参数解析，只有失败
+            # 分支才保存完整 `model_response`，因此一次成功评价无法从日志还原。这里在任何
+            # 返回类型、Tool 名、Tool Call 数量、Pydantic 字段和 rubric 校验之前记录完整
+            # 原始返回；每次协议修复都会得到独立的 `protocol_attempt`，不会只留下最后一次
+            # 合法结果。
+            #
+            # 本事件只证明 `ainvoke()` 已经返回，不表示评价 Tool 已被接受。后面的
+            # `_decision_from_response()` 仍是唯一协议边界；拒绝时现有
+            # `ai_evaluator_tool_protocol_rejected` 继续记录完整输入、Schema、异常和修正状态。
+            logger.info(
+                json_log(
+                    "ai_evaluator_model_response_received",
+                    task_id=context.task.id,
+                    loop_id=context.loop.loop_id,
+                    step_id=(context.step.id if context.step is not None else None),
+                    candidate_revision=context.candidate_revision,
+                    evaluator=self._definition.ref.model_dump(mode="json"),
+                    configured_model_name=self._definition.model_name,
+                    runtime_model_type=type(self._model).__name__,
+                    bound_model_type=type(bound_model).__name__,
+                    prompt_version=self._definition.prompt_version,
+                    tool_name=tool_name,
+                    protocol_attempt=protocol_attempt,
+                    maximum_protocol_attempts=(
+                        self._definition.max_protocol_attempts
+                    ),
+                    model_response=model_response_diagnostic(response),
+                )
+            )
             usages.append(execution_usage_from_ai_message(response))
             try:
                 decision = self._decision_from_response(

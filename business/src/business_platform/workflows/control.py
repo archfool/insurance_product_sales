@@ -421,13 +421,13 @@ class TaskStateController:
         responses: dict[str, WorkflowInteractionResponse],
         *,
         definition: TaskDefinition,
-        apply_router_selections: Callable[[TaskInstance, dict[str, str]], None],
+        apply_dispatch_selections: Callable[[TaskInstance, dict[str, str]], None],
         apply_loop_interaction: LoopInteractionApplier,
     ) -> bool:
         """精确消费交互答案，并返回是否至少应用了一项新的状态转换。
 
         完全相同的 `RESOLVED` 回答属于幂等重放：它不会再次合并输入、完成确认或应用
-        Router 选择，也不会被计入新的状态转换。不同回答重用同一个已解决 ID 则是明确
+        Dispatch 选择，也不会被计入新的状态转换。不同回答重用同一个已解决 ID 则是明确
         冲突，必须拒绝。返回值让 `WorkflowEngine` 在全部回答都是重放时直接交还权威
         快照，避免一次无操作请求继续调度 DAG 或制造无意义 revision。
         """
@@ -564,7 +564,11 @@ class TaskStateController:
                     "selection interaction requires selected_candidate_id: "
                     f"{interaction_id}"
                 )
-            apply_router_selections(
+            # `WorkflowInteraction` 的 Model 已保证 Selection 一定绑定真实 Step；这里保留
+            # 显式断言，既让类型边界清楚，也防止以后放宽 Model 时把 `None` 当成步骤键交给
+            # Dispatch 状态归约。
+            assert interaction.step_id is not None
+            apply_dispatch_selections(
                 task, {interaction.step_id: response.selected_candidate_id}
             )
             self.resolve_interaction_record(interaction, response)

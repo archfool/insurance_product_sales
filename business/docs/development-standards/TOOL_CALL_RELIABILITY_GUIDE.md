@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | 已生效，已完成业务 Tool 早期完整方案的第二轮逐项验收 |
-| 版本 | 2.6 |
-| 最近更新 | 2026-08-14 |
+| 版本 | 2.7 |
+| 最近更新 | 2026-08-24 |
 | 主要适用范围 | `business/` 内由 LLM 选择、填参或消费结果的 Tool、Service Capability、Workflow Tool 和业务 Adapter |
-| 当前验证基础 | `ServiceAgent`、Workflow Skill/Router/Subworkflow、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
+| 当前验证基础 | `ServiceAgent`、Workflow Skill/Dispatch/Subworkflow、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
 | 后续工作 | 依照项目测试安排做动态验证；发现新的跨业务规律时继续修订 |
 
 ## 1. 为什么需要这份指南
@@ -249,7 +249,8 @@ Workflow Primary 和写操作应使用 `CapabilityCompletionPolicy.RETURN_IMMEDI
 Tool Call 外壳”在后续业务校验失败时，才可以回放该 `AIMessage`，并立刻追加使用同一 ID、
 `status="error"` 的修正 `ToolMessage`。
 
-这条规则同时适用于 `ServiceAgent`、`WorkflowAgent`、Router、Subworkflow 和 AI Evaluator。
+这条规则同时适用于 `ServiceAgent`、`WorkflowAgent`、包含 LLM 的 Dispatch、Subworkflow 和
+AI Evaluator。
 业务参数修正是否正确，与消息协议是否合法是两道独立检查，不能混在一起。
 
 ### 5.11 显式启动码和用户授权必须由服务端核对
@@ -344,20 +345,27 @@ JSON Pointer、JSON Patch 或 `dict[str, Any]` 看起来很通用，但让模型
 专用结果合同不能证明审阅判断本身一定正确，但能保证“提交了一份什么类型的结果”可以被
 程序验证。只有真正跨步骤且语义完全相同的文本，才适合继续共用通用 `content` Model。
 
-### 5.16 Router、Subworkflow 和 Evaluator 也属于 Tool 协议
+### 5.16 包含 LLM 的 Dispatch、Subworkflow 和 Evaluator 也属于 Tool 协议
 
-只有 Python Handler 才需要可靠 Tool 协议，是一个常见误区。Router 选择候选、父 Workflow
-生成 `child_input`、AI Evaluator 提交评价，都会影响持久化状态和下一步执行，也必须具备：
+只有 Python Handler 才需要可靠 Tool 协议，是一个常见误区。包含 LLM 的 Dispatch 选择候选、
+父 Workflow 生成 `child_input`、AI Evaluator 提交评价，都会影响持久化状态和下一步执行，
+也必须具备：
 
 - 当前轮只绑定唯一 Tool，并要求恰好一次原生 Tool Call；
 - Action 分支封闭，字段名清楚，未知字段拒绝；
-- Handler、child 创建、Router 状态迁移或 Candidate 决策之前完成完整校验；
+- Handler、child 创建、Dispatch 状态迁移或 Candidate 决策之前完成完整校验；
 - 使用独立、有界的协议修正预算；
 - 被拒绝的 Tool Call 完整写日志，但不原样回放成悬空消息；
 - 修正反馈提供字段路径、操作动作、允许字段和最小示例。
 
 它们可以共用原则和辅助逻辑，但不能共用业务 Schema，也不能因“没有普通 Handler”就只有
 一次模型机会或接受自由文本。
+
+`DispatchSelector.RULE` 是明确的例外：它只执行确定性 Python Rule，不创建 LLM 请求，
+也不应伪造 Tool Call、Agent Message 或模型用量。`DispatchSelector.RULE_AND_LLM` 必须先完成
+Rule 的硬过滤，再把过滤后的候选枚举绑定到唯一 Dispatch Tool；即使只剩一个候选，也仍调用
+LLM。Rule 空集合、未知 ID 或非法推荐属于执行失败，不得当成人工歧义；Rule 与 LLM 选择冲突
+才属于可由 `DispatchConfirmation` 处理的歧义。
 
 ### 5.17 AI Evaluator 只填写评价判断，不回填系统身份
 
@@ -527,8 +535,8 @@ Runtime 不应硬编码保险字段名。
 
 - `SkillExecutionContext` 中的 Handler；
 - `EvaluationContext`、Evaluator 和 Human prompt builder；
-- WorkflowAgent 的 Router/Subworkflow 模型请求；
-- Router Rule 的 `RouterRuleContext`；
+- WorkflowAgent 的 Dispatch/Subworkflow 模型请求；
+- Dispatch Rule 的 `DispatchRuleContext`；
 - 新建 `WORKFLOW_RUN` 的业务输入。
 
 完整 Task 快照仍必须留在 Repository、持久化审计和诊断日志中；业务投影不是删除审计数据，
@@ -1193,7 +1201,7 @@ Workflow Result Contract、Evaluator、Human prompt builder、Loop 耗尽、Supe
 - 异常类型和可读正文；
 - 字段级路径、实际错误值、当前允许值和明确处理建议。
 
-普通 Skill、Router 和 Subworkflow 创建失败发生在真实 `WorkflowStep`，步骤身份必须完整填写。
+普通 Skill、Dispatch 和 Subworkflow 创建失败发生在真实 `WorkflowStep`，步骤身份必须完整填写。
 Workflow Scope Evaluator 和 Result Contract 没有真实 Step，步骤字段必须保持为空；禁止伪造
 `__workflow__` 之类的节点只为复用 Step 级日志函数。
 
@@ -1300,7 +1308,7 @@ ToolMessage status、日志完整性和最终结束方式。
 - 只约束 Tool 输入，却允许 Handler 返回任意字典或用 `None` 表示成功；
 - 把 Repository 内部 JSON Patch/JSON Pointer 直接暴露给模型修改复杂文档；
 - 让 AI Evaluator 回填 revision、进展指纹或任意评分字典；
-- Router、Subworkflow 或 Evaluator 只调用模型一次，失败后既无结构化反馈也无独立预算；
+- 包含 LLM 的 Dispatch、Subworkflow 或 Evaluator 只调用模型一次，失败后既无结构化反馈也无独立预算；
 - 只记录异常摘要，不记录原始 Tool JSON、Schema 和消息历史；
 - 把完整审计历史不加投影地反复回放给模型；
 - 只限制历史条数，不限制单项和总上下文大小；
@@ -1417,7 +1425,9 @@ ToolMessage status、日志完整性和最终结束方式。
 - [`../../src/business_platform/services/catalog.py`](../../src/business_platform/services/catalog.py)：
   Capability 装配、启动期输入/输出合同审计和动态 Schema 投影安全复核；
 - [`../../src/business_platform/workflows/agent.py`](../../src/business_platform/workflows/agent.py)：
-  Skill、Router 和 Subworkflow 的唯一 Tool、有界修正及完整诊断；
+  Skill、包含 LLM 的 Dispatch 和 Subworkflow 的唯一 Tool、有界修正及完整诊断；
+- [`../../src/business_platform/workflows/dispatching.py`](../../src/business_platform/workflows/dispatching.py)：
+  Dispatch 的 Rule 硬过滤、Rule/LLM 归约、Confirmation 策略和单目标投影；
 - [`../../src/business_platform/workflows/catalog.py`](../../src/business_platform/workflows/catalog.py)：
   活动 Workflow Task/Skill 输入 Schema 与正式 Skill 输出 Schema 的启动期审计；
 - [`../../src/business_platform/workflows/registry.py`](../../src/business_platform/workflows/registry.py)：
@@ -1449,7 +1459,7 @@ ToolMessage status、日志完整性和最终结束方式。
 | 客户档案 Service Capability | 已完成静态专项检视：模型事实、版本/证据所有权、确认、输出合同和启动期 Schema 审计已落实 | 后续按项目测试安排观察真实模型首次成功率 |
 | 教学指导服务 | 已迁移为垂直服务，并完成强类型命令、动态 Interaction Schema、Workflow Skill 输出合同检视 | 后续按项目测试安排观察长文本 Provider 限制和并行实例选择 |
 | `insurance_coverage_review` | 已确认没有产品入口，停止常规维护 | 只在删除历史模块或处理安全问题时单独评估 |
-| WorkflowAgent 原生 Tool | 已完成 Skill、Router、Subworkflow、AI Evaluator 的静态协议检视和公共修正 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
+| WorkflowAgent 原生 Tool | 已完成 Skill、Dispatch、Subworkflow、AI Evaluator 的静态协议检视和公共修正；Rule-only Dispatch 不调用模型 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
 | Lead Agent 业务 Tool | 已完成 `business/src` 现有产品入口静态检视；Lead 只见客户档案、保险方案、教学三个垂直服务 Tool | 新服务继续遵守“一个服务一个 Lead Tool” |
 | DeerFlow 内置、MCP 和社区 Tool | 不属于本指南第一版的业务实现结论 | 如需统一全仓规范，先阅读对应模块 `AGENTS.md` 并专项检视 |
 | 其它模型 Provider | 当前以现有 DeepSeek 调用经验为主 | 验证 Tool Schema、严格模式、截断和错误返回差异 |
@@ -1481,7 +1491,8 @@ ToolMessage status、日志完整性和最终结束方式。
 
 | 版本 | 日期 | 变化 |
 | --- | --- | --- |
-| 2.6 | 2026-08-14 | 增加 Workflow 内部输入与业务输入的公共投影规则：保留完整 `TaskInstance` 供 Repository/审计，Handler、Evaluator、Router、Subworkflow Agent 和 `WORKFLOW_RUN` 只使用去除 `__workflow_parent__` 的业务快照；投影失败必须记录完整 JSON 诊断。 |
+| 2.7 | 2026-08-24 | 将 Workflow Router 硬切换为 Dispatch；明确 `selector=RULE/LLM/RULE_AND_LLM` 与 `confirmation=ALWAYS/WHEN_AMBIGUOUS/NEVER` 的独立职责，规定 Rule-only 不创建模型协议、Rule 是 LLM 的硬过滤器、冲突才进入歧义处理，并补充 `dispatching.py` 检视入口。 |
+| 2.6 | 2026-08-14 | 增加 Workflow 内部输入与业务输入的公共投影规则：保留完整 `TaskInstance` 供 Repository/审计，Handler、Evaluator、Dispatch、Subworkflow Agent 和 `WORKFLOW_RUN` 只使用去除 `__workflow_parent__` 的业务快照；投影失败必须记录完整 JSON 诊断。 |
 | 2.5 | 2026-08-14 | 把强类型失败链从 Handler 扩展到所有 Workflow 终态失败：补充任务级失败位置、Result Contract、Evaluator/Human prompt builder、Loop、Supervisor、Workflow Run 用量归集、child 对账和终态无根因统一围栏的规则。 |
 | 2.4 | 2026-08-14 | 根据保险方案 `calculate-premiums` 执行后失败但只返回通用状态的问题，新增 Handler 失败强类型根因、任务树原样传播、Service/Adapter 向上传递和完整 Handler 现场日志规则。 |
 | 2.3 | 2026-08-14 | 明确 Service 模型投影与持久化历史分离：终态 Invocation 可以保留为 Repository 历史焦点，但不能作为模型当前焦点；没有可信 Continuation 的普通新请求不再投影旧的已解决 Interaction。 |
@@ -1495,6 +1506,6 @@ ToolMessage status、日志完整性和最终结束方式。
 | 1.5 | 2026-08-13 | 增加垂直服务等待内容的唯一正文规则：`message` 只放短摘要，完整问题只放 `display.text`；明确 Continuation 只受严格业务 Artifact 影响，普通 `read_file`/展示 Tool 被排除，当前服务损坏 Artifact 和多待答身份继续失败关闭；补充对应日志、反模式和评审项。 |
 | 1.4 | 2026-08-12 | 补充“Catalog 同时审计模型可见输入和成功输出”“Repository 通用 Patch 必须投影为领域专属结果”规则；客户档案 Candidate 不再把任意 Patch 暴露给 ServiceAgent。 |
 | 1.3 | 2026-08-12 | 根据早期全量方案对当前代码做第二轮验收，新增审计历史与模型投影分离、按完整逻辑轮次裁剪、ServiceAgent 单项/总上下文预算、Draft/正式结果字段单一所有权、AI Evaluator 声明式 rubric、删除无执行语义配置等规则。 |
-| 1.2 | 2026-08-12 | 完成 `business/src` 活动 Tool 全量静态检视后，补充类型化文档变更、正式输出合同、有限状态输出、Router/Subworkflow/Evaluator 同等协议、AI Evaluator 系统字段归属、Catalog 启动期 Schema 审计、动态投影失败关闭与投影安全复核、实际/示例 Tool 注册配置同步等规则；更新已检视范围。 |
+| 1.2 | 2026-08-12 | 完成 `business/src` 活动 Tool 全量静态检视后，补充类型化文档变更、正式输出合同、有限状态输出、Dispatch/Subworkflow/Evaluator 同等协议、AI Evaluator 系统字段归属、Catalog 启动期 Schema 审计、动态投影失败关闭与投影安全复核、实际/示例 Tool 注册配置同步等规则；更新已检视范围。 |
 | 1.1 | 2026-08-12 | 补充损坏 Tool Call 不得原样回放、显式启动授权必须服务端核对、同一宿主垂直服务共享持久化基础设施、退役 Tool 不再作为维护或复制模板等规则；记录教学任务垂直服务迁移和 `insurance_coverage_review` 停用范围。 |
 | 1.0 | 2026-08-12 | 根据 `ServiceAgent` Capability 参数外壳、强类型嵌套业务 Model、动态 Schema 投影、结构化修正反馈、语义停滞识别、ToolMessage 状态、完整 JSON 日志和保险方案真实故障经验建立第一版。明确后续检视其它 Tool 后必须继续更新。 |

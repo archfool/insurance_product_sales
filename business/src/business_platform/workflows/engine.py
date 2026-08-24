@@ -28,6 +28,7 @@ from business_platform.workflows.agent import (
     WorkflowStepExecution,
 )
 from business_platform.workflows.control import TaskStateController
+from business_platform.workflows.dispatching import DispatchCoordinator
 from business_platform.workflows.effects import (
     ExternalEffectLedger,
     ExternalEffectRecord,
@@ -117,7 +118,6 @@ from business_platform.workflows.repository import (
     TaskListPage,
     TaskRepository,
 )
-from business_platform.workflows.routing import RouterCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +136,9 @@ def _log_step_failure(
 
     `WorkflowAgent` 负责记录模型响应和协议修复细节；`WorkflowEngine` 掌握最终
     `TaskInstance`、持久化步骤尝试和 execution lease，因此只有这里能可靠说明失败最终
-    落在哪个任务与步骤。Router 展开的临时 Skill 可能与持久化 `state_step_id` 表达不同
-    的执行目标，所以日志同时保留两者，避免排障时把 Router 候选误认为独立 DAG 节点。
+    落在哪个任务与步骤。Dispatch 展开的临时 Skill 可能与持久化 `state_step_id` 表达
+    不同的执行目标，所以日志同时保留两者，避免排障时把 Dispatch 候选误认为独立 DAG
+    节点。
 
     本项目采用“诊断完整性优先”。当 Handler 已经开始后，日志必须保存完整、已校验的
     ``SkillExecutionContext`` 和 traceback，才能判断是模型值、依赖快照还是 Handler
@@ -214,7 +215,7 @@ def _log_step_failure(
             step_id=state_id,
             invoked_step_id=step.id,
             step_kind=step.kind.value,
-            agent_mode=step.agent_mode.value,
+            agent_mode=(step.agent_mode.value if step.agent_mode is not None else None),
             step_attempt=state.attempts,
             execution_id=execution_id,
             stage=stage,
@@ -272,7 +273,7 @@ def _log_task_failure(
 ) -> WorkflowFailure:
     """记录没有普通 Handler execution lease 的任务级失败。
 
-    ``_log_step_failure`` 负责 Skill、Router、Subworkflow 创建等具体 DAG Step；但
+    ``_log_step_failure`` 负责 Skill、Dispatch、Subworkflow 创建等具体 DAG Step；但
     Workflow Convergence 还会在 Supervisor 上执行结果合同校验、Evaluator 和 Human
     prompt builder。这些操作失败时没有真实 ``WorkflowStep``，不能为了复用旧函数伪造
     Step ID。否则上层虽然能看到错误，却会被一个根本不存在的节点误导。
@@ -411,7 +412,7 @@ class WorkflowEngine:
             definitions,
             namespace_dependencies=namespace_dependencies,
         )
-        # AgentRegistry 是 Skill/Router 可见范围的唯一入口。Engine 不能保存一张全局
+        # AgentRegistry 是 Skill/Dispatch 可见范围的唯一入口。Engine 不能保存一张全局
         # SkillRegistry，否则同一进程中的父、子或并列工作流又会相互解析 Handler。
         self._agents = agents
         # Evaluator 与 WorkflowAgent 一样按 TaskDefinition 的精确三元组隔离。Engine
@@ -614,7 +615,7 @@ class WorkflowEngine:
         ``PENDING``，确保已经完成的上游节点和其它并行节点也基于同一版新记忆重算。
         如果只重跑等待节点，最终结果可能混用刷新前后的事实。
 
-        Subworkflow child、WORKFLOW_RUN、Router、带 Loop 或外部写入的任务不能在原 ID
+        Subworkflow child、WORKFLOW_RUN、Dispatch、带 Loop 或外部写入的任务不能在原 ID
         上安全重跑：它们可能拥有独立血缘、评价历史或已经发生的外部操作。此类流程应
         启动新任务，而不是让公共层猜测如何回滚。这里也不会伪造 ``input_patch`` 或把
         系统记忆塞回业务输入；若新资料仍不足，重新执行的 Handler 会生成新的精确请求。
@@ -700,7 +701,7 @@ class WorkflowEngine:
             state.output = {}
             state.agent_decision = None
             state.confirmation_request = None
-            state.router_decision = None
+            state.dispatch_decision = None
             state.selection_request = None
             state.child_task_id = None
             state.child_task_status = None
@@ -1267,9 +1268,9 @@ class WorkflowEngine:
     ) -> bool:
         """精确消费交互答复，并将其归约为当前任务快照。
 
-        Router 的候选白名单属于当前 ``TaskDefinition`` 的 ``WorkflowToolScope``。
-        因此即使输入交互和 Router 选择都由通用控制器处理，真正校验选择时仍必须先
-        依据任务快照解析其专属 ``WorkflowAgent``；不能使用进程级 Router 表兜底。
+        Dispatch 的候选白名单属于当前 ``TaskDefinition`` 的 ``WorkflowToolScope``。
+        因此即使输入交互和 Dispatch 选择都由通用控制器处理，真正校验选择时仍必须先
+        依据任务快照解析其专属 ``WorkflowAgent``；不能使用进程级 Dispatch 表兜底。
 
         返回值表示是否实际应用了至少一项新回答。全部都是完全相同的幂等重放时返回
         `False`，让 `_advance_one()` 直接返回当前权威快照，不再次调度 DAG。
@@ -1285,14 +1286,17 @@ class WorkflowEngine:
             task.task_name,
             task.definition_version,
         )
-        router = RouterCoordinator(routers=agent.routers, control=self._control)
+        dispatch = DispatchCoordinator(
+            dispatches=agent.dispatches,
+            control=self._control,
+        )
         applied = self._control.apply_interaction_responses(
             task,
             responses,
             definition=definition,
-            # Router 的选择校验和决策写入由协调器统一负责；控制器只处理交互
-            # 生命周期，避免两处代码分别修改同一 Router 步骤状态。
-            apply_router_selections=router.apply_selections,
+            # Dispatch 的选择校验和决策写入由协调器统一负责；控制器只处理交互
+            # 生命周期，避免两处代码分别修改同一 Dispatch 步骤状态。
+            apply_dispatch_selections=dispatch.apply_selections,
             # Human Review 和 Convergence 接受后的 Confirmation 会改变
             # LoopExecution、IterationRecord 与正式结果。Controller 只验证交互身份并
             # 保存回答指纹，真正的 Loop 归约必须回到 Engine，避免旧的物理节点回退
@@ -1417,7 +1421,7 @@ class WorkflowEngine:
         state: Any,
         messages: tuple[Any, ...],
     ) -> ExecutionUsage:
-        """把 Router/Subworkflow Agent 的响应用量写入步骤及当前 Node iteration。
+        """把 Dispatch/Subworkflow Agent 的响应用量写入步骤及当前 Node iteration。
 
         返回同一份聚合值，是为了让调用方继续把它计入根 ``LoopBudgetState``。局部
         ``StepExecution``、``LoopExecution`` 和根预算必须使用同一份值；若各自重新
@@ -2250,7 +2254,7 @@ class WorkflowEngine:
 
         该方法只修改内存快照，因此 AI、Rule、External 回调和 Human 回答可以共用同一
         套 ACCEPT/ITERATE/FAIL 规则。把这些迁移各写一份，会很容易出现人工修改保留
-        Router 决策、AI 修改却清空决策之类的不一致。
+        Dispatch 决策、AI 修改却清空决策之类的不一致。
         """
 
         if outcome.candidate_revision != loop.candidate_revision:
@@ -2418,7 +2422,7 @@ class WorkflowEngine:
             state.error = None
             state.updated_at = now
             task.output_data.pop(step_id, None)
-            # RouterDecision 明确不清空：Router 在第一轮已经从静态白名单中冻结了目标，
+            # DispatchDecision 明确不清空：Dispatch 在第一轮已经从静态白名单中冻结目标，
             # 后续 iteration 只重做该目标，不会再次询问用户或让模型改选分支。
         self._control.refresh_summary_status(task)
 
@@ -2454,8 +2458,8 @@ class WorkflowEngine:
     def _definition_for_running_step(self, task: TaskInstance, step: WorkflowStep):
         """取得已持久化 RUNNING 步骤实际调用的 Skill 定义。
 
-        普通 Skill 直接使用工作流步骤引用；Router 成功选择 Skill 后，状态仍挂在
-        Router 步骤上，因此必须从冻结的 ``router_decision`` 还原它当时选中的精确
+        普通 Skill 直接使用工作流步骤引用；Dispatch 成功选择 Skill 后，状态仍挂在
+        Dispatch 步骤上，因此必须从冻结的 ``dispatch_decision`` 还原它当时选中的精确
         目标。其它步骤类型不会由引擎写入 RUNNING。
         """
 
@@ -2463,13 +2467,13 @@ class WorkflowEngine:
         if step.kind is WorkflowStepKind.SKILL:
             invoked_step = step
         elif (
-            step.kind is WorkflowStepKind.ROUTER
-            and (state := task.steps[step.id]).router_decision is not None
-            and state.router_decision.selected_candidate is not None
-            and state.router_decision.selected_candidate.is_skill
+            step.kind is WorkflowStepKind.DISPATCH
+            and (state := task.steps[step.id]).dispatch_decision is not None
+            and state.dispatch_decision.selected_candidate is not None
+            and state.dispatch_decision.selected_candidate.is_skill
         ):
-            invoked_step = RouterCoordinator.router_skill_step(
-                step, state.router_decision.selected_candidate
+            invoked_step = DispatchCoordinator.dispatch_skill_step(
+                step, state.dispatch_decision.selected_candidate
             )
         if invoked_step is None:
             return None
@@ -2581,9 +2585,20 @@ class WorkflowEngine:
             started_at = (
                 state.attempt_started_at or state.started_at or state.updated_at
             )
+            # 普通 Skill 直接读取定义节点的 `agent_mode`。Dispatch 自身按新契约必须保存
+            # `agent_mode=None`，但它选中 Skill 后会通过
+            # `DispatchCoordinator.dispatch_skill_step()` 投影成 REQUIRED Skill；
+            # 恢复窗口必须按实际调用目标计算，不能因为持久化外壳是 Dispatch 就漏掉
+            # 模型准备预算。
+            # 否则模型仍在合法的 `agent_timeout_seconds` 内工作时，另一进程可能提前把
+            # RUNNING 节点判定为超时并使 execution fence 失效。
+            uses_agent_preparation = (
+                step.kind is WorkflowStepKind.DISPATCH
+                or step.agent_mode is StepAgentMode.REQUIRED
+            )
             recoverable_execution_seconds = skill_definition.handler_timeout_seconds + (
                 skill_definition.agent_timeout_seconds
-                if step.agent_mode is StepAgentMode.REQUIRED
+                if uses_agent_preparation
                 else 0.0
             )
             deadline = started_at + timedelta(seconds=recoverable_execution_seconds)
@@ -4246,7 +4261,7 @@ class WorkflowEngine:
             workflow_iteration=loop.current_iteration,
             # Feedback 始终保存在 Supervisor 的 LoopExecution；这里仅决定新 Run 的
             # Producer 是否可见。关闭后不把 feedback 复制进 WORKFLOW_RUN，Run 内普通
-            # Handler、WorkflowAgent、Router 和 Subworkflow handoff 就都不会收到外层
+            # Handler、WorkflowAgent、Dispatch 和 Subworkflow handoff 就都不会收到外层
             # 修改原因，但 Supervisor 后续评价和审计仍使用原始持久化记录。
             workflow_feedback=(
                 loop.latest_feedback if policy.pass_feedback_to_producer else None
@@ -4408,7 +4423,10 @@ class WorkflowEngine:
             task.task_name,
             task.definition_version,
         )
-        router = RouterCoordinator(routers=agent.routers, control=self._control)
+        dispatch = DispatchCoordinator(
+            dispatches=agent.dispatches,
+            control=self._control,
+        )
         await self._recover_expired_running_steps(task, definition)
         self._control.refresh_summary_status(task)
         if task.status is TaskStatus.FAILED:
@@ -4489,7 +4507,7 @@ class WorkflowEngine:
             # 更不会让某个 Handler 改写任务主体。
             memory_context = await self._memory_context_for_task(task)
 
-            # Node Convergence 的 iteration 必须在 Router Agent、Subworkflow handoff
+            # Node Convergence 的 iteration 必须在 Dispatch Agent、Subworkflow handoff
             # Agent 或 Handler 接触模型/外部系统之前持久化。Input 与 Selection 等待只会
             # 继续这同一轮，因此恢复后不会重复占用根预算。
             started_node_iteration = False
@@ -4550,48 +4568,76 @@ class WorkflowEngine:
                 and step.subworkflow is not None
             ]
             for step in (
-                step for step in ready if step.kind is WorkflowStepKind.ROUTER
+                step for step in ready if step.kind is WorkflowStepKind.DISPATCH
             ):
                 state = task.steps[step.id]
                 try:
                     if (
-                        state.router_decision is not None
-                        and state.router_decision.selected_candidate is not None
+                        state.dispatch_decision is not None
+                        and state.dispatch_decision.selected_candidate is not None
                     ):
-                        candidate = state.router_decision.selected_candidate
+                        # Node Convergence 的下一轮继续使用第一轮冻结的选择，不重复执行
+                        # Rule 或 LLM，也不再次打扰用户。Workflow Convergence 会创建新的
+                        # WORKFLOW_RUN，因此新 Run 仍会自然得到一次全新的 Dispatch。
+                        candidate = state.dispatch_decision.selected_candidate
                     else:
                         business_input_data = self._tree.business_input_snapshot(
                             task,
-                            consumer=f"router:{step.id}",
+                            consumer=f"dispatch:{step.id}",
                         )
-                        suggestion, decision, messages = await agent.prepare_router(
-                            task=task,
-                            business_input_data=business_input_data,
-                            memory_context=memory_context,
-                            step=step,
-                            dependency_outputs=self._control.dependency_outputs(
-                                task, step
-                            ),
-                        )
-                        # Router 的模型建议和消息与普通 Skill 的决策一样写在当前任务。
-                        # RouterCoordinator 仍会用静态 Rule/白名单过滤 suggestion，模型
-                        # 从未直接获得选择分支或调用其它 workflow 的权限。
-                        state.agent_decision = decision
-                        task.agent_messages = (*task.agent_messages, *messages)
-                        agent_usage = self._record_agent_message_usage(state, messages)
-                        task = await self._account_producer_usage(
-                            task,
-                            step=step,
-                            usage=agent_usage,
-                            source=f"router agent for step {step.id}",
-                            managed_model_call=True,
-                        )
-                        candidate = await router.resolve(
+                        rule_evaluation = await dispatch.evaluate_rule(
                             task,
                             step,
-                            suggestion=suggestion,
                             memory_context=memory_context,
                             business_input_data=business_input_data,
+                        )
+                        llm_decision = None
+                        if step.dispatch is None:
+                            raise WorkflowStateError(
+                                f"dispatch step {step.id} has no definition"
+                            )
+                        if step.dispatch.selector.uses_llm:
+                            # Rule 已经先完成硬过滤。`prepare_dispatch()` 的 Tool enum 只
+                            # 使用 `allowed_candidates`，因此模型从请求层到服务端复核层
+                            # 都不能选择 Rule 排除的目标。RULE 路径完全跳过本分支。
+                            llm_decision, messages = await agent.prepare_dispatch(
+                                task=task,
+                                business_input_data=business_input_data,
+                                memory_context=memory_context,
+                                step=step,
+                                allowed_candidates=(
+                                    rule_evaluation.allowed_candidates
+                                ),
+                                rule_recommended_candidate_id=(
+                                    rule_evaluation.rule_recommended_candidate_id
+                                ),
+                                rule_reason=rule_evaluation.rule_reason,
+                                dependency_outputs=(
+                                    self._control.dependency_outputs(task, step)
+                                ),
+                            )
+                            state.agent_decision = llm_decision
+                            task.agent_messages = (*task.agent_messages, *messages)
+                            agent_usage = self._record_agent_message_usage(
+                                state,
+                                messages,
+                            )
+                            task = await self._account_producer_usage(
+                                task,
+                                step=step,
+                                usage=agent_usage,
+                                source=f"dispatch agent for step {step.id}",
+                                managed_model_call=True,
+                            )
+                        else:
+                            # RULE 是真正的纯规则选择：没有 AIMessage、ToolMessage、
+                            # agent usage 或伪造的 DispatchLlmDecision。
+                            state.agent_decision = None
+                        candidate = dispatch.resolve(
+                            task,
+                            step,
+                            rule_evaluation=rule_evaluation,
+                            llm_decision=llm_decision,
                         )
                 except Exception as exc:
                     try:
@@ -4600,7 +4646,7 @@ class WorkflowEngine:
                             step=step,
                             state=state,
                             error=exc,
-                            source=f"failed router agent for step {step.id}",
+                            source=f"failed dispatch selector for step {step.id}",
                         )
                     except Exception as usage_error:
                         exc = WorkflowStateError(
@@ -4610,7 +4656,7 @@ class WorkflowEngine:
                     failure = _log_step_failure(
                         task=task,
                         step=step,
-                        stage="router",
+                        stage="dispatch",
                         error=exc,
                         execution_id=state.execution_id,
                     )
@@ -4623,7 +4669,7 @@ class WorkflowEngine:
                         error=state.error,
                     )
                     state.updated_at = utc_now()
-                    task.error = f"router {step.id} failed: {exc}"
+                    task.error = f"dispatch {step.id} failed: {exc}"
                     task.failure = failure
                     self._control.refresh_summary_status(task)
                     return _AdvanceOutcome(
@@ -4632,19 +4678,25 @@ class WorkflowEngine:
                 attempted.add(step.id)
                 if candidate is None:
                     continue
-                if state.router_decision is None:
+                if state.dispatch_decision is None:
                     raise RuntimeError(
-                        f"router {step.id} selected a candidate without a decision"
+                        f"dispatch {step.id} selected a candidate without a decision"
                     )
                 if candidate.is_skill:
                     skill_steps.append(
-                        (step, RouterCoordinator.router_skill_step(step, candidate))
+                        (
+                            step,
+                            DispatchCoordinator.dispatch_skill_step(step, candidate),
+                        )
                     )
                 else:
                     assert candidate.subworkflow is not None
                     subworkflow_steps.append(
                         (
-                            RouterCoordinator.router_subworkflow_step(step, candidate),
+                            DispatchCoordinator.dispatch_subworkflow_step(
+                                step,
+                                candidate,
+                            ),
                             candidate.subworkflow,
                         )
                     )
@@ -5131,7 +5183,7 @@ class WorkflowEngine:
                 state.error = None
                 if isinstance(result.result, SkillNeedsInput):
                     # Input 只暂停当前 iteration，不会增加 current_iteration，也不清除
-                    # RouterDecision/IterationFeedback。continuation_state 保存 Handler 已经
+                    # DispatchDecision/IterationFeedback。continuation_state 保存 Handler 已经
                     # 完成的局部工作，下一次只需补充缺失信息。
                     state.status = StepStatus.WAITING_INPUT
                     state.input_requests = result.result.requests
@@ -5211,7 +5263,7 @@ class WorkflowEngine:
             )
             # Evaluator 返回 ITERATE 后，当前 Node 已回到 PENDING。技术 attempted 只用于
             # 防止同一轮波次重复认领，不应阻止新的质量 iteration，因此允许下一波在
-            # max_waves 范围内继续。RouterDecision 仍保存在状态中，不会重新选分支。
+            # max_waves 范围内继续。DispatchDecision 仍保存在状态中，不会重新选分支。
             for step in definition.steps:
                 state = task.steps[step.id]
                 if (
@@ -5260,7 +5312,7 @@ class WorkflowEngine:
         """将任务推进到下一个可持久化的稳定状态，并传播受管父子任务结果。
 
         使用时机：根任务创建后、用户回答一项 ``WorkflowInteraction`` 后、收到可用
-        的 Router 建议后，或需要观察子任务完成结果时调用。目标任务若处于
+        的 Dispatch 选择后，或需要观察子任务完成结果时调用。目标任务若处于
         ``SUSPENDED``，必须先调用 ``resume``；若已经是终态，本方法只返回当前快照。
         用户答案只能通过
         ``interaction_responses={interaction_id: WorkflowInteractionResponse(...)}``
@@ -5366,7 +5418,7 @@ class WorkflowEngine:
 
         使用时机：UI、Agent 或领域服务通过 ``get_pending_interactions`` 获得一项
         ``WorkflowInteraction`` 后调用。它适用于填写输入、批准/拒绝确认和选择
-        Router 候选，不适用于直接修改任务快照或替代 ``suspend``、``resume``、
+        Dispatch 候选，不适用于直接修改任务快照或替代 ``suspend``、``resume``、
         ``cancel`` 等生命周期操作。
 
         执行内容：本方法将单个 ``interaction_id`` 和 ``response`` 封装为
@@ -5378,7 +5430,7 @@ class WorkflowEngine:
         结果与后续：返回答复被消费后的目标任务快照。若同一步骤仍有其他待答交互，
         任务会继续等待；若所有前置条件均满足，则 Handler 或后续 DAG 步骤会在本次
         推进中继续执行。调用方应根据返回状态再次展示交互、继续 ``advance``，或
-        结束本轮任务处理。幂等重放不会重复执行 Handler、Router 或下游步骤。
+        结束本轮任务处理。幂等重放不会重复执行 Handler、Dispatch 或下游步骤。
         """
 
         # 在进入完整 DAG 推进前先读取一次权威记录，可以让顺序到达的重复 Tool Call

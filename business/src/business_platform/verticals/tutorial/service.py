@@ -41,7 +41,7 @@ class TutorialService:
 
     如果集成层直接持有裸 `WorkflowEngine`，每次调用都必须重新传入
     `TUTORIAL_TASK_DOMAIN`，遗漏一次就可能绕开领域过滤。通过本服务冻结领域和 Catalog
-    后，所有入口都会使用同一组 Workflow 定义、Skill Handler、Router 和模型配置。
+    后，所有入口都会使用同一组 Workflow 定义、Skill Handler、Dispatch 和模型配置。
     """
 
     def __init__(

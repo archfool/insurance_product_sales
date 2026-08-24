@@ -2,10 +2,10 @@
 
 本模块把“定义一个任务”和“让任务可以运行”分成明确的几层：
 
-* ``bind_skill`` / ``bind_router`` / ``bind_evaluator``：把声明信息和对应实现配对；
+* ``bind_skill`` / ``bind_dispatch`` / ``bind_evaluator``：把声明信息和对应实现配对；
 * ``task_registration``：把一张 ``TaskDefinition`` 与它专属的绑定打包为静态注册项；
 * ``WorkflowCatalog``：校验多个注册项，为每个工作流分别创建 ``WorkflowAgent``、
-  ``WorkflowToolScope``、Router Rule 表和 Evaluator Registry，最后创建
+  ``WorkflowToolScope``、Dispatch Rule 表和 Evaluator Registry，最后创建
   ``WorkflowEngine``。
 
 目录不是持久化注册中心，也不允许用户或模型在运行中临时加入任务或替换 Handler。
@@ -46,10 +46,10 @@ from business_platform.workflows.models import (
     WorkflowStepKind,
 )
 from business_platform.workflows.registry import (
+    DispatchRule,
+    DispatchRuleRegistry,
     EvaluatorRegistry,
     EvaluatorRegistryCollection,
-    RouterRule,
-    RouterRuleRegistry,
     SkillHandler,
     SkillRegistry,
 )
@@ -86,20 +86,21 @@ class SkillBinding:
 
 
 @dataclass(frozen=True, slots=True)
-class RouterBinding:
-    """将 Router Rule 名称与当前工作流可执行的 Python Rule 配对。
+class DispatchBinding:
+    """将 Dispatch Rule 名称与当前工作流可执行的 Python Rule 配对。
 
     工作流定义只记录 Rule 名称；目录装配时将本绑定放入该工作流自己的
-    ``RouterRuleRegistry``。Rule 不能引用其它工作流的 Handler，只能在 Router 已声明
-    的候选集合中筛选或推荐。
+    ``DispatchRuleRegistry``。Rule 不能引用其它工作流的 Handler，只能在 Dispatch
+    已声明的候选集合中筛选或推荐。没有本绑定，Definition 里的字符串名称无法安全地
+    解析到当前 Workflow 局部实现，只能退化成容易串用的全局函数表。
     """
 
     name: str
-    rule: RouterRule
+    rule: DispatchRule
 
     def __post_init__(self) -> None:
         if not self.name.strip():
-            raise ValueError("router binding name must not be empty")
+            raise ValueError("dispatch binding name must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +153,7 @@ class EvaluatorBinding:
 class TaskRegistration:
     """一个工作流模块交给应用装配层的完整、局部能力声明。
 
-    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills``、``routers`` 和
+    ``definition`` 描述版本化 DAG 与 Agent 配置；``skills``、``dispatches`` 和
     ``evaluators`` 则声明该 DAG 唯一可见的 Python/AI 能力。创建注册项不会执行、持久化
     或注册任何内容；只有交给 ``WorkflowCatalog`` 后，它们才会组成独立 Tool scope 和
     Evaluator Registry。
@@ -165,7 +166,7 @@ class TaskRegistration:
 
     definition: TaskDefinition
     skills: tuple[SkillBinding, ...]
-    routers: tuple[RouterBinding, ...] = ()
+    dispatches: tuple[DispatchBinding, ...] = ()
     evaluators: tuple[EvaluatorBinding, ...] = ()
 
     def __post_init__(self) -> None:
@@ -174,10 +175,11 @@ class TaskRegistration:
             raise ValueError(
                 f"task registration has duplicate skill bindings: {self.definition.key}"
             )
-        router_names = [binding.name for binding in self.routers]
-        if len(router_names) != len(set(router_names)):
+        dispatch_names = [binding.name for binding in self.dispatches]
+        if len(dispatch_names) != len(set(dispatch_names)):
             raise ValueError(
-                f"task registration has duplicate router bindings: {self.definition.key}"
+                "task registration has duplicate dispatch bindings: "
+                f"{self.definition.key}"
             )
         evaluator_keys = [binding.definition.key for binding in self.evaluators]
         if len(evaluator_keys) != len(set(evaluator_keys)):
@@ -199,10 +201,10 @@ def bind_skill(definition: SkillDefinition, handler: SkillHandler) -> SkillBindi
     return SkillBinding(definition=definition, handler=handler)
 
 
-def bind_router(name: str, rule: RouterRule) -> RouterBinding:
-    """创建一个可放入 ``task_registration`` 的局部 Router Rule 绑定。"""
+def bind_dispatch(name: str, rule: DispatchRule) -> DispatchBinding:
+    """创建一个可放入 ``task_registration`` 的局部 Dispatch Rule 绑定。"""
 
-    return RouterBinding(name=name, rule=rule)
+    return DispatchBinding(name=name, rule=rule)
 
 
 def bind_evaluator(
@@ -230,19 +232,19 @@ def bind_evaluator(
 def task_registration(
     definition: TaskDefinition,
     *skills: SkillBinding,
-    routers: Iterable[RouterBinding] = (),
+    dispatches: Iterable[DispatchBinding] = (),
     evaluators: Iterable[EvaluatorBinding] = (),
 ) -> TaskRegistration:
     """用紧凑的声明式写法创建一个工作流注册项。
 
     领域模块通常导出本函数的返回值：DAG、LLM Agent 配置和该工作流唯一可见的 Skill/
-    Router 绑定都集中在一个地方，应用启动时无需再手工拼接全局注册表。
+    Dispatch 绑定都集中在一个地方，应用启动时无需再手工拼接全局注册表。
     """
 
     return TaskRegistration(
         definition=definition,
         skills=skills,
-        routers=tuple(routers),
+        dispatches=tuple(dispatches),
         evaluators=tuple(evaluators),
     )
 
@@ -251,7 +253,7 @@ class WorkflowCatalog:
     """应用启动期的工作流装配器，负责建立每个 Workflow 独立的 Agent scope。
 
     Catalog 收集多个 ``TaskRegistration``，但不会把它们的 Skills 合并进一张全局表。
-    ``create_engine`` 会为每个注册项创建独立的 ``SkillRegistry``、``RouterRuleRegistry``、
+    ``create_engine`` 会为每个注册项创建独立的 ``SkillRegistry``、``DispatchRuleRegistry``、
     ``EvaluatorRegistry``、``WorkflowToolScope`` 和 ``WorkflowAgent``，再以定义键交给
     同一个 Engine 调度。
     因此子任务能在同一任务树和同一 Repository 中被推进，却不会看到父任务的 Tools。
@@ -335,13 +337,13 @@ class WorkflowCatalog:
             skills = SkillRegistry()
             for binding in registration.skills:
                 skills.register(binding.definition, binding.handler)
-            routers = RouterRuleRegistry()
-            for binding in registration.routers:
-                routers.register(binding.name, binding.rule)
+            dispatches = DispatchRuleRegistry()
+            for binding in registration.dispatches:
+                dispatches.register(binding.name, binding.rule)
             scope = WorkflowToolScope(
                 definition=registration.definition,
                 skills=skills,
-                routers=routers,
+                dispatches=dispatches,
             )
             agents.register(
                 WorkflowAgent(
@@ -395,7 +397,7 @@ class WorkflowCatalog:
         )
 
     def _validate_references(self) -> None:
-        """验证局部 Skill、Router、Evaluator 引用和 Convergence 外部操作上限。
+        """验证局部 Skill、Dispatch、Evaluator 引用和 Convergence 外部操作上限。
 
         跨定义的子工作流存在性和循环由 ``WorkflowEngine`` 的 ``DefinitionRegistry`` 校验；
         这里刻意只允许当前注册项中的 Tool/Evaluator，防止“其它 Workflow 恰好注册过”
@@ -470,7 +472,7 @@ class WorkflowCatalog:
                             )
                         )
             skill_keys = {binding.definition.key for binding in registration.skills}
-            router_names = {binding.name for binding in registration.routers}
+            dispatch_names = {binding.name for binding in registration.dispatches}
             evaluators_by_key = {
                 binding.definition.key: binding.definition
                 for binding in registration.evaluators
@@ -481,15 +483,19 @@ class WorkflowCatalog:
                         missing.append(
                             f"{definition.name}@{definition.version}:{step.id} -> {step.skill}@{step.skill_version}"
                         )
-                elif step.kind is WorkflowStepKind.ROUTER and step.router is not None:
+                elif (
+                    step.kind is WorkflowStepKind.DISPATCH
+                    and step.dispatch is not None
+                ):
                     if (
-                        step.router.rule is not None
-                        and step.router.rule not in router_names
+                        step.dispatch.rule_name is not None
+                        and step.dispatch.rule_name not in dispatch_names
                     ):
                         missing.append(
-                            f"{definition.name}@{definition.version}:{step.id} -> router:{step.router.rule}"
+                            f"{definition.name}@{definition.version}:{step.id} -> "
+                            f"dispatch:{step.dispatch.rule_name}"
                         )
-                    for candidate in step.router.candidates:
+                    for candidate in step.dispatch.candidates:
                         if (
                             candidate.skill is not None
                             and (
@@ -597,8 +603,8 @@ class WorkflowCatalog:
     ) -> None:
         """递归检查每个 Loop 可能重复执行的最高 ``SideEffectLevel``。
 
-        Workflow Loop 会重复整张 DAG，Node Loop 会重复当前 Skill、Router 已选目标或整个
-        Subworkflow。因此检查不能只看声明 Convergence 的那个表面节点：Router 的全部静态
+        Workflow Loop 会重复整张 DAG，Node Loop 会重复当前 Skill、Dispatch 已选目标或整个
+        Subworkflow。因此检查不能只看声明 Convergence 的那个表面节点：Dispatch 的全部静态
         候选和 Subworkflow 内部步骤也必须展开。嵌套 Loop 使用外层与内层中更严格的上限。
 
         该检查只执行用户确认的简单策略：Definition 作者可以通过
@@ -698,8 +704,8 @@ class WorkflowCatalog:
                         path=step_path,
                         active_definitions=next_active_definitions,
                     )
-                elif step.router is not None:
-                    for candidate in step.router.candidates:
+                elif step.dispatch is not None:
+                    for candidate in step.dispatch.candidates:
                         if candidate.skill is not None:
                             check_skill(
                                 (candidate.skill, candidate.skill_version),

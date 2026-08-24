@@ -1,4 +1,4 @@
-"""任务定义、Skill Handler、Router Rule 和 Evaluator 的进程内注册表。
+"""任务定义、Skill Handler、Dispatch Rule 和 Evaluator 的进程内注册表。
 
 定义注册表负责按名称和版本恢复同一张 DAG；Skill 注册表则把同样版本化的契约绑定
 到实际 Python Handler；Evaluator 注册表为每个 Workflow 隔离质量评价能力。这些都是
@@ -17,7 +17,6 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import ValidationError as PydanticValidationError
 
 from business_platform.workflows.errors import SkillOutputProtocolError
-
 from business_platform.workflows.evaluation import (
     AIEvaluator,
     CompositeEvaluatorExecutionError,
@@ -32,18 +31,17 @@ from business_platform.workflows.evaluation import (
     invoke_rule_handler,
     validate_outcome_identity,
 )
-
 from business_platform.workflows.models import (
+    DispatchRuleContext,
+    DispatchRuleResult,
     EvaluationContext,
     EvaluationOutcome,
     EvaluationVerdict,
     EvaluatorDefinition,
     EvaluatorKind,
     EvaluatorRef,
-    RouterRuleContext,
-    RouterRuleResult,
-    SkillDefinition,
     SkillCandidate,
+    SkillDefinition,
     SkillExecutionContext,
     SkillExecutionResult,
     TaskDefinition,
@@ -55,8 +53,8 @@ from business_platform.workflows.models import (
 SkillHandler = Callable[
     [SkillExecutionContext], Awaitable[SkillExecutionResult] | SkillExecutionResult
 ]
-RouterRule = Callable[
-    [RouterRuleContext], Awaitable[RouterRuleResult] | RouterRuleResult
+DispatchRule = Callable[
+    [DispatchRuleContext], Awaitable[DispatchRuleResult] | DispatchRuleResult
 ]
 
 
@@ -164,10 +162,12 @@ def validate_subworkflow_references(
             if step.kind is WorkflowStepKind.SUBWORKFLOW:
                 assert step.subworkflow is not None
                 references = ((step.id, step.subworkflow),)
-            elif step.kind is WorkflowStepKind.ROUTER and step.router is not None:
+            elif (
+                step.kind is WorkflowStepKind.DISPATCH and step.dispatch is not None
+            ):
                 references = tuple(
                     (f"{step.id}:{candidate.id}", candidate.subworkflow)
-                    for candidate in step.router.candidates
+                    for candidate in step.dispatch.candidates
                     if candidate.subworkflow is not None
                 )
             for reference_id, reference in references:
@@ -300,36 +300,45 @@ class SkillRegistry:
         return value
 
 
-class RouterRuleRegistry:
-    """启动期注册的、只负责筛选静态候选集的 Python Rule 表。
+class DispatchRuleRegistry:
+    """启动期注册的、只负责筛选 Dispatch 静态候选集的 Python Rule 表。
 
-    Rule 不接收自由目标，也不会注册 Handler。它只能依据 ``RouterRuleContext`` 返回
-    已声明候选的 ID 子集和可选推荐；越界结果由引擎在持久化前拒绝。
+    Rule 不接收自由目标，也不会注册 Handler。它只能依据 ``DispatchRuleContext`` 返回
+    已声明候选的 ID 子集和可选推荐；越界结果由 ``DispatchCoordinator`` 在持久化前
+    拒绝。如果没有这张工作流局部注册表，同名 Rule 可能跨 Workflow 被误用，确定性
+    Dispatch 也会失去与 Definition 一致的能力边界。
     """
 
     def __init__(self) -> None:
-        self._entries: dict[str, RouterRule] = {}
+        self._entries: dict[str, DispatchRule] = {}
 
-    def register(self, name: str, rule: RouterRule) -> None:
+    def register(self, name: str, rule: DispatchRule) -> None:
         if not name.strip():
-            raise ValueError("router rule name must not be empty")
+            raise ValueError("dispatch rule name must not be empty")
         if name in self._entries:
-            raise ValueError(f"router rule already registered: {name}")
+            raise ValueError(f"dispatch rule already registered: {name}")
         self._entries[name] = rule
 
-    def get(self, name: str) -> RouterRule:
+    def get(self, name: str) -> DispatchRule:
         try:
             return self._entries[name]
         except KeyError as exc:
-            raise KeyError(f"unknown router rule: {name}") from exc
+            raise KeyError(f"unknown dispatch rule: {name}") from exc
 
-    async def invoke(self, name: str, context: RouterRuleContext) -> RouterRuleResult:
+    async def invoke(
+        self,
+        name: str,
+        context: DispatchRuleContext,
+    ) -> DispatchRuleResult:
+        """调用绑定 Rule，并拒绝返回非 ``DispatchRuleResult`` 的自由对象。"""
+
         value = self.get(name)(context)
         if inspect.isawaitable(value):
             value = await value
-        if not isinstance(value, RouterRuleResult):
+        if not isinstance(value, DispatchRuleResult):
             raise TypeError(
-                f"router rule {name} returned {type(value).__name__}, expected RouterRuleResult"
+                f"dispatch rule {name} returned {type(value).__name__}, "
+                "expected DispatchRuleResult"
             )
         return value
 

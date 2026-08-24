@@ -44,11 +44,11 @@ Python 协程来占据对话。
 | `models.py` | 数据契约、枚举、DAG 校验 | `TaskDefinition`、`TaskInstance` |
 | `pipeline.py` | 声明式阶段 Builder，编译静态 DAG | `workflow()`、`WorkflowPipeline` |
 | `catalog.py` | 启动期完整任务装配 | `TaskRegistration`、`WorkflowCatalog` |
-| `registry.py` | 定义、Handler、Router Rule 与 Evaluator 的局部版本注册表 | `DefinitionRegistry`、`SkillRegistry`、`EvaluatorRegistry` |
+| `registry.py` | 定义、Handler、Dispatch Rule 与 Evaluator 的局部版本注册表 | `DefinitionRegistry`、`SkillRegistry`、`DispatchRuleRegistry`、`EvaluatorRegistry` |
 | `evaluation.py` | Evaluator 统一调用协议、External 等待协议和模型用量归一化 | `EvaluationDispatch`、`AIEvaluator` |
 | `errors.py` | 跨协作者共享的状态迁移与模型协议异常 | `WorkflowStateError`、`WorkflowAgentProtocolError` |
 | `control.py` | 步骤状态、交互和任务汇总归约 | `TaskStateController` |
-| `routing.py` | 受控 Router 的 Rule、建议和选择 | `RouterCoordinator` |
+| `dispatching.py` | 受控 Dispatch 的 Rule、LLM 结论、歧义归约和单目标选择 | `DispatchCoordinator` |
 | `orchestration.py` | 子任务树创建、回写和失败传播 | `TaskTreeOrchestrator` |
 | `agent.py` | 每个定义独立的 LLM、消息记录、Tool scope 与参数复核 | `WorkflowAgent` |
 | `execution.py` | LLM 预处理加 Handler 限流、超时与可替换执行器 | `AgentStepExecutor` |
@@ -59,12 +59,12 @@ Python 协程来占据对话。
 | `persistence.py` | ORM 行模型和 SQL 仓储 | `SqlTaskRepository` |
 | `README.md` | 快速概览 | 本文的精简入口 |
 
-最容易理解实现的顺序是 `models.py → evaluation.py / registry.py → control.py / routing.py /
+最容易理解实现的顺序是 `models.py → evaluation.py / registry.py → control.py / dispatching.py /
 orchestration.py / execution.py / effects.py → engine.py → repository.py → persistence.py`：先理解数据与
 局部迁移，再看协调门面，最后看存储。
 
 `WorkflowEngine` 保留既有方法签名与任务 ID 队列，但不再直接承载所有细节：它将内存状态
-归约交给 `TaskStateController`，将 Router 交给 `RouterCoordinator`，将 child 生命周期交给
+归约交给 `TaskStateController`，将 Dispatch 交给 `DispatchCoordinator`，将 child 生命周期交给
 `TaskTreeOrchestrator`，将 LLM 预处理和 Handler 调用交给 `WorkflowStepExecutor`，
 将评价实现交给当前 `TaskRegistration` 的 `EvaluatorRegistry`，并只通过
 `TaskRepository` 写入快照。这些内部协作者均不反向导入 Engine，因此依赖方向保持单向。
@@ -147,12 +147,12 @@ Workflow Convergence Run 创建时拒绝空主体。`subject_id` 是创建期身
 `refresh_memory_context()`。第一版只支持根 `WAITING_INPUT` 任务，且定义中的全部节点
 必须是没有 Node Convergence、外部写入的 `NONE`/`READ` 普通 Skill；Engine 更新根快照、
 取消旧 INPUT 交互，并把整张 DAG 恢复为 `PENDING`，防止已完成上游与等待节点混用两版
-事实。业务输入和累计用量仍保留，旧步骤输出会清空，也不会伪造 `input_patch`。Router、
+事实。业务输入和累计用量仍保留，旧步骤输出会清空，也不会伪造 `input_patch`。Dispatch、
 Subworkflow、Workflow/Node Loop 或写操作任务必须启动新任务。当前与历史快照都通过已有
 `payload_json` / 追加事件保存，因此本功能不增加记忆专用任务表或数据库列。
 
 `WorkflowAgentDefinition.include_memory_context` 只控制当前 Workflow Agent 的模型请求，
-默认关闭；它不影响自动持久化。Handler、Router Rule 和 Evaluator 总能在受控执行上下文
+默认关闭；它不影响自动持久化。Handler、Dispatch Rule 和 Evaluator 总能在受控执行上下文
 取得深拷贝，但正式写入仍必须调用具体 `SubjectMemoryModule` 的领域方法。开启该开关时，
 模型实际收到的请求仍会按既有完整审计规则写入 `agent_messages`，所以消息记录可能包含
 当次记忆副本；根 `memory_context` 仍是唯一规范化事实源，child 不会得到第二份可独立
@@ -169,7 +169,7 @@ child 或 Run 改挂到另一棵树。
 | 触发来源 | 步骤/任务状态 | 调用方下一步 |
 | --- | --- | --- |
 | `SkillNeedsInput.input_requests` | `WAITING_INPUT` | 读取 `WorkflowInteraction`，以 `input_patch` 精确回答；继续当前 iteration |
-| Router 需要用户选择 | `WAITING_SELECTION` | 以 `selected_candidate_id` 精确回答 |
+| Dispatch 需要用户选择 | `WAITING_SELECTION` | 以 `selected_candidate_id` 精确回答 |
 | HumanEvaluator 产生 `ReviewRequest` | `WAITING_REVIEW` | 以当前 `candidate_revision` 提交 `accept`、带意见的 `revise` 或 `reject` |
 | ExternalEvaluator 尚未返回 | `WAITING_EXTERNAL_EVALUATION` | 外部系统以当前 `evaluation_id`、component ID 和 `candidate_revision` 回调 |
 | Candidate 已接受且带 `ConfirmationRequest` | `WAITING_CONFIRMATION` | 以 `approved` 精确回答；拒绝会失败，不进入新 iteration |
@@ -255,11 +255,14 @@ iteration 和反馈摘要，旧 Tool args 仅保留 `action/reason`。最新 `in
 `dependency_outputs` 和当前 Policy 获准传递的 `iteration_feedback` 只由当前 request
 payload 提供，避免旧业务快照与当前事实竞争。`pass_feedback_to_producer=True` 时，新建
 Workflow Run 会接收 Supervisor 的上一轮反馈，Node Loop 则优先使用自己的局部反馈；
-设置为 `False` 时反馈仍保存在权威 Loop 审计中，只是不进入下一轮 Producer。Router 在
+设置为 `False` 时反馈仍保存在权威 Loop 审计中，只是不进入下一轮 Producer。Dispatch 在
 同一个 Node iteration 中不会因反馈改变已冻结选择。
 
-Router 与 Subworkflow 当前只能使用 `REQUIRED`，各自的唯一控制 Tool 同样强制
-`tool_choice` 并关闭并行调用。`WorkflowCatalog.create_engine()` 可接收执行策略或
+`WorkflowStep.agent_mode` 只适用于普通 Skill。Dispatch 是否使用 LLM 由
+`DispatchDefinition.selector` 决定，Subworkflow 使用自己的 handoff 准备协议；二者的
+`agent_mode` 都必须为 `None`。包含 LLM 的 Dispatch 和 Subworkflow 都使用唯一控制 Tool，
+强制 `tool_choice` 并关闭并行调用；Rule-only Dispatch 不创建模型请求，也不产生模型用量。
+`WorkflowCatalog.create_engine()` 可接收执行策略或
 自定义执行器；普通 Skill 的两个独立预算由上述默认 `AgentStepExecutor` 实施。
 
 默认执行器会将同步 Handler 卸载至线程池，异步 Handler 保留在事件循环。这样阻塞同步计算
@@ -309,7 +312,7 @@ Convergence 的正式结果会由 `result_model`
   后续 WorkflowAgent 的依赖快照，因此不能绕过相同合同边界；
 - AI Evaluator 必须声明稳定的 `EvaluationRubric`，Tool Schema 和 Runtime 会共同拒绝
   未声明、重复或缺失的必填评分维度；
-- Catalog 会递归计算 Skill、Router 所有候选和 Subworkflow 内部的最高
+- Catalog 会递归计算 Skill、Dispatch 所有候选和 Subworkflow 内部的最高
   `SideEffectLevel`，并与当前有效 `max_side_effect_level` 比较；定义作者显式允许
   `WRITE` 或 `IRREVERSIBLE` 时，框架只记录并放行，不提供补偿；
 - Definition 和 Skill 的重复键会被拒绝，防止装配顺序静默覆盖；
@@ -350,24 +353,37 @@ child 的 `task_id` 精确调用 `advance()`。
 显式抛出 `WorkflowStateError`，调用方可以稍后从已持久化快照继续，绝不会自动重放
 外部副作用。
 
-### 4.4 Router：规则、LLM 建议和用户选择
+### 4.4 Dispatch：Selector、Confirmation 和单目标派发
 
-`WorkflowStep(kind=ROUTER)` 的 `RouterDefinition.candidates` 是声明期固定白名单；每项
-候选精确指向一个 Skill 或子工作流版本。`RouterRuleRegistry` 在启动期按名称注册 Python
-Rule，Rule 返回 `RouterRuleResult(allowed_candidate_ids, recommended_candidate_id)`，
-引擎会拒绝未声明、未允许或空允许集。Rule 还可以返回可选 `selection_prompt`，根据
-受检 `dependency_outputs` 为本次 `RouterSelectionRequest` 生成动态展示文本；
-`RouterCoordinator` 不会从该文本解析或执行候选，未提供时继续使用静态
-`RouterDefinition.prompt`。
+`WorkflowStep(kind=DISPATCH)` 的 `DispatchDefinition.candidates` 是声明期固定白名单；
+每项候选精确指向一个 Skill 或子工作流版本。Dispatch 只会选出一个目标，不负责并行分支、
+Join 或多路结果聚合。
 
-当前 Workflow 的 LLM 通过仅含候选白名单的 Router Tool 生成建议。引擎只会将仍在 Rule
-允许集内的建议作为推荐；被拒绝的建议同样持久化到 `RouterDecision`，但不获得执行权。
+`selector` 与 `confirmation` 都是必填字段。`selector` 的执行方式为：
 
-Router 默认 `require_confirmation=True`，会进入 `WAITING_SELECTION` 并创建持久化
-`WorkflowInteraction`。调用方必须读取该交互并以
-`WorkflowInteractionResponse(selected_candidate_id=candidate_id)` 精确确认或改选。最终选择、
-候选版本、Rule 结果和 LLM 输入一起保存在 `StepExecution.router_decision`。选择 Skill 后由
-该 Router 步骤直接执行；选择子工作流则复用第二阶段的原子 child 附着路径。
+- `RULE`：通过 `DispatchRuleRegistry` 运行 Python Rule，完全不调用 LLM；
+- `LLM`：跳过 Rule，让当前 Workflow 的 LLM 从全部声明候选中选择；
+- `RULE_AND_LLM`：先运行 Rule，再让 LLM 从 Rule 允许的子集中选择。即使 Rule 只留下一个
+  候选，也仍执行 LLM，这样模式名称和运行成本不会因数据碰巧唯一而变化。
+
+Rule 返回 `DispatchRuleResult(allowed_candidate_ids, recommended_candidate_id)`。
+`allowed_candidate_ids` 是硬约束；空集合、重复或未知 ID、落在允许集外的推荐都会在 LLM
+或目标 Handler 执行前失败。Rule 可用 `confirmation_prompt` 根据受检
+`dependency_outputs` 生成本次人工选择文本；`DispatchCoordinator` 不会从该文本解析候选。
+包含 LLM 的模式只绑定一个候选 ID 为当前合法枚举的 Dispatch Tool，并关闭并行 Tool Call。
+
+`DispatchCoordinator` 会把信号归约为唯一结论或歧义：Rule 推荐、LLM 合法选择，或者二者
+一致的推荐都可以形成唯一结论；`RULE_AND_LLM` 中双方选择不同目标属于歧义。歧义不是简单
+按候选数量判断，例如 Rule 在多个合法候选中明确推荐一个时仍然是唯一结论。
+
+`confirmation` 独立决定是否让用户参与：`ALWAYS` 总是创建选择交互；
+`WHEN_AMBIGUOUS` 只在没有唯一结论时创建；`NEVER` 遇到歧义会保存完整决定现场并创建
+强类型 `WorkflowFailure`。调用方以
+`WorkflowInteractionResponse(selected_candidate_id=candidate_id)` 精确选择，而且不能绕过
+Rule 的合法集合。最终合法集合、Rule/LLM 推荐、归约状态和选择保存在
+`StepExecution.dispatch_decision`；同一个 Node iteration 恢复时复用冻结选择，不重新调用
+Rule 或 LLM。选择 Skill 后由该 Dispatch 步骤执行；选择 Subworkflow 后复用原子 child
+附着路径。
 
 ### 4.5 统一交互与任务焦点
 
@@ -383,7 +399,7 @@ interaction_id=..., response=...)` 或带同样 owner/domain 条件的
 - `WorkflowInteractionResponse(input_patch=...)`：只解决这一个追问；同一步骤存在多项追问时，
   全部解决后才恢复为 `PENDING`；
 - `WorkflowInteractionResponse(approved=...)`：完成或拒绝确认，不重跑 Handler；
-- `WorkflowInteractionResponse(selected_candidate_id=...)`：只能选择 Router 持久化允许集中的候选。
+- `WorkflowInteractionResponse(selected_candidate_id=...)`：只能选择 Dispatch 持久化允许集中的候选。
 - `WorkflowInteractionResponse(review=...)`：只回答当前 HumanEvaluator 的
   `candidate_revision`；旧 Candidate 的延迟回答会被拒绝。`revise` 必须提供非空
   `instructions`，`reject` 会使当前 Loop 失败。
@@ -391,7 +407,7 @@ interaction_id=..., response=...)` 或带同样 owner/domain 条件的
 第一次成功消费会把 `WorkflowInteractionResponse` 的 JSON 模式结果去除 `None` 字段、
 递归排序键并以固定分隔符编码，再把 SHA-256 写入
 `WorkflowInteraction.resolved_response_fingerprint`。交互记录不复制回答正文；后续相同
-ID、相同指纹属于幂等重放，直接返回当前快照，不再次合并输入、提交确认、应用 Router
+ID、相同指纹属于幂等重放，直接返回当前快照，不再次合并输入、提交确认、应用 Dispatch
 选择、递增 revision 或调度下游。相同 ID、不同指纹属于决定冲突；`CANCELLED` 仍然拒绝。
 如果两个请求都先读到 `PENDING`，CAS 失败方只重读一次权威快照并复核指纹，只有另一方
 已经提交完全相同回答时才转成幂等成功。
@@ -421,7 +437,7 @@ ID、相同指纹属于幂等重放，直接返回当前快照，不再次合并
 | `WAITING_INPUT` | 有步骤请求输入 | 等待结构化补丁 |
 | `WAITING_CONFIRMATION` | 有步骤请求确认 | 等待批准或拒绝 |
 | `WAITING_REVIEW` | HumanEvaluator 正在展示当前 Candidate | 接受、带改进意见进入下一 iteration，或拒绝 |
-| `WAITING_SELECTION` | Router 等待当前用户确认或改选 | 展示 `pending_interactions`，以精确 interaction ID 提交候选 |
+| `WAITING_SELECTION` | Dispatch 等待当前用户确认或改选 | 展示 `pending_interactions`，以精确 interaction ID 提交候选 |
 | `WAITING_CHILD` | 有子流程步骤尚未终态 | child 是唯一交互目标，父任务等待其状态变化 |
 | `SUSPENDED` | `suspend()` | 显式暂停，不能直接推进 |
 | `BLOCKED` | 无其他可归类状态 | 依赖或恢复状态须诊断 |
@@ -431,7 +447,7 @@ ID、相同指纹属于幂等重放，直接返回当前快照，不再次合并
 
 直接任务和 `WORKFLOW_RUN` 的汇总由步骤状态计算；`CONVERGENCE_SUPERVISOR` 没有步骤，
 它的状态由 `workflow_loop` 直接决定。汇总会优先保留失败和实际在途执行，并区分
-`EVALUATING`、外部等待、人工 Review、确认、输入、Router 和 child 屏障。终态上的
+`EVALUATING`、外部等待、人工 Review、确认、输入、Dispatch 和 child 屏障。终态上的
 `advance()` 和 `cancel()` 均不会再次运行 Handler 或 Evaluator。
 
 ### 5.2 步骤状态
@@ -469,8 +485,8 @@ ID、相同指纹属于幂等重放，直接返回当前快照，不再次合并
   模型必须通过当前唯一 Tool 显式返回 `skip`，`WorkflowEngine` 再次核验定义后把
   步骤提交为 `SKIPPED`。零 Tool Call 永远是协议错误；默认会在 Handler 执行前进行
   最多两次修复调用，第三次协议尝试仍失败才进入 `FAILED`。
-  `StepAgentMode.DISABLED`、`ROUTER` 与 `SUBWORKFLOW` 都不允许开启 `allow_skip`，
-  确定性条件分支应使用 Router 或独立节点。
+  `StepAgentMode.DISABLED`、`DISPATCH` 与 `SUBWORKFLOW` 都不允许开启 `allow_skip`，
+  确定性条件分支应使用 Rule-only Dispatch 或独立节点。
 - 下游会把 `SKIPPED` 和 `COMPLETED` 都视为依赖已满足。模型请求同时包含
   `dependency_outputs` 与 `dependency_statuses`，因此汇总步骤能明确区分“已执行但
   输出为空”和“没有执行”，不需要从空对象猜测状态。
@@ -537,8 +553,8 @@ Convergence 与 Confirmation 同时存在时固定“先评价，接受后再确
 `workflow_feedback`，但 Supervisor 自己仍保留完整反馈供下一次评价和审计。
 
 如果节点使用 `StepAgentMode.DISABLED`，则跳过 WorkflowAgent 准备阶段，直接执行
-固定 Handler。Router 和 Subworkflow 分别使用 `WAITING_SELECTION` 和
-`WAITING_CHILD`；它们也可以在各自 `WorkflowStep` 上配置 Node Convergence，但 Router
+固定 Handler。Dispatch 和 Subworkflow 分别使用 `WAITING_SELECTION` 和
+`WAITING_CHILD`；它们也可以在各自 `WorkflowStep` 上配置 Node Convergence，但 Dispatch
 的最终选择在同一个 Node iteration 中保持冻结，Subworkflow 的每轮 child 都单独保留。
 交互字段对应关系另见 [3.3 交互屏障](#33-交互屏障)。
 
@@ -586,7 +602,7 @@ Convergence 与 Confirmation 同时存在时固定“先评价，接受后再确
 
 1. 以 `task_id + owner_id` 读取任务；终态直接返回，暂停任务抛 `WorkflowStateError`；
 2. 用任务保存的精确定义版本取得 DAG；缺失版本直接报告配置错误，不改写任务快照；
-3. 精确消费 Input、Review、Confirmation 或 Router 交互；旧 Candidate revision 和不同
+3. 精确消费 Input、Review、Confirmation 或 Dispatch 交互；旧 Candidate revision 和不同
    回答指纹会被拒绝；
 4. 如果任务是 `CONVERGENCE_SUPERVISOR`，预留根/局部 iteration，原子创建本轮
    `WORKFLOW_RUN`；否则在最多 `max_waves=32` 个波次中找出处于 `PENDING`、本次未尝试且依赖已

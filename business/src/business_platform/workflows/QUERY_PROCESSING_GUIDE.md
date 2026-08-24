@@ -285,7 +285,7 @@ flowchart LR
     A --> I["内部报告"]
 ~~~
 
-当前保障检视没有 Router 或子工作流，但收集与报告步骤仍使用各自唯一绑定的 LLM Tool；
+当前保障检视没有 Dispatch 或子工作流，但收集与报告步骤仍使用各自唯一绑定的 LLM Tool；
 六维 Handler 则调用确定性 calculator。通用引擎仍负责步骤准备、Tool 参数校验、并行
 波次和持久化。排查时应同时查看 `workflow.py`、`calculator.py`、WorkflowAgent 日志和
 根任务 `memory_context`，不能把整个流程误认为纯 Python 渲染。
@@ -349,7 +349,7 @@ Handler。
 | --- | --- |
 | 补充输入 | input_patch |
 | 批准 / 拒绝 | approved |
-| 选择 Router 候选 | selected_candidate_id |
+| 选择 Dispatch 候选 | selected_candidate_id |
 
 不要用问题文本或列表下标猜 interaction_id。通用任务树中，交互可能属于 child task；返回值里的 task_id
 才是应提交回答的真实目标。
@@ -518,5 +518,5 @@ Handler。对于有外部副作用的 Skill，引擎会记录外部效果账本�
 其中 test_missing_fact_waits_then_profile_update_resumes_same_task() 最适合跟读：
 它覆盖“缺少负债信息 → 任务等待 → 更新客户档案 → 继续同一 task_id → 任务完成”的完整闭环。
 
-若要深入定义注册、子工作流、Router、SQL 审计和外部效果账本，请继续阅读
+若要深入定义注册、子工作流、Dispatch、SQL 审计和外部效果账本，请继续阅读
 [TECHNICAL_GUIDE.md](TECHNICAL_GUIDE.md)。本文的目标是让你从一次输入开始，快速找到下一段真实执行代码。

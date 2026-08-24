@@ -31,7 +31,11 @@ from langchain_core.messages import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from business_platform.observability.json_logging import exception_diagnostic, json_log
+from business_platform.observability.json_logging import (
+    exception_diagnostic,
+    json_log,
+    model_response_diagnostic,
+)
 from business_platform.services.catalog import (
     ServiceCapabilityBinding,
     ServiceCapabilityModelSchemaContext,
@@ -1653,7 +1657,18 @@ class ServiceAgent:
                 )
             )
 
-        async def invoke_model() -> AIMessage:
+        async def invoke_model(round_number: int) -> AIMessage:
+            """调用当前绑定模型，并在任何协议校验前记录完整原始返回。
+
+            `ServiceAgent` 后面还会检查返回类型、Tool Call 数量、Tool 名、公共外壳和完整
+            Capability `input_model`。日志必须放在这些检查之前，否则类型错误或损坏 Tool
+            JSON 只会出现在分散的拒绝事件中，无法统一回答“这一轮模型实际返回了什么”。
+            `round_number` 由外层有界循环显式传入，避免闭包读取变化中的轮次状态。
+
+            本日志只读取 `result`，不会把返回提升为可信 Tool Call，也不会改变现有
+            `service_agent_tool_selection`、协议修复、Handler 或副作用边界。
+            """
+
             try:
                 async with asyncio.timeout(self._definition.agent.timeout_seconds):
                     result = await bound_model.ainvoke(messages)
@@ -1697,6 +1712,27 @@ class ServiceAgent:
                     )
                 )
                 raise
+            # `ainvoke()` 已经正常结束，此时无论返回的是标准 `AIMessage` 还是宿主的异常
+            # 类型对象，都先完整记录。后面的类型校验仍是唯一可信边界；记录日志不表示
+            # Tool 已被接受，更不表示 Capability 已经执行。
+            logger.info(
+                json_log(
+                    "service_agent_model_response_received",
+                    service_agent={
+                        "agent_type": type(self).__name__,
+                        "service_id": self._definition.service_id,
+                        "service_version": self._definition.version,
+                        "configured_model_name": self._definition.agent.model_name,
+                        "runtime_model_type": type(self._model).__name__,
+                        "bound_model_type": type(bound_model).__name__,
+                        "prompt_version": self._definition.agent.prompt_version,
+                    },
+                    request_id=request.request_id,
+                    round=round_number,
+                    execution_started=request_has_prior_execution,
+                    model_response=model_response_diagnostic(result),
+                )
+            )
             if not isinstance(result, AIMessage):
                 logger.error(
                     json_log(
@@ -1723,7 +1759,7 @@ class ServiceAgent:
 
         for round_number in range(1, self._definition.agent.max_model_rounds + 1):
             try:
-                ai_message = await invoke_model()
+                ai_message = await invoke_model(round_number)
             except TimeoutError:
                 return self._protocol_failure(
                     usage=total_usage(),

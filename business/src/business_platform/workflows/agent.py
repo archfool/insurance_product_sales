@@ -34,7 +34,10 @@ from langchain_core.messages import (
 )
 from pydantic import ValidationError as PydanticValidationError
 
-from business_platform.observability.json_logging import json_log
+from business_platform.observability.json_logging import (
+    json_log,
+    model_response_diagnostic,
+)
 from business_platform.workflows.errors import (
     WorkflowAgentPreparationTimeoutError,
     WorkflowAgentProtocolError,
@@ -45,11 +48,11 @@ from business_platform.workflows.evaluation import (
 )
 from business_platform.workflows.memory import TaskMemoryContext
 from business_platform.workflows.models import (
+    DispatchCandidate,
+    DispatchLlmDecision,
     ExecutionUsage,
     InputRequest,
     IterationFeedback,
-    RouterAgentDecision,
-    RouterSuggestion,
     SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
@@ -65,16 +68,17 @@ from business_platform.workflows.models import (
     WorkflowAgentMessage,
     WorkflowStep,
 )
-from business_platform.workflows.registry import RouterRuleRegistry, SkillRegistry
+from business_platform.workflows.registry import DispatchRuleRegistry, SkillRegistry
 
 logger = logging.getLogger(__name__)
 
-# 普通响应日志只保留有限前缀，既能识别 Provider 返回了普通文本还是结构块，又不会让每次
-# 成功调用都复制整段正文。`AIMessage.invalid_tool_calls` 是例外：专用 WARNING 按用户要求
-# 完整保存坏 JSON 和模型现场。该限制与例外都只影响日志，不修改持久化消息和模型响应。
+# `workflow_agent_llm_response` 已按用户确认记录完整原始模型返回。下面的长度和数量上限只
+# 用于同一事件中的“快速查询摘要”：日志平台可以直接按 Tool 名、block 类型和正文前缀筛选，
+# 需要复盘时再读取完整 `model_response`。摘要上限不再代表原始返回被截断，也不影响持久化
+# 消息、模型响应、Tool 校验或 Handler。
 _LOG_TEXT_PREFIX_LIMIT = 320
-# Provider 偶尔会在一次异常响应中返回大量内容块或 Tool Call；数量也必须封顶，否则即使
-# 每段文本被截断，单条日志仍可能失控。
+# Provider 偶尔会在一次响应中返回大量内容块或 Tool Call；摘要集合继续封顶，避免快速查询
+# 字段本身重复完整 `model_response` 的大段内容。
 _LOG_COLLECTION_LIMIT = 12
 # `WorkflowAgentMessage` 只持久化 Workflow 向模型提交的请求和模型返回的结构化决定，
 # 不再复制 Handler 输出。回放时合成的 `ToolMessage` 使用这个最小确认结果，作用是闭合
@@ -151,10 +155,10 @@ class _WorkflowAgentInvocationError(RuntimeError):
 
 
 class WorkflowToolScope:
-    """一个 ``TaskDefinition`` 唯一可见的 Skill 与 Router Rule 集合。
+    """一个 ``TaskDefinition`` 唯一可见的 Skill 与 Dispatch Rule 集合。
 
     该类是 Agent 的能力边界，而非方便访问的全局缓存。它只保存当前注册项携带的
-    ``SkillRegistry`` 与 ``RouterRuleRegistry``；``WorkflowEngine`` 每次推进任务时按
+    ``SkillRegistry`` 与 ``DispatchRuleRegistry``；``WorkflowEngine`` 每次推进任务时按
     ``(task_name, definition_version)`` 选择对应 scope。没有这一层时，多个工作流会在
     共享注册表中互相解析 Handler，无法满足父子工作流的能力隔离要求。
     """
@@ -164,11 +168,11 @@ class WorkflowToolScope:
         *,
         definition: TaskDefinition,
         skills: SkillRegistry,
-        routers: RouterRuleRegistry,
+        dispatches: DispatchRuleRegistry,
     ) -> None:
         self._definition = definition
         self._skills = skills
-        self._routers = routers
+        self._dispatches = dispatches
 
     @property
     def definition_key(self) -> tuple[str, str, str]:
@@ -177,10 +181,10 @@ class WorkflowToolScope:
         return self._definition.key
 
     @property
-    def routers(self) -> RouterRuleRegistry:
-        """返回仅供当前工作流 Router 使用的 Rule 注册表。"""
+    def dispatches(self) -> DispatchRuleRegistry:
+        """返回仅供当前工作流 Dispatch 使用的 Rule 注册表。"""
 
-        return self._routers
+        return self._dispatches
 
     def get_skill(self, name: str, version: str) -> tuple[SkillDefinition, Any]:
         """在本工作流局部范围内解析一个精确版本的 Skill。"""
@@ -228,10 +232,10 @@ class WorkflowAgent:
         return self._definition.key
 
     @property
-    def routers(self) -> RouterRuleRegistry:
-        """暴露当前工作流局部的 Router Rule；Engine 不会访问其它 Agent 的 Rule。"""
+    def dispatches(self) -> DispatchRuleRegistry:
+        """暴露当前工作流局部的 Dispatch Rule；Engine 不访问其它 Agent 的 Rule。"""
 
-        return self._scope.routers
+        return self._scope.dispatches
 
     def skill_definition(self, name: str, version: str) -> SkillDefinition:
         """仅从当前 Workflow 的 Tool scope 取得 Skill 声明。"""
@@ -671,6 +675,20 @@ class WorkflowAgent:
                     "completed protocol attempt(s)",
                     usage=state.usage,
                 ) from exc
+            # 模型已经返回，但返回类型和 Tool 协议尚未校验。必须在
+            # `execution_usage_from_ai_message()` 和 `_decision_from_response()` 之前记录，
+            # 否则非标准返回对象或损坏 Tool Call 可能在后续处理中抛错，原始返回又一次
+            # 丢失。`_log_model_response()` 只做只读投影，不授予 Tool 任何执行资格。
+            self._log_model_response(
+                model=bound_model,
+                response=response,
+                model_messages=attempt_messages,
+                task=context.task,
+                step=step,
+                tool_choice=tool_name,
+                protocol_attempt=protocol_attempt,
+                execution_id=context.execution_id,
+            )
             usages.append(execution_usage_from_ai_message(response))
             state.usage = sum_execution_usages(usages)
             try:
@@ -679,16 +697,6 @@ class WorkflowAgent:
                         "workflow agent model must return AIMessage, got "
                         f"{type(response).__name__}"
                     )
-                self._log_model_response(
-                    model=bound_model,
-                    response=response,
-                    model_messages=attempt_messages,
-                    task=context.task,
-                    step=step,
-                    tool_choice=tool_name,
-                    protocol_attempt=protocol_attempt,
-                    execution_id=context.execution_id,
-                )
                 decision = self._decision_from_response(
                     response=response,
                     step=step,
@@ -899,7 +907,7 @@ class WorkflowAgent:
         self,
         *,
         model: Any,
-        response: AIMessage,
+        response: Any,
         model_messages: list[BaseMessage],
         task: TaskInstance,
         step: WorkflowStep,
@@ -907,15 +915,19 @@ class WorkflowAgent:
         protocol_attempt: int,
         execution_id: str | None,
     ) -> None:
-        """记录可关联的模型响应协议摘要，并完整保存损坏 Tool JSON 的现场。
+        """记录每次 LLM 完整原始返回，并附带便于查询的协议摘要。
 
-        日志位于模型返回和业务参数校验之间，所以零 Tool Call、`invalid_tool_calls` 或
-        Pydantic 拒绝也能留下 Provider 诊断。规范化 Tool Call、Provider 原始 Tool
-        Call、`content` 与 `content_blocks` 在普通 INFO 日志中继续使用摘要。若存在
-        `AIMessage.invalid_tool_calls`，则额外写一条 WARNING 日志，完整记录本轮模型输入、
-        完整 `AIMessage`、实际绑定的 Tool Schema、LangChain 原始错误和“损坏的原始
-        JSON”。这条诊断日志只帮助开发者恢复故障现场；坏参数仍不会成为可信 Tool Call，
-        也不会被交给 Handler。
+        日志位于 `ainvoke()` 返回和业务参数校验之间，所以非 `AIMessage`、零 Tool Call、
+        `invalid_tool_calls` 或 Pydantic 拒绝都能留下 Provider 原始返回。`model_response`
+        使用 `model_response_diagnostic()` 完整保存返回对象；规范化 Tool Call、Provider
+        原始 Tool Call、`content` 与 `content_blocks` 继续提供有限摘要，方便日志平台按
+        常用字段筛选，不需要先展开整份返回。
+
+        若存在 `AIMessage.invalid_tool_calls`，仍额外写一条 WARNING 日志，完整记录本轮
+        模型输入、实际绑定的 Tool Schema、LangChain 原始错误和“损坏的原始 JSON”。普通
+        返回日志与失败诊断用途不同：前者证明模型返回了什么，后者说明系统为什么拒绝以及
+        当时使用什么合同。两者都只帮助诊断；坏参数不会成为可信 Tool Call，也不会被交给
+        Handler。
 
         `step.skill` 表示版本化 DAG 声明的 Skill；`bound_tool_function_names` 则直接读取
         本次 `bound_model.kwargs` 中实际交给 Provider 的 Tool schema，两者同时记录才能
@@ -924,18 +936,28 @@ class WorkflowAgent:
         到 `WorkflowAgentDefinition.model_name`。
         """
 
+        # 只有标准 `AIMessage` 才读取 LangChain 的协议字段。其它返回类型本来就会在后续
+        # 校验中被拒绝；此处直接使用空摘要并依靠完整 `model_response` 保存对象，避免
+        # 第三方对象的动态属性访问异常反过来吞掉最重要的返回日志。
+        is_ai_message = isinstance(response, AIMessage)
+        response_metadata_value = (
+            response.response_metadata if is_ai_message else None
+        )
         response_metadata = (
-            response.response_metadata
-            if isinstance(response.response_metadata, Mapping)
+            response_metadata_value
+            if isinstance(response_metadata_value, Mapping)
             else {}
         )
+        additional_kwargs_value = response.additional_kwargs if is_ai_message else None
         additional_kwargs = (
-            response.additional_kwargs
-            if isinstance(response.additional_kwargs, Mapping)
+            additional_kwargs_value
+            if isinstance(additional_kwargs_value, Mapping)
             else {}
         )
-        tool_calls = tuple(getattr(response, "tool_calls", ()) or ())
-        invalid_tool_calls = tuple(getattr(response, "invalid_tool_calls", ()) or ())
+        tool_calls = tuple(response.tool_calls or ()) if is_ai_message else ()
+        invalid_tool_calls = (
+            tuple(response.invalid_tool_calls or ()) if is_ai_message else ()
+        )
         raw_tool_calls = additional_kwargs.get("tool_calls", ())
         raw_tool_call_items = (
             tuple(raw_tool_calls)
@@ -949,7 +971,7 @@ class WorkflowAgent:
             additional_kwargs.get("finish_reason"),
         )
         response_id = (
-            getattr(response, "id", None)
+            (response.id if is_ai_message else None)
             or response_metadata.get("id")
             or additional_kwargs.get("id")
         )
@@ -990,8 +1012,13 @@ class WorkflowAgent:
                     raw_tool_call_items,
                     _raw_tool_call_log_summary,
                 ),
-                content=_content_log_summary(response.content),
+                content=_content_log_summary(
+                    response.content if is_ai_message else None
+                ),
                 content_blocks=_response_content_blocks_log_summary(response),
+                # 完整原始返回是本次新增的权威诊断字段，不受上面的摘要长度和数量上限影响。
+                # 它只表示 Provider 调用已经返回，不能表示 Tool 协议校验或 Handler 执行成功。
+                model_response=model_response_diagnostic(response),
             )
         )
         if invalid_tool_calls:
@@ -1130,36 +1157,78 @@ class WorkflowAgent:
             )
         )
 
-    async def prepare_router(
+    async def prepare_dispatch(
         self,
         *,
         task: TaskInstance,
         business_input_data: dict[str, Any],
         memory_context: TaskMemoryContext | None,
         step: WorkflowStep,
+        allowed_candidates: tuple[DispatchCandidate, ...],
+        rule_recommended_candidate_id: str | None,
+        rule_reason: str,
         dependency_outputs: dict[str, dict[str, Any]],
-    ) -> tuple[RouterSuggestion, RouterAgentDecision, tuple[WorkflowAgentMessage, ...]]:
-        """让当前 Workflow 的 LLM 在 Router 声明的候选内提出一项建议。
+    ) -> tuple[DispatchLlmDecision, tuple[WorkflowAgentMessage, ...]]:
+        """让 LLM 在 Rule 已允许的 Dispatch 候选中选出一个目标。
 
-        这里绑定的是单个 Router Tool，而不是候选 Skill 的 Handler。候选只作为 Tool
-        参数的枚举值出现，随后仍交给 ``RouterCoordinator`` 执行 Python Rule、确认策略
-        和最终投影。没有这一步时 Router 只能依赖宿主另行提供建议，无法满足每个节点由
-        Workflow 自己的 LLM 做业务语义判断的要求。
+        该方法只允许用于 ``selector=LLM`` 或 ``selector=RULE_AND_LLM``。Rule 由
+        ``DispatchCoordinator.evaluate_rule()`` 先执行，本方法接收的
+        ``allowed_candidates`` 已经是硬性合法集合，并直接写进唯一 Tool 的 enum。Rule
+        推荐和理由会作为受信任上下文提供给模型，但模型仍必须通过 Tool Call 独立返回
+        ``candidate_id``；普通文本没有执行资格。
+
+        如果这里重新使用 Definition 的完整候选，LLM 就能看到甚至推荐 Rule 已禁止的
+        目标；如果把 Rule 和模型调用合并进 Agent，Rule-only Dispatch 又会被迫创建模型
+        请求。因此本方法只负责 LLM 阶段，最终共识、冲突和人工确认仍由
+        ``DispatchCoordinator.resolve()`` 处理。
         """
 
-        assert step.router is not None
+        assert step.dispatch is not None
+        if not step.dispatch.selector.uses_llm:
+            raise WorkflowAgentProtocolError(
+                f"dispatch step {step.id} uses selector "
+                f"{step.dispatch.selector.value} and must not call the LLM"
+            )
+        declared_ids = {candidate.id for candidate in step.dispatch.candidates}
+        allowed_ids = [candidate.id for candidate in allowed_candidates]
+        if not allowed_ids:
+            raise WorkflowAgentProtocolError(
+                f"dispatch step {step.id} has no allowed candidates"
+            )
+        if len(allowed_ids) != len(set(allowed_ids)):
+            raise WorkflowAgentProtocolError(
+                f"dispatch step {step.id} has duplicate allowed candidates"
+            )
+        if set(allowed_ids) - declared_ids:
+            raise WorkflowAgentProtocolError(
+                f"dispatch step {step.id} received undeclared allowed candidates"
+            )
+        if (
+            rule_recommended_candidate_id is not None
+            and rule_recommended_candidate_id not in set(allowed_ids)
+        ):
+            raise WorkflowAgentProtocolError(
+                f"dispatch step {step.id} received a disallowed Rule recommendation"
+            )
         iteration_feedback = self._iteration_feedback_for_step(task, step)
-        tool_name = self._control_tool_name("route", step.id)
-        candidates = step.router.candidates
+        tool_name = self._control_tool_name("dispatch", step.id)
         request_payload = {
-            "instruction": "请调用唯一可用 Tool，在声明候选中提出当前 Router 的建议。",
+            "instruction": "请调用唯一可用 Tool，从当前合法候选中选择一个目标。",
             "active_step": {
                 "id": step.id,
                 "description": step.description,
-                "allow_skip": step.allow_skip,
+                "selector": step.dispatch.selector.value,
+                "selector_prompt": step.dispatch.selector_prompt,
                 "candidates": [
-                    candidate.model_dump(mode="json") for candidate in candidates
+                    candidate.model_dump(mode="json")
+                    for candidate in allowed_candidates
                 ],
+                # Rule 推荐只是模型判断时可参考的确定性信号，不会被写进 Tool 参数，也
+                # 不会自动成为最终选择。双方发生冲突时由 Coordinator 标记歧义。
+                "rule_recommendation": {
+                    "candidate_id": rule_recommended_candidate_id,
+                    "reason": rule_reason,
+                },
             },
             "task": {
                 "name": task.task_name,
@@ -1172,9 +1241,9 @@ class WorkflowAgent:
                     dependency: task.steps[dependency].status.value
                     for dependency in step.depends_on
                 },
-                # 新的 WORKFLOW_RUN 没有上一轮的 RouterDecision，但必须看见外层
+                # 新的 WORKFLOW_RUN 没有上一轮的 DispatchDecision，但必须看见外层
                 # Workflow Convergence 的修改意见，才能在新的完整 Run 中重新选择。
-                # Node Convergence 的 RouterDecision 一旦冻结便不会再次调用本方法，
+                # Node Convergence 的 DispatchDecision 一旦冻结便不会再次调用本方法，
                 # 因而这里不会破坏“同一 Node Loop 内不重新选路”的既定规则。
                 "iteration_feedback": (
                     iteration_feedback.model_dump(mode="json")
@@ -1184,7 +1253,7 @@ class WorkflowAgent:
             },
         }
         if self._definition.agent.include_memory_context:
-            # Router 的模型可见性与普通 Skill 使用同一 WorkflowAgent 开关。未绑定主体时
+            # Dispatch 的模型可见性与普通 Skill 使用同一 WorkflowAgent 开关。未绑定主体时
             # 显式发送 None，使 Prompt 能区分“当前无任务记忆”和“字段被协议遗漏”。
             request_payload["task"]["memory_context"] = (
                 memory_context.model_dump(mode="json")
@@ -1198,13 +1267,15 @@ class WorkflowAgent:
                 "type": "function",
                 "function": {
                     "name": tool_name,
-                    "description": "在当前 Router 的声明候选中给出一项建议。",
+                    "description": "从当前 Dispatch 的合法候选中选择一个目标。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "candidate_id": {
                                 "type": "string",
-                                "enum": [candidate.id for candidate in candidates],
+                                "enum": [
+                                    candidate.id for candidate in allowed_candidates
+                                ],
                             },
                             "decision_reason": {
                                 "type": "string",
@@ -1217,24 +1288,15 @@ class WorkflowAgent:
                 },
             },
             request_payload=request_payload,
-            response_parser=lambda response: self._router_decision_from_response(
+            response_parser=lambda response: self._dispatch_decision_from_response(
                 response=response,
                 expected_tool_name=tool_name,
-                candidates=candidates,
+                candidates=allowed_candidates,
             ),
         )
         request_message, response, decision, usage = control_result
         response_message = self._response_message(task, step, response, usage=usage)
-        return (
-            RouterSuggestion(
-                candidate_id=decision.candidate_id,
-                reason=decision.decision_reason,
-                model_name=decision.model_name,
-                prompt_version=decision.prompt_version,
-            ),
-            decision,
-            (request_message, response_message),
-        )
+        return decision, (request_message, response_message)
 
     async def prepare_subworkflow(
         self,
@@ -1363,7 +1425,7 @@ class WorkflowAgent:
         task: TaskInstance,
         step: WorkflowStep,
     ) -> IterationFeedback | None:
-        """为 Router/Subworkflow 选择当前最贴近 Producer 的改进意见。
+        """为 Dispatch/Subworkflow 选择当前最贴近 Producer 的改进意见。
 
         Node Loop 已经收到自己的评价，且它的 ``ConvergencePolicy`` 开启
         ``pass_feedback_to_producer`` 时，``LoopExecution.latest_feedback`` 比外层
@@ -1371,10 +1433,10 @@ class WorkflowAgent:
         继续使用 ``WORKFLOW_RUN.workflow_feedback``；该字段已经由外层 Workflow
         Convergence 的开关过滤，所以这种回退不会绕过任何一层策略。
 
-        Router 选中 Skill/Subworkflow 后会生成一个临时 ``WorkflowStep`` 投影，该投影只
-        描述实际执行目标，不携带原 Router 的 ``convergence``。因此这里必须按稳定
+        Dispatch 选中 Skill/Subworkflow 后会生成一个临时 ``WorkflowStep`` 投影，该投影
+        仍使用原节点 ID。这里必须按稳定
         ``step.id`` 回到 ``TaskDefinition.steps`` 读取真实策略；若直接查看入参 step，
-        Router Node 第二轮会错误地把局部反馈当成没有配置开关而继续发送。
+        Dispatch Node 第二轮会错误地把局部反馈当成没有配置开关而继续发送。
 
         返回对象只用于构造模型请求，不会由 Agent 写回任务快照。类型保持为内部只读
         Model，避免为这段小型选择逻辑再增加一条新的公开协议。
@@ -1439,7 +1501,7 @@ class WorkflowAgent:
         请求与模型决定，步骤结果由 `StepExecution.output` 和 `TaskInstance.output_data`
         管理。但 OpenAI 兼容协议不允许 `AIMessage(tool_calls=...)` 后直接出现下一条
         `HumanMessage`，所以本方法必须在发送给 Provider 前为每个 Tool Call 合成匹配的
-        `ToolMessage`。普通 Skill、Router 和 Subworkflow 都从这里恢复历史；如果缺少
+        `ToolMessage`。普通 Skill、Dispatch 和 Subworkflow 都从这里恢复历史；如果缺少
         这层统一闭合，它们在执行第二个 LLM 节点时都会因悬空 Tool Call 收到 HTTP 400。
 
         `max_history_messages` 继续限制持久化的逻辑消息数量。合成消息不参与裁剪，否则
@@ -1606,7 +1668,7 @@ class WorkflowAgent:
         request_payload: dict[str, Any],
         response_parser: Callable[[AIMessage], Any],
     ) -> tuple[WorkflowAgentMessage, AIMessage, Any, ExecutionUsage]:
-        """有界调用 Router 或 SUBWORKFLOW 的单一控制 Tool。
+        """有界调用使用 LLM 的 Dispatch 或 SUBWORKFLOW 单一控制 Tool。
 
         结构节点没有可直接暴露的 Python Handler，仍需要通过同一模型、系统提示和有限
         历史做语义判断。本辅助方法确保它们与 SKILL 节点一样只看到当前任务自己的
@@ -1637,9 +1699,9 @@ class WorkflowAgent:
         tool_name = function.get("name")
         if not isinstance(tool_name, str) or not tool_name:
             raise ValueError("workflow control tool schema requires function name")
-        # Router 与 SUBWORKFLOW 同样属于 REQUIRED LLM 节点。它们虽然不调用普通 Skill
-        # Handler，也必须强制选择当前唯一控制 Tool；否则模型可能返回普通文本，Engine
-        # 将失去结构化 Router 建议或 child handoff。Provider 参数只是第一层约束，
+        # 使用 LLM 的 Dispatch 与 SUBWORKFLOW 虽然不调用普通 Skill Handler，也必须
+        # 强制选择当前唯一控制 Tool；否则模型可能返回普通文本，Engine 将失去结构化
+        # Dispatch 决定或 child handoff。Rule-only Dispatch 不进入本方法。Provider 参数只是第一层约束，
         # `_single_tool_call()` 仍会在服务端复核数量、无效调用和名称。
         bound_model = self._model.bind_tools(
             [tool_schema],
@@ -1663,6 +1725,18 @@ class WorkflowAgent:
                     "more completed protocol attempt(s)",
                     usage=sum_execution_usages(usages),
                 ) from exc
+            # Dispatch 和 SUBWORKFLOW 使用独立的控制 Tool 协议，但模型返回日志必须与普通
+            # Skill 节点保持同一边界：在返回类型、唯一 Tool Call 和领域字段校验前完整记录。
+            self._log_model_response(
+                model=bound_model,
+                response=response,
+                model_messages=attempt_messages,
+                task=task,
+                step=step,
+                tool_choice=tool_name,
+                protocol_attempt=protocol_attempt,
+                execution_id=task.steps[step.id].execution_id,
+            )
             usages.append(execution_usage_from_ai_message(response))
             try:
                 if not isinstance(response, AIMessage):
@@ -1670,16 +1744,6 @@ class WorkflowAgent:
                         "workflow agent model must return AIMessage, got "
                         f"{type(response).__name__}"
                     )
-                self._log_model_response(
-                    model=bound_model,
-                    response=response,
-                    model_messages=attempt_messages,
-                    task=task,
-                    step=step,
-                    tool_choice=tool_name,
-                    protocol_attempt=protocol_attempt,
-                    execution_id=task.steps[step.id].execution_id,
-                )
                 parsed = response_parser(response)
             except WorkflowAgentProtocolError as exc:
                 invalid_tool_calls = tuple(
@@ -1775,51 +1839,52 @@ class WorkflowAgent:
             )
         return tool_call
 
-    def _router_decision_from_response(
+    def _dispatch_decision_from_response(
         self,
         *,
         response: AIMessage,
         expected_tool_name: str,
-        candidates: tuple[Any, ...],
-    ) -> RouterAgentDecision:
-        """把 Router Tool Call 转成只包含白名单候选的内部决定。
+        candidates: tuple[DispatchCandidate, ...],
+    ) -> DispatchLlmDecision:
+        """把 Dispatch Tool Call 转成只包含当前合法候选的内部决定。
 
         Provider 的 enum 只是生成提示，不是授权边界。本方法再次检查字段集合和候选
         ID，并拒绝旧的 ``reason`` 字段；模型必须使用不易与业务对象嵌套字段混淆的
         ``decision_reason``。错误会交回 ``_invoke_control_tool()`` 做有限次修正，
-        Router Rule 和任何状态迁移都尚未开始。
+        Dispatch 状态迁移此时尚未开始。Rule 已在模型调用前执行，但它只生成只读的
+        ``DispatchRuleEvaluation``，不会因为模型返回无效参数而提前派发目标。
         """
 
         tool_call = self._single_tool_call(response, expected_tool_name)
         arguments = tool_call.get("args", {})
         if not isinstance(arguments, dict):
             raise WorkflowAgentProtocolError(
-                "workflow router tool arguments must be an object"
+                "workflow dispatch tool arguments must be an object"
             )
         allowed_fields = {"candidate_id", "decision_reason"}
         unexpected_fields = set(arguments) - allowed_fields
         if unexpected_fields:
             raise WorkflowAgentProtocolError(
-                "workflow router tool contains unsupported fields "
+                "workflow dispatch tool contains unsupported fields "
                 f"{sorted(unexpected_fields)}; allowed fields are "
                 f"{sorted(allowed_fields)}"
             )
         candidate_id = arguments.get("candidate_id")
         if not isinstance(candidate_id, str) or not candidate_id:
             raise WorkflowAgentProtocolError(
-                "workflow router tool requires a non-empty candidate_id"
+                "workflow dispatch tool requires a non-empty candidate_id"
             )
         if candidate_id not in {candidate.id for candidate in candidates}:
             raise WorkflowAgentProtocolError(
-                "workflow router tool selected an undeclared candidate"
+                "workflow dispatch tool selected a disallowed candidate"
             )
         decision_reason = arguments.get("decision_reason")
         if not isinstance(decision_reason, str) or not decision_reason.strip():
             raise WorkflowAgentProtocolError(
-                "workflow router tool requires a non-empty decision_reason"
+                "workflow dispatch tool requires a non-empty decision_reason"
             )
         try:
-            return RouterAgentDecision(
+            return DispatchLlmDecision(
                 candidate_id=candidate_id,
                 decision_reason=decision_reason,
                 model_name=self._definition.agent.model_name,
@@ -1828,7 +1893,7 @@ class WorkflowAgent:
         except PydanticValidationError as exc:
             raise WorkflowAgentProtocolError(
                 _pydantic_protocol_error(
-                    contract_name="RouterAgentDecision",
+                    contract_name="DispatchLlmDecision",
                     error=exc,
                     allowed_fields=allowed_fields,
                     path_prefix=(),
@@ -2255,7 +2320,7 @@ class WorkflowAgentRegistry:
     """按 ``TaskDefinition`` 精确键保存独立 ``WorkflowAgent`` 的进程内目录。
 
     ``DefinitionRegistry`` 管理 DAG 的版本解析；本类管理同一版本对应的 LLM、局部 Tool
-    scope 和 Router Rule。二者必须一同由 ``WorkflowCatalog`` 创建：只有定义存在而没有
+    scope 和 Dispatch Rule。二者必须一同由 ``WorkflowCatalog`` 创建：只有定义存在而没有
     Agent 时，任务无法进行 LLM 预处理；只有 Agent 而没有定义时，也没有合法步骤可以
     执行。
     """

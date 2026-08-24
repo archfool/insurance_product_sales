@@ -21,7 +21,16 @@ Agent Prompt、参数校验、失败修正、Tool 结果、Interaction 续接或
   长期规范。
 - [`product/`](product/)：产品形态、业务需求和用户体验说明。
 - [`architecture/`](architecture/)：架构设计、技术模块和实现分析。
+- [`teaching-materials/`](teaching-materials/)：面向新手开发者和非技术业务人员的学习资料与
+  流程图。
 - [`work-progress/`](work-progress/)：开发进度、修复记录和工作交接文档。
+
+推荐的新手入口：
+
+- [`business_platform` 架构导读](architecture/BUSINESS_PLATFORM_ARCHITECTURE_FOR_BEGINNERS.md)：
+  从产品异常场景理解服务、工作流、主体记忆、持久化和模型可靠性边界；
+- [保险方案推荐业务逻辑学习流程图](teaching-materials/INSURANCE_PLAN_RECOMMENDATION_BUSINESS_FLOW.md)：
+  面向业务、产品和运营人员解释五个阶段、三次审核和异常处理口径。
 
 新增文档时应按长期用途归类。只有以开发过程、执行状态或工作交接为主要内容的文档，
 才放入 `work-progress/`。

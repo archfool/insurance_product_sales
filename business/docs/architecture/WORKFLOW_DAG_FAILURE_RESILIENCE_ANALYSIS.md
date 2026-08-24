@@ -150,7 +150,7 @@ advance / suspend / resume / cancel
 同时明确说明失败任务是终态、是否新建任务由用户决定。也就是说，当前用户即使面对一个
 明显的临时 Provider 故障，也没有“重试失败节点并保留此前结果”的操作。
 
-### 阶段 C：领域工作流、Router 与子任务语义（已完成）
+### 阶段 C：领域工作流、Dispatch 与子任务语义（已完成）
 
 #### C.1 现阶段不应笼统归因于“外部 Tool 调用失败”
 
@@ -175,33 +175,34 @@ advance / suspend / resume / cancel
 - Pydantic/可信快照一致性校验失败；
 - 本地 Handler bug；
 - worker 失联、lease 过期或数据库 CAS/连接故障；
-- Router 或 subworkflow handoff 的模型调用失败。
+- 包含 LLM 的 Dispatch 或 subworkflow handoff 的模型调用失败。
 
 未来加入真正的外部写 Skill 后，effect ledger 才会成为自动重试能否放行的关键判据。
 
-#### C.2 Router 与 Subworkflow 控制节点没有完整执行保护
+#### C.2 包含 LLM 的 Dispatch 与 Subworkflow 控制节点没有完整执行保护
 
 普通 Skill 经过 `AgentStepExecutor`，有并发槽、`timeout_seconds`、execution lease 和
-heartbeat。Router 的 `prepare_router()` 与 subworkflow 的 `prepare_subworkflow()`
+heartbeat。Dispatch 的 `prepare_dispatch()` 与 subworkflow 的 `prepare_subworkflow()`
 却直接在 Engine 主循环中调用：
 
 - 不经过 `AgentStepExecutor`；
 - 没有独立节点 timeout；
 - 没有 execution lease / heartbeat；
-- Router 调用不增加 `StepExecution.attempts`；
+- Dispatch 调用不增加 `StepExecution.attempts`；
 - `_invoke_control_tool()` 只尝试一次，没有复用普通 Skill 已有的 Tool 协议修复循环。
 
-这意味着一个中后段 Router/child handoff 的模型请求可以长期挂住一次 `advance()`，
+这意味着一个中后段 Dispatch/child handoff 的模型请求可以长期挂住一次 `advance()`，
 而其失败统计、重试预算和普通 Skill 也不一致。
 
-建议把 SKILL、ROUTER 和 SUBWORKFLOW 的“模型准备阶段”统一到受控节点执行协议中；
+建议把 SKILL、包含 LLM 的 DISPATCH 和 SUBWORKFLOW 的“模型准备阶段”统一到受控节点执行协议中；
 至少先抽出共用的：
 
 ```text
 prepare timeout + protocol repair + attempt + execution_id + failure classification
 ```
 
-然后再分别进入 Skill Handler、Router resolve 或 child attach。
+然后再分别进入 Skill Handler、Dispatch resolve 或 child attach。Rule-only Dispatch 没有模型
+准备阶段，应保持纯确定性路径。
 
 #### C.3 Subworkflow 混合波次存在需要先修的状态一致性风险
 
@@ -271,9 +272,9 @@ collect 与 report 确实需要自然语言整理，可保留 LLM，并仅对 Pr
 - 已经把 collect、长度统计、写作简报确认改为直接节点，应保持；
 - 研究、写作、审阅和最终文章等纯生成节点可对 Provider 临时失败自动重试；
 - 用户拒绝 Confirmation 是业务决定，不应自动重试；
-- `choose-channel` 已有 Python Rule 且要求用户最终确认，但 Engine 仍必定先调用一次
-  LLM 建议。建议给 Router 增加 `suggestion_mode=RULE_ONLY | LLM | NONE`；该节点使用
-  `RULE_ONLY`，避免一个非必要模型调用阻断中段流程；
+- Dispatch 已支持 `selector=RULE | LLM | RULE_AND_LLM`。若 `choose-channel` 的产品语义只需
+  Python Rule 和用户最终确认，可配置 `selector=RULE`、`confirmation=ALWAYS`，避免非必要
+  模型调用；当前若保留 `RULE_AND_LLM`，则应明确这是需要 LLM 建议的产品选择；
 - archive/editorial child 的 handoff 字段已经能从结构化依赖确定取得，后续可支持
   `DIRECT` handoff mapper，由 Python 构造并继续用 child `input_model` 校验，避免为
   “复制已确认文章”再次调用 LLM。
@@ -303,7 +304,7 @@ fingerprint 没变，就复用已审计的决定，不重新让模型生成另�
 2. 技术临时失败不立即进入终态；
 3. 已完成前置节点默认不重放；
 4. 任何自动 retry 都必须同时通过异常分类和副作用安全检查；
-5. Router、Subworkflow 和普通 Skill 使用一致的 attempt/timeout 语义；
+5. 包含 LLM 的 Dispatch、Subworkflow 和普通 Skill 使用一致的 attempt/timeout 语义；
 6. 不在 HTTP/Tool 请求里长时间 sleep；退避时间持久化到任务状态；
 7. 生产恢复以 SQL Repository 为前提，内存模式只用于开发和测试。
 
@@ -466,7 +467,7 @@ manual_retry_allowed
 
 - tutorial/insurance 的 LLM 纯生成节点：最多 3 次 execution attempt；
 - 确定性 Python 节点：默认 1 次；如果抛错通常是数据契约或代码问题；
-- Router/Subworkflow 的模型准备：最多 2～3 次，并复用协议修复；
+- 包含 LLM 的 Dispatch/Subworkflow 模型准备：最多 2～3 次，并复用协议修复；
 - exponential backoff + jitter，尊重可用的 `Retry-After`；
 - `max_attempts` 表示总 execution attempt，不是“额外重试次数”。
 
@@ -577,9 +578,9 @@ Engine 严格按任务创建时的：
 ### P0-A：先修正确性和降低故障面
 
 - `engine.py`：修复混合 Skill/Subworkflow 波次的未提交 RUNNING 与悬挂 child 风险；
-- `agent.py` / `execution.py`：Router、Subworkflow 准备增加 timeout、attempt 与协议修复；
+- `agent.py` / `execution.py`：包含 LLM 的 Dispatch、Subworkflow 准备增加 timeout、attempt 与协议修复；
 - insurance `workflow.py`：六个确定性 analyze 节点改为 `DISABLED`，直接读取可信输入；
-- Router 增加无需 LLM 建议的模式，tutorial `choose-channel` 使用 Rule-only；
+- Dispatch 已提供无需 LLM 的 `selector=RULE`；是否用于 tutorial `choose-channel` 由产品语义决定；
 - catalog/runtime：保留活跃任务使用的历史定义版本；
 - `effects.py`：拒绝同一 effect name 的请求 fingerprint 漂移；
 - 为上述每项先补测试。
@@ -621,7 +622,7 @@ Engine 严格按任务创建时的：
 | `workflows/control.py` | `RETRY_WAIT/RECOVERY_REQUIRED` 汇总 |
 | `workflows/orchestration.py` | recoverable child 的父级投影 |
 | `workflows/effects.py` | fingerprint 一致性与对账前置条件 |
-| `workflows/pipeline.py` | 节点 retry policy / Router suggestion mode DSL |
+| `workflows/pipeline.py` | 节点 retry policy / Dispatch selector 与 confirmation DSL |
 | `workflows/repository.py` / `persistence.py` | attempt/due-retry 查询与原子状态事件 |
 | `persistence/migrations/versions/` | 需要扫描器或 attempt 表时新增 migration |
 | `workflows/service.py` | 固定 task domain 的 retry 操作 |
@@ -629,7 +630,7 @@ Engine 严格按任务创建时的：
 | `integrations/deerflow/tools.py` | 统一恢复结果与模型可见操作说明 |
 | `integrations/deerflow/router.py` | 保险 retry/recovery HTTP 接口 |
 | `verticals/insurance/coverage_review/workflow.py` | 确定性节点直执行、节点策略 |
-| `verticals/tutorial/workflow.py` | LLM 生成节点策略、Rule-only Router、direct handoff |
+| `verticals/tutorial/workflow.py` | LLM 生成节点策略、Dispatch selector/confirmation、direct handoff |
 | `business/tests/` | 失败、重试、并发、重启、child/effect 安全测试 |
 
 ## 11. 必须覆盖的验收测试
@@ -643,7 +644,7 @@ Engine 严格按任务创建时的：
 7. 同 effect name、不同 request fingerprint 被拒绝；
 8. recoverable child 失败时 parent 仍等待；child retry 成功后 parent 继续；
 9. 多 child 准备中一个失败，不产生悬挂 child ID，也不把未执行 Skill 保存为 RUNNING；
-10. Router/Subworkflow Provider 挂起会按 timeout 收敛，不无限占住请求；
+10. 包含 LLM 的 Dispatch/Subworkflow Provider 挂起会按 timeout 收敛，不无限占住请求；
 11. 用户拒绝确认不会被技术 retry 重新打开；
 12. 活跃任务所需 definition version 缺失时，启动审计能提前发现；
 13. Tool/API 只返回 public failure 与 diagnostic ID，不泄漏敏感 Provider 响应；
@@ -672,7 +673,7 @@ Engine 严格按任务创建时的：
 
 1. **修正结构节点执行边界和 Subworkflow 混合波次一致性；**
 2. **引入结构化失败 + `RECOVERY_REQUIRED` + 安全人工 retry；**
-3. **把 insurance 的确定性计算、tutorial 的 Rule-only Router 从不必要的 LLM 调用中
+3. **把 insurance 的确定性计算、适合 Rule-only Dispatch 的节点从不必要的 LLM 调用中
    移出；**
 4. **保留活跃任务使用的旧定义版本。**
 

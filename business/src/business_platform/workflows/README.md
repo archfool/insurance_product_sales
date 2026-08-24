@@ -14,9 +14,9 @@
 
 ## 核心概念
 
-- `TaskDefinition`：由 `SKILL`、`SUBWORKFLOW` 和受控 `ROUTER` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。配置 Workflow Convergence 时，还必须声明唯一的 `result_step_id` 与 `result_model`。
-- `WorkflowStep.agent_mode`：普通 `SKILL` 的节点级执行契约。`REQUIRED` 必须经当前 Workflow 的 LLM 返回唯一 Tool 决定；`DISABLED` 完全跳过模型并直接调用固定 Handler。Router 与 Subworkflow 当前只允许 `REQUIRED`。
-- `WorkflowAgent` / `WorkflowToolScope`：每个定义版本拥有独立 LangChain LLM、Prompt、任务消息历史和局部 Skill/Router 表；父子任务只传递显式业务输入和输出，绝不共享 Agent 消息或 Tool schema。
+- `TaskDefinition`：由 `SKILL`、`DISPATCH` 和 `SUBWORKFLOW` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。配置 Workflow Convergence 时，还必须声明唯一的 `result_step_id` 与 `result_model`。
+- `WorkflowStep.agent_mode`：只属于普通 `SKILL` 的节点级执行契约。`REQUIRED` 必须经当前 Workflow 的 LLM 返回唯一 Tool 决定；`DISABLED` 完全跳过模型并直接调用固定 Handler。`DISPATCH` 是否调用 LLM 由 `selector` 决定，`SUBWORKFLOW` 使用自己的 handoff 准备协议；两者的 `agent_mode` 都必须为 `None`。
+- `WorkflowAgent` / `WorkflowToolScope`：每个定义版本拥有独立 LangChain LLM、Prompt、任务消息历史和局部 Skill/Dispatch 表；父子任务只传递显式业务输入和输出，绝不共享 Agent 消息或 Tool schema。
 - `TaskMemoryContext` / `TaskMemoryCoordinator`：把服务启动时关联的全部
   `SubjectMemoryModuleSnapshot` 自动固化到根任务。记忆与 `input_data` 分开；child 和
   Workflow Run 通过根任务读取，不复制快照。
@@ -34,7 +34,8 @@
 
 内部实现按职责协作：`engine.py` 保留公开 API、Convergence 状态机与跨任务推进队列；
 `evaluation.py` 定义评价协议和用量归一化；`registry.py` 保存当前 Workflow 局部可见的
-Evaluator；`control.py` 处理步骤状态、交互和汇总归约；`routing.py` 处理受控 Router；
+Evaluator 和 Dispatch Rule；`control.py` 处理步骤状态、交互和汇总归约；
+`dispatching.py` 处理受控 Dispatch；
 `orchestration.py` 处理受管任务树；`execution.py` 执行 Handler；`repository.py` 与
 `persistence.py` 提供存储；`memory.py` 负责把主体记忆目录转换为纯数据任务上下文。
 领域代码仍只应依赖本包公开入口，不需要感知这些内部文件。
@@ -64,13 +65,13 @@ child 和 Workflow Convergence Run，空主体在持久化和节点执行前就�
 `WAITING_INPUT` 任务，而且整张 DAG 必须由没有 Node Convergence 的 `NONE`/`READ`
 普通 Skill 构成；Engine 会从 DAG 开头重新计算，避免已完成节点与等待节点混用不同
 记忆版本。业务输入、累计 attempts/usage 和历史交互审计仍保留，基于旧记忆的步骤输出
-会清空。含 Router、Subworkflow、Workflow/Node Loop 或写操作的复杂任务应启动新任务。
+会清空。含 Dispatch、Subworkflow、Workflow/Node Loop 或写操作的复杂任务应启动新任务。
 SQL 任务事件保留每个 revision 的完整 payload；本功能使用原有 JSON
 `payload_json`，不需要为每一种记忆增加数据库列。
 
 持久化与 AI 可见性分开。`WorkflowAgentDefinition.include_memory_context` 默认
 `False`；明确开启的 Workflow 才会把根记忆加入自己的 Agent 请求。Python Handler、
-Router Rule 和 Evaluator 通过各自执行上下文读取深拷贝，不能通过任务快照写回正式记忆。
+Dispatch Rule 和 Evaluator 通过各自执行上下文读取深拷贝，不能通过任务快照写回正式记忆。
 `memory_context` 仍是唯一规范化事实源；开关开启后，实际发给模型的请求会按既有审计
 规则完整保存在 `agent_messages`，因此消息历史中可能留有当次请求副本，但 child 不会
 拥有第二份可独立刷新的 `memory_context`。
@@ -153,19 +154,19 @@ definition = (
 定义装配时会验证子任务的 `workflow_namespace`、名称和版本存在，依据
 `namespace_dependencies` 拒绝未授权的跨命名空间调用，并拒绝任意跨定义嵌套环。
 `task_domain` 不由 child 定义决定：公共 Subworkflow 仍继承根任务领域，使完整任务树
-保持同一个 Repository 查询与生命周期隔离边界。Router 与外部等待也沿用这种显式
+保持同一个 Repository 查询与生命周期隔离边界。Dispatch 与外部等待也沿用这种显式
 节点模型，不会伪装成普通 Skill。
 
 ## 受控动态选择
 
-`router()` 让开发者在不开放任意执行权限的前提下选择后续 Skill 或子工作流：
+`dispatch()` 让开发者在不开放任意执行权限的前提下选择一个后续 Skill 或子工作流：
 
 ```python
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class CaseRoutingInput(BaseModel):
-    """路由工作流用于选择处理分支的业务输入。"""
+class CaseDispatchInput(BaseModel):
+    """派发工作流用于选择处理分支的业务输入。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -174,36 +175,45 @@ class CaseRoutingInput(BaseModel):
 
 definition = (
     workflow(
-        "case-routing",
+        "case-dispatch",
         workflow_namespace="insurance",
         version="1",
-        agent=WorkflowAgentDefinition(system_prompt="只在声明的候选中提出路由建议。"),
-        input_model=CaseRoutingInput,
+        agent=WorkflowAgentDefinition(system_prompt="只在声明的候选中提出派发建议。"),
+        input_model=CaseDispatchInput,
     )
-    .router(
-        "route",
+    .dispatch(
+        "dispatch",
         candidates={"standard": skill("standard-review", "2"), "manual": skill("manual-review")},
-        rule="risk-policy",
-        require_confirmation=True,
+        selector=DispatchSelector.RULE_AND_LLM,
+        confirmation=DispatchConfirmation.WHEN_AMBIGUOUS,
+        rule_name="risk-policy",
+        selector_prompt="请在规则允许的候选中选择最合适的一项。",
+        confirmation_prompt="规则与模型没有形成一致结论，请选择处理方式。",
     )
     .build()
 )
 ```
 
-Rule 在启动期注册，只能返回上述白名单的允许子集和可选推荐。当前 Workflow 的独立 LLM
-会被强制调用只包含候选 ID 枚举的唯一 Router Tool，并关闭并行 Tool Call；该建议仍须经过 Rule 与静态白名单复核，
-不能直接选择或执行分支。Router 默认进入 `WAITING_SELECTION`，调用方读取该步骤对应的
-`WorkflowInteraction` 后，以
-`WorkflowInteractionResponse(selected_candidate_id="standard")` 精确确认推荐或改选。
-Rule 还可以返回可选 `RouterRuleResult.selection_prompt`：它适合根据受检
-`dependency_outputs` 确定性展示本次选择所需的大纲、报告或草稿。
-`RouterCoordinator` 只把该文本投影到 `RouterSelectionRequest.prompt`；它不会从 prompt
-解析候选或赋予文本执行权限，未提供时继续使用版本化 `RouterDefinition.prompt`。
-Rule 允许集、LLM 建议、最终候选及精确版本都会写入步骤快照。
+`selector` 和 `confirmation` 都必须显式填写。`RULE` 只运行已在启动期注册的 Python
+Rule，不调用 LLM；`LLM` 只调用当前 Workflow 的独立 LLM；`RULE_AND_LLM` 固定先运行
+Rule，再让 LLM 从 Rule 的合法子集中选择，即使合法集合只有一项也不会短路模型调用。
+LLM 只绑定一个候选 ID 为枚举的 Dispatch Tool，并关闭并行 Tool Call。
+
+Rule 返回 `DispatchRuleResult`，其中 `allowed_candidate_ids` 是不能绕过的硬约束，
+`recommended_candidate_id` 是可选推荐。Rule 与 LLM 推荐一致时形成共识；两者推荐不同，
+或当前 Selector 没能形成唯一结论时才算歧义。`ALWAYS` 总会创建选择交互，
+`WHEN_AMBIGUOUS` 只在歧义时创建，`NEVER` 遇到歧义会确定性失败。人工选择只能落在 Rule
+允许的候选中。调用方读取 `WorkflowInteraction` 后，以
+`WorkflowInteractionResponse(selected_candidate_id="standard")` 精确选择。
+
+Rule 还可以返回可选的 `DispatchRuleResult.confirmation_prompt`，根据受检
+`dependency_outputs` 确定本次选择的展示文本；`DispatchCoordinator` 只负责投影文本，
+不会从文本解析候选或赋予执行权限。合法集合、Rule/LLM 推荐、最终候选及精确版本都会写入
+`StepExecution.dispatch_decision`，恢复时不会重新运行 Selector。
 
 ## 统一跨轮交互与任务焦点
 
-新调用方应以 `WorkflowInteraction` 作为追问、确认和 Router 选择的共同展示契约，而不是
+新调用方应以 `WorkflowInteraction` 作为追问、确认和 Dispatch 选择的共同展示契约，而不是
 分别读取 `pending_inputs`、`confirmation_request` 与 `pending_selections`。每一项都带实际
 等待任务的 `task_id` 和稳定 `id`；答案只投递给这一个任务和这一个交互：
 
@@ -226,7 +236,7 @@ task = await engine.respond_to_interaction(
 )
 ```
 
-确认使用 `WorkflowInteractionResponse(approved=True)`，Router 选择使用
+确认使用 `WorkflowInteractionResponse(approved=True)`，Dispatch 选择使用
 `WorkflowInteractionResponse(selected_candidate_id="standard")`。`advance()` 不接收按步骤
 广播的输入、确认或选择参数；UI/Agent 必须先读取交互 ID，再以精确接口提交对应回答。
 
@@ -358,8 +368,8 @@ ConvergencePolicy(
 ```
 
 反馈包含未接受原因 `reason`、可执行修改要求 `instructions`、结构化 `issues` 和上一版
-`previous_candidate`。设置为 `False` 时，下一轮 WorkflowAgent、Router/Subworkflow
-Agent 和 Handler 都看不到本层反馈；但 `IterationRecord.feedback`、评价结果和
+`previous_candidate`。设置为 `False` 时，下一轮 WorkflowAgent、包含 LLM 的
+Dispatch/Subworkflow 准备过程和 Handler 都看不到本层反馈；但 `IterationRecord.feedback`、评价结果和
 `LoopExecution.latest_feedback` 仍完整持久化，Evaluator、停滞判断和审计不会失去依据。
 Node 与 Workflow 分别读取各自 Policy：关闭 Node 反馈不会屏蔽外层 Workflow 明确允许的
 反馈；关闭 Workflow 反馈则让新 `WORKFLOW_RUN` 不携带 `workflow_feedback`。
@@ -376,7 +386,7 @@ token 和成本。Producer、协议修复、Evaluator 和 child Workflow 的已�
 
 `SkillDefinition.side_effect` 使用 `NONE < READ < WRITE < IRREVERSIBLE` 标记外部操作
 等级，`ConvergencePolicy.max_side_effect_level` 声明该循环愿意接受的最高等级，默认
-`READ`。Catalog 会递归检查 Router 候选和 Subworkflow。允许 `WRITE` 或
+`READ`。Catalog 会递归检查 Dispatch 候选和 Subworkflow。允许 `WRITE` 或
 `IRREVERSIBLE` 表示定义作者已经人工核对重复执行风险；框架提供 iteration 级 effect
 身份和审计，但不会自动回滚、补偿或推断业务幂等性。
 

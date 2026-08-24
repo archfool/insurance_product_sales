@@ -108,7 +108,7 @@ TaskInstance B
 `WorkflowStep` 是某个 `TaskInstance` 所采用 DAG 中的静态节点。一个 Step 可以是：
 
 - `SKILL`：调用受控 Skill Handler；
-- `ROUTER`：在静态候选白名单中选择目标；
+- `DISPATCH`：按显式 Selector 在静态候选白名单中选择一个目标；
 - `SUBWORKFLOW`：创建并等待独立 child `TaskInstance`。
 
 wave 是一次 `_advance_one()` 中当前同时就绪的一组 Step。相互独立的 Step 可以在同一
@@ -164,7 +164,7 @@ Agent、消息历史、Step DAG 和状态。
   没有对应的 child `TaskInstance` 和 `task_id`；
 - 如果 handoff、Schema 校验或 child 创建在实体化前失败，同样没有形成这组对应关系。
 
-Router 选择一个 subworkflow candidate 后创建 child，也属于这里所说的一次
+Dispatch 选择一个 subworkflow candidate 后创建 child，也属于这里所说的一次
 subworkflow 调用，并遵守相同关系。
 
 Workflow Convergence 的 `WORKFLOW_RUN` 不是业务 Subworkflow 调用，因此不使用
@@ -245,7 +245,7 @@ Step。
 6. 如果当前实例是 `CONVERGENCE_SUPERVISOR`，对账当前 `WORKFLOW_RUN`，提取并校验
    `result_step_id`，评价 Candidate 或创建下一 Run；
 7. 对 DIRECT/WORKFLOW_RUN 对账直属 child，再查找当前 DAG 已就绪的 Step；
-8. 处理 Router 建议、Rule 和选择；
+8. 处理 Dispatch 的 Rule、可选 LLM 结论、歧义归约和选择；
 9. 为 Skill Step 建立 execution token、lease、iteration 和 `SkillExecutionContext`；
 10. 为 Subworkflow Step 创建当前 iteration 的 child `TaskInstance`；
 11. 按 wave 并行执行就绪 Skill；
@@ -267,7 +267,7 @@ Step。
 - `WAITING_EXTERNAL_EVALUATION`：等待 ExternalEvaluator 回调；
 - `WAITING_CONFIRMATION`：等待用户批准或拒绝；
 - `WAITING_REVIEW`：等待用户接受、带意见进入下一 iteration，或拒绝当前 Candidate；
-- `WAITING_SELECTION`：等待用户选择 Router 候选；
+- `WAITING_SELECTION`：等待用户选择 Dispatch 候选；
 - `WAITING_CHILD`：等待 child TaskInstance；
 - `COMPLETED`、`FAILED` 或 `CANCELLED`；
 - 达到 `max_waves`；
@@ -393,7 +393,7 @@ pending.popleft()
 advance(A)
   │
   ├─ _advance_one(A)
-  │    ├─ Router 选中 editorial-review
+  │    ├─ Dispatch 选中 editorial-review
   │    ├─ 创建编辑子任务 C
   │    └─ A 进入 WAITING_CHILD
   │
@@ -436,7 +436,7 @@ await _advance_one(parent_id)
 | 输入请求 | `WAITING_INPUT` | `input_patch` |
 | 确认请求 | `WAITING_CONFIRMATION` | `approved=True/False` |
 | Review 请求 | `WAITING_REVIEW` | 当前 `candidate_revision` 对应的 `accept`、带 `instructions` 的 `revise`，或 `reject` |
-| Router 选择 | `WAITING_SELECTION` | `selected_candidate_id` |
+| Dispatch 选择 | `WAITING_SELECTION` | `selected_candidate_id` |
 
 调用方先读取待处理交互：
 

@@ -61,12 +61,12 @@ from business_platform.verticals.tutorial.service import TutorialService
 from business_platform.verticals.tutorial.workflow import ArticleOutputInput
 from business_platform.workflows import (
     ConfirmationRequest,
+    DispatchSelectionRequest,
     InputRequest,
     InteractionKind,
     ReviewDecision,
     ReviewRequest,
     ReviewResponse,
-    RouterSelectionRequest,
     SideEffectLevel,
     TaskInstance,
     TaskStatus,
@@ -75,9 +75,11 @@ from business_platform.workflows import (
 )
 
 TUTORIAL_GUIDANCE_SERVICE_ID = "tutorial.guidance"
-TUTORIAL_GUIDANCE_SERVICE_VERSION = "1"
+# `DispatchSelectionRequest` 改变了公开 Interaction 输出 Schema，因此 Service 与 Primary
+# Capability 同步硬切到新版本；目录不会同时注册旧版本，也不会把旧字段转换为新字段。
+TUTORIAL_GUIDANCE_SERVICE_VERSION = "2"
 TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_ID = "tutorial.guidance.primary"
-TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_VERSION = "1"
+TUTORIAL_GUIDANCE_PRIMARY_CAPABILITY_VERSION = "2"
 TUTORIAL_GUIDANCE_TARGET_POLICY = "tutorial-guidance-workflow-target-v1"
 
 
@@ -148,7 +150,7 @@ class TutorialSelectionInteractionAnswer(_StrictTutorialCapabilityModel):
     kind: Literal["selection"]
     selected_candidate_id: str = Field(
         min_length=1,
-        description="必须来自当前 RouterSelectionRequest.candidates 的真实候选 ID。",
+        description="必须来自当前 DispatchSelectionRequest.candidates 的真实候选 ID。",
     )
 
 
@@ -276,7 +278,7 @@ class TutorialSelectionInteractionView(_StrictTutorialCapabilityModel):
     interaction_id: str
     step_id: str
     kind: Literal["selection"]
-    selection_request: RouterSelectionRequest
+    selection_request: DispatchSelectionRequest
 
 
 TutorialInteractionView: TypeAlias = Annotated[
@@ -340,7 +342,7 @@ def _interaction_view(interaction: WorkflowInteraction) -> TutorialInteractionVi
             review_request=interaction.review_request,
         )
     if interaction.selection_request is None:
-        raise ValueError("SELECTION interaction is missing RouterSelectionRequest")
+        raise ValueError("SELECTION interaction is missing DispatchSelectionRequest")
     return TutorialSelectionInteractionView(
         **common,
         kind="selection",
@@ -356,7 +358,7 @@ def _to_workflow_response(
     """核对真实交互后，把服务回答确定性转换为 Workflow 回答。
 
     类型正确并不等于目标正确。例如 ``approved=true`` 本身合法，但不能回答
-    ``/topic``；一个候选 ID 也可能属于另一轮 Router。这里在任何 Repository 写入前
+    ``/topic``；一个候选 ID 也可能属于另一轮 Dispatch。这里在任何 Repository 写入前
     同时核对 kind、Input path、Review revision 和 Selection 白名单。
     """
 

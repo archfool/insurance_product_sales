@@ -25,7 +25,7 @@ TUTORIAL_TASK_DOMAIN = "tutorial"
 TUTORIAL_TASK_NAME = "tutorial-write-article"
 EDITORIAL_REVIEW_TASK_NAME = "tutorial-editorial-review"
 ARCHIVE_TASK_NAME = "tutorial-archive-article"
-TUTORIAL_VERSION = "4"
+TUTORIAL_VERSION = "5"
 
 # `TUTORIAL_TASK_CODE` 只用于 Lead Agent Tool 的显式启动门槛，不属于文章业务输入，
 # 不会写入 `ArticleTaskInput` 或 `TaskInstance.input_data`。要求用户说出完整编码可以

@@ -10,7 +10,7 @@
 
 ``models.py``
     定义整个运行时共享的不可变数据契约和状态枚举，包括 ``TaskDefinition``、
-    ``WorkflowStep``、``TaskInstance``、步骤执行状态、LLM Agent 决策、Router 决策、
+    ``WorkflowStep``、``TaskInstance``、步骤执行状态、LLM Agent 决策、Dispatch 决策、
     Convergence/Evaluator/Loop、根预算、人机交互、Skill 输入输出上下文以及父子工作流
     引用。这个模块描述“数据长什么样”，
     不负责调度、执行 Handler 或访问数据库；其它模块应尽量围绕这些显式模型协作，
@@ -18,16 +18,16 @@
 
 ``pipeline.py``
     提供声明式 Pipeline DSL。开发者使用 ``workflow().step()``、``parallel()``、
-    ``serial()``、``fan_out()``、``router()`` 和 ``subworkflow()`` 描述构建期拓扑，
+    ``serial()``、``fan_out()``、``dispatch()`` 和 ``subworkflow()`` 描述构建期拓扑，
     最后由 ``build()`` 编译为 ``models.py`` 中既有的 ``TaskDefinition`` /
     ``WorkflowStep``。它只负责静态 DAG 的可读构建、阶段展开和依赖校验，不是新的
     运行时、任务实例或持久化层。
 
 ``catalog.py``
     负责应用启动期的静态装配。它把一张 ``TaskDefinition``、该工作流局部可见的
-    ``SkillBinding`` / ``RouterBinding`` / ``EvaluatorBinding`` 以及模型工厂组合成独立
+    ``SkillBinding`` / ``DispatchBinding`` / ``EvaluatorBinding`` 以及模型工厂组合成独立
     ``WorkflowAgent``、``WorkflowToolScope`` 和最终可复用的 ``WorkflowEngine``。
-    Catalog 同时验证 Skill、Router、Evaluator、Convergence 正式结果、SideEffect 上限
+    Catalog 同时验证 Skill、Dispatch、Evaluator、Convergence 正式结果、SideEffect 上限
     和子工作流引用，并在首次创建 Engine 后冻结；
     它不保存运行中的 ``TaskInstance``，也不允许用户或 LLM 动态注册能力。
 
@@ -36,7 +36,7 @@
     它只向模型绑定当前 DAG 节点唯一允许的 Tool schema；该 Schema 由
     ``SkillDefinition.input_model`` 自动生成。模型准备结构化参数或 ``InputRequest``
     后，可信服务端使用原始 Pydantic Model 执行 Validator，再复核 Tool 名和 Skill
-    版本。对于 Router 与 Subworkflow，它分别准备受白名单约束的建议和受 child
+    版本。对于需要 LLM 的 Dispatch 与 Subworkflow，它分别准备受白名单约束的决定和受 child
     ``TaskDefinition.input_model`` 约束的 handoff。父子工作流拥有独立 Prompt、消息
     历史和 Tool scope，不共享逻辑 Agent；底层模型 provider 连接可以由宿主复用。若只
     保存生成后的 JSON Schema 而不保留 Model，自定义 Validator 和默认值将无法执行。
@@ -59,9 +59,9 @@
 ``engine.py``
     是运行时的主要应用服务与公开操作入口，负责 start、advance、交互响应、暂停、
     恢复、取消、任务树查询和焦点操作。它解析冻结定义、寻找就绪节点、认领执行 lease、
-    按波次调度 Skill / Router / Subworkflow、推进 Node/Workflow Convergence、创建独立
+    按波次调度 Skill / Dispatch / Subworkflow、推进 Node/Workflow Convergence、创建独立
     ``WORKFLOW_RUN``、持久化 Candidate、执行 External 回调围栏，并在失败或取消时协调
-    后代任务。Engine 负责跨模块编排，但把具体状态归约、路由、子任务、Handler 和
+    后代任务。Engine 负责跨模块编排，但把具体状态归约、派发、子任务、Handler 和
     Evaluator 实现分别委托给其它协作者。
 
 ``control.py``
@@ -70,11 +70,12 @@
     ``TaskStatus``。把这些纯状态规则从 Engine 中分离，可避免调度代码直接散落修改
     ``TaskInstance``，也便于不同入口复用一致的状态机语义。
 
-``routing.py``
-    实现受控 Router 的候选解析和选择流程。它执行启动期注册的 Python Rule，接收当前
-    Workflow Agent 的建议，在静态候选白名单中复核允许集，并根据配置自动选择或生成
-    ``WAITING_SELECTION``。选中的 Skill 或 Subworkflow 会被投影为本次执行使用的固定
-    步骤目标；Router 不能创建定义中未声明的任意目标。
+``dispatching.py``
+    实现受控 Dispatch 的 Rule 评估、LLM 决定归约和人工选择流程。它按
+    ``DispatchSelector`` 决定是否运行启动期注册的 Python Rule、是否调用 LLM；两者都
+    使用时，LLM 只能看到 Rule 允许的候选。随后依据 ``DispatchConfirmation`` 自动选择、
+    生成 ``WAITING_SELECTION`` 或报告歧义。选中的 Skill 或 Subworkflow 会被投影为本次
+    执行使用的固定步骤目标；Dispatch 不能创建定义中未声明的任意目标。
 
 ``orchestration.py``
     管理显式父子任务树，包括创建 child ``TaskInstance``、写入谱系和父步骤关联、
@@ -83,11 +84,11 @@
     schema 校验的业务 handoff 和受控谱系元数据。
 
 ``registry.py``
-    提供进程内的定义、Skill Handler、Router Rule 和 Workflow 局部 Evaluator 查找表。``DefinitionRegistry``
+    提供进程内的定义、Skill Handler、Dispatch Rule 和 Workflow 局部 Evaluator 查找表。``DefinitionRegistry``
     按 workflow_namespace、任务名和精确版本恢复静态 DAG，并验证命名空间依赖、
     跨定义子工作流引用与嵌套环；
     ``SkillRegistry`` 将版本化 ``SkillDefinition`` 绑定到同步或异步 Handler；
-    ``RouterRuleRegistry`` 保存只允许筛选既有候选的规则；``EvaluatorRegistry`` 绑定
+    ``DispatchRuleRegistry`` 保存只允许筛选既有候选的规则；``EvaluatorRegistry`` 绑定
     Rule/AI/Human/External/Composite 的版本化实现。Registry 是启动期/运行期
     查找结构，不是任务状态数据库，也不应成为跨 Workflow 的隐式全局 Tool 表。
 
@@ -135,11 +136,11 @@
 
 1. ``models.py``：先理解定义、实例、步骤、Loop、状态和交互契约。
 2. ``pipeline.py``：理解领域代码如何把可读 DSL 编译为静态 DAG。
-3. ``evaluation.py``、``catalog.py`` 与 ``registry.py``：理解 Evaluator、Handler、Router
+3. ``evaluation.py``、``catalog.py`` 与 ``registry.py``：理解 Evaluator、Handler、Dispatch
    和独立 Agent 如何装配。
 4. ``agent.py`` 与 ``execution.py``：理解 LLM Tool Call 如何转为受检参数并调用 Handler。
 5. ``engine.py`` 与 ``control.py``：理解 DAG、Node/Workflow Loop、交互和恢复。
-6. ``routing.py`` 与 ``orchestration.py``：理解受控分支、父子任务树和正式结果回写。
+6. ``dispatching.py`` 与 ``orchestration.py``：理解受控派发、父子任务树和正式结果回写。
 7. ``repository.py``、``persistence.py`` 与 ``effects.py``：理解 lease、CAS、存储和外部操作。
 
 更完整的状态机、持久化、安全边界和调用示例请阅读同目录 ``README.md`` 与
@@ -155,13 +156,13 @@ from business_platform.workflows.agent import (
     WorkflowToolScope,
 )
 from business_platform.workflows.catalog import (
+    DispatchBinding,
     EvaluatorBinding,
-    RouterBinding,
     SkillBinding,
     TaskRegistration,
     WorkflowCatalog,
+    bind_dispatch,
     bind_evaluator,
-    bind_router,
     bind_skill,
     task_registration,
 )
@@ -205,11 +206,23 @@ from business_platform.workflows.memory import (
 from business_platform.workflows.models import (
     ConfirmationRequest,
     ConvergencePolicy,
+    DispatchCandidate,
+    DispatchConfirmation,
+    DispatchDecision,
+    DispatchDecisionSource,
+    DispatchDefinition,
+    DispatchLlmDecision,
+    DispatchRecommendation,
+    DispatchResolutionStatus,
+    DispatchRuleContext,
+    DispatchRuleResult,
+    DispatchSelectionRequest,
+    DispatchSelector,
     EvaluationContext,
     EvaluationIssue,
     EvaluationIssueSeverity,
-    EvaluationRubric,
     EvaluationOutcome,
+    EvaluationRubric,
     EvaluationVerdict,
     EvaluatorDefinition,
     EvaluatorErrorAction,
@@ -232,14 +245,6 @@ from business_platform.workflows.models import (
     ReviewDecision,
     ReviewRequest,
     ReviewResponse,
-    RouterAgentDecision,
-    RouterCandidate,
-    RouterDecision,
-    RouterDecisionSource,
-    RouterDefinition,
-    RouterRuleContext,
-    RouterRuleResult,
-    RouterSelectionRequest,
     SideEffectLevel,
     SkillCandidate,
     SkillDefinition,
@@ -279,18 +284,18 @@ from business_platform.workflows.pipeline import (
     SkillRef,
     WorkflowPipeline,
     WorkflowPipelineError,
+    dispatch,
+    dispatch_candidate,
     node,
-    router,
-    router_candidate,
     skill,
     subworkflow,
     workflow,
 )
 from business_platform.workflows.registry import (
     DefinitionRegistry,
+    DispatchRuleRegistry,
     EvaluatorRegistry,
     EvaluatorRegistryCollection,
-    RouterRuleRegistry,
     SkillRegistry,
 )
 from business_platform.workflows.repository import (
@@ -322,15 +327,29 @@ __all__ = [
     "ConfirmationRequest",
     "ConvergencePolicy",
     "DefinitionRegistry",
+    "DispatchBinding",
+    "DispatchCandidate",
+    "DispatchConfirmation",
+    "DispatchDecision",
+    "DispatchDecisionSource",
+    "DispatchDefinition",
+    "DispatchLlmDecision",
+    "DispatchRecommendation",
+    "DispatchResolutionStatus",
+    "DispatchRuleContext",
+    "DispatchRuleRegistry",
+    "DispatchRuleResult",
+    "DispatchSelectionRequest",
+    "DispatchSelector",
     "EvaluationContext",
     "EvaluationDispatch",
     "EvaluationIssue",
     "EvaluationIssueSeverity",
-    "EvaluationRubric",
     "EvaluationLease",
     "EvaluationLeaseHeartbeat",
     "EvaluationLeaseRenewal",
     "EvaluationOutcome",
+    "EvaluationRubric",
     "EvaluationVerdict",
     "EvaluatorBinding",
     "EvaluatorDefinition",
@@ -367,16 +386,6 @@ __all__ = [
     "ReviewDecision",
     "ReviewRequest",
     "ReviewResponse",
-    "RouterAgentDecision",
-    "RouterBinding",
-    "RouterCandidate",
-    "RouterDecision",
-    "RouterDecisionSource",
-    "RouterDefinition",
-    "RouterRuleContext",
-    "RouterRuleRegistry",
-    "RouterRuleResult",
-    "RouterSelectionRequest",
     "SideEffectLevel",
     "SkillBinding",
     "SkillCandidate",
@@ -386,6 +395,7 @@ __all__ = [
     "SkillExecutionResult",
     "SkillExecutionTimeoutError",
     "SkillNeedsInput",
+    "SkillOutputProtocolError",
     "SkillRef",
     "SkillRegistry",
     "SqlExternalEffectLedger",
@@ -410,7 +420,6 @@ __all__ = [
     "TaskRegistration",
     "TaskRepository",
     "TaskStatus",
-    "SkillOutputProtocolError",
     "WorkflowAgent",
     "WorkflowAgentDefinition",
     "WorkflowAgentMessage",
@@ -440,13 +449,13 @@ __all__ = [
     "WorkflowTaskRow",
     "WorkflowTaskService",
     "WorkflowToolScope",
+    "bind_dispatch",
     "bind_evaluator",
-    "bind_router",
     "bind_skill",
     "composite_component_evaluation_id",
+    "dispatch",
+    "dispatch_candidate",
     "node",
-    "router",
-    "router_candidate",
     "skill",
     "subworkflow",
     "task_registration",

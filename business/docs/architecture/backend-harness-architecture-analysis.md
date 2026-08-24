@@ -226,7 +226,7 @@ Alembic 只管理 DeerFlow 自有表，并明确排除 LangGraph 的 checkpoint 
 - `SkillDefinition` 声明输入、输出、工具、副作用、超时和重试策略。
 - `WorkflowEngine.advance()` 将相互独立的 ready Skill 并行执行，并以持久化 task-ID 队列创建/推进子流程，在输入、确认、选择或 child 屏障处停止。
 - `TaskInstance` 保存输入、步骤输出、带稳定 ID 的 `WorkflowInteraction`、任务树谱系和乐观锁 revision；child 完成输出会投影回父步骤。
-- `ROUTER` 节点只能在声明期白名单中选择固定 Skill/子流程版本：启动期 Python Rule 筛选候选，Agent/LLM 仅提交结构化建议，当前用户在 `WAITING_SELECTION` 中确认或改选。
+- `DISPATCH` 节点只能在声明期白名单中选择一个固定 Skill/子流程版本：`selector` 明确采用 Rule、LLM 或二者组合，`confirmation` 独立决定总是确认、仅歧义时确认或从不确认；Rule-only 路径不会调用模型。
 - UI/Agent 通过 `get_pending_interactions()` 与 `respond_to_interaction()` 精确读取/投递跨轮交互；`TaskFocusRepository` 独立保存 owner + 会话范围的导航焦点，不影响 DAG 或聊天 Run。
 - `suspend()` 与 `cancel()` 分别原子传播至未终态受管 child；`resume()` 只恢复指定任务，同一线程可同时存在多个业务任务。
 

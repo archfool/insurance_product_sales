@@ -2,7 +2,7 @@
 
 DSL 是 Domain-Specific Language（领域专用语言）。这里不是引入一门新的编程语言，
 而是一组用 Python API 描述工作流拓扑的专用写法：开发者通过 ``workflow(...).step()``、
-``parallel()``、``serial()``、``fan_out()``、``router()`` 和 ``subworkflow()`` 表达
+``parallel()``、``serial()``、``fan_out()``、``dispatch()`` 和 ``subworkflow()`` 表达
 接近业务流程图的 DAG，最后由 ``build()`` 编译为普通的 ``TaskDefinition`` 与
 ``WorkflowStep``。
 
@@ -18,11 +18,11 @@ DSL 是 Domain-Specific Language（领域专用语言）。这里不是引入一
 
 * ``SkillDefinition.description`` 是 Skill 的能力说明；``WorkflowAgent`` 将它放入
   当前唯一已绑定 Tool 的 schema，供 LLM 理解该 Tool 及其参数。
-* 本模块的 ``node``、``step``、``subworkflow``、``router`` 与 ``fan_out`` 的
-  ``description`` 会编译为 ``WorkflowStep.description``。执行该节点时，它作为
-  ``active_step.description`` 进入 LLM 的请求上下文，并供配置审阅和 UI 展示；它不
-  生成 Tool schema，也不让模型在多个 Skill 中选择，因为每轮可调用 Tool 已由 DAG
-  节点固定。
+* 本模块的 ``node``、``step``、``subworkflow``、``dispatch`` 与 ``fan_out`` 的
+  ``description`` 会编译为 ``WorkflowStep.description``。节点需要 LLM 时，它作为
+  ``active_step.description`` 进入请求上下文；所有模式都可用于配置审阅和 UI 展示。
+  它不生成 Tool schema，也不让模型在多个 Skill 中选择，因为每轮可调用 Tool 已由
+  DAG 节点固定。
 * ``workflow`` / ``WorkflowPipeline`` 的 ``description`` 只编译为
   ``TaskDefinition.description``，用于任务总体说明和审计；它目前不会自动进入 Agent
   的 system prompt 或 Tool schema。工作流级模型指令应写入
@@ -39,9 +39,11 @@ from pydantic import BaseModel
 
 from business_platform.workflows.models import (
     ConvergencePolicy,
+    DispatchCandidate,
+    DispatchConfirmation,
+    DispatchDefinition,
+    DispatchSelector,
     LoopBudget,
-    RouterCandidate,
-    RouterDefinition,
     StepAgentMode,
     SubworkflowRef,
     TaskDefinition,
@@ -66,7 +68,7 @@ class SkillRef:
         """校验 Skill 引用能作为稳定的版本化目标。
 
         此校验会在 ``skill``、``node`` 的字符串目标转换，以及
-        ``router_candidate`` 中创建引用时自动执行；随后 ``_workflow_step`` 会将
+        ``dispatch_candidate`` 中创建引用时自动执行；随后 ``_workflow_step`` 会将
         该引用编译为 ``WorkflowStep`` 的 ``skill`` 和 ``skill_version`` 字段。
         """
         if not self.name.strip():
@@ -79,7 +81,7 @@ class SkillRef:
 class PipelineNode:
     """一个显式命名的流水线节点。
 
-    ``target`` 可以是 ``SkillRef``、``SubworkflowRef`` 或 ``RouterDefinition``。
+    ``target`` 可以是 ``SkillRef``、``SubworkflowRef`` 或 ``DispatchDefinition``。
     ``description``、``allow_skip``、``agent_mode`` 和 ``convergence`` 会被
     ``_workflow_step`` 原样编译为 ``WorkflowStep`` 的同名字段；它们分别声明节点
     说明、显式跳过权限、当前 Skill 是否需要 LLM Agent，以及是否对当前 Node 的
@@ -96,12 +98,12 @@ class PipelineNode:
     target: WorkflowTarget
     # 当前 DAG 节点的任务说明；执行时进入 LLM 的 active_step 上下文，不进入 Tool schema。
     description: str = ""
-    # 是否允许 REQUIRED Agent 通过唯一 Tool 显式返回 SKIP。Router/Subworkflow 和
+    # 是否允许 REQUIRED Agent 通过唯一 Tool 显式返回 SKIP。Dispatch/Subworkflow 和
     # DISABLED Skill 都不支持该选项。
     allow_skip: bool = False
-    # 普通 Skill 是否经过 WorkflowAgent；默认 REQUIRED 保留生成型节点的现有行为。
-    agent_mode: StepAgentMode = StepAgentMode.REQUIRED
-    # 可选 Node Convergence。Skill、Subworkflow 与 Router 都可以使用；运行时只重做
+    # 只有普通 Skill 可以填写；None 会在编译 Skill 时明确归一为 REQUIRED。
+    agent_mode: StepAgentMode | None = None
+    # 可选 Node Convergence。Skill、Subworkflow 与 Dispatch 都可以使用；运行时只重做
     # 当前 Node，不会把多个 Node 隐式组成循环区域。
     convergence: ConvergencePolicy | None = None
 
@@ -113,11 +115,9 @@ class PipelineNode:
         """
         if not self.id.strip():
             raise WorkflowPipelineError("pipeline node id must not be empty")
-        if self.agent_mode is StepAgentMode.DISABLED and not isinstance(
-            self.target, SkillRef
-        ):
+        if self.agent_mode is not None and not isinstance(self.target, SkillRef):
             raise WorkflowPipelineError(
-                "only skill pipeline nodes may disable the workflow agent"
+                "only skill pipeline nodes may declare agent_mode"
             )
         if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
             raise WorkflowPipelineError(
@@ -125,7 +125,7 @@ class PipelineNode:
             )
 
 
-WorkflowTarget = SkillRef | SubworkflowRef | RouterDefinition
+WorkflowTarget = SkillRef | SubworkflowRef | DispatchDefinition
 WorkflowTargetReference = WorkflowTarget | str
 FanOutItem = TypeVar("FanOutItem")
 
@@ -137,7 +137,7 @@ def skill(
     """创建带精确版本的 Skill 引用。
 
     该辅助函数用于让 ``node``、``WorkflowPipeline.step``、``parallel``、
-    ``serial`` 和 ``router_candidate`` 显式引用一个 Skill；最终由
+    ``serial`` 和 ``dispatch_candidate`` 显式引用一个 Skill；最终由
     ``_workflow_step`` 编译为 ``WorkflowStepKind.SKILL`` 步骤。
     """
 
@@ -151,7 +151,7 @@ def subworkflow(
 ) -> SubworkflowRef:
     """创建一个命名空间与版本都精确固定的子工作流引用。
 
-    返回值可传给 ``node``、``WorkflowPipeline.step`` 或 ``router_candidate``；
+    返回值可传给 ``node``、``WorkflowPipeline.step`` 或 ``dispatch_candidate``；
     ``_workflow_step`` 会将其编译为 ``WorkflowStepKind.SUBWORKFLOW``，供执行器创建
     并等待相应的独立子任务。``workflow_namespace`` 不能从当前 Workflow 隐式继承：
     显式值既能表达对 ``common`` 公共 Workflow 的依赖，也能让
@@ -166,73 +166,83 @@ def subworkflow(
     )
 
 
-def router_candidate(
-    candidate_id: str,  # Router 内候选分支的唯一标识。
+def dispatch_candidate(
+    candidate_id: str,  # Dispatch 内候选分支的唯一标识。
     target: SkillRef | SubworkflowRef | str,  # 候选分支所指向的 Skill 或子工作流。
     *,
-    description: str = "",  # 候选分支说明；进入 Router 候选列表，供 LLM 建议和用户选择理解分支，不是 Skill Tool 说明。
-) -> RouterCandidate:
-    """创建一个只指向固定 Skill 或子工作流版本的 Router 候选。
+    # 候选分支说明；需要 LLM 时进入模型上下文，也可展示给用户，不是 Skill Tool 说明。
+    description: str = "",
+) -> DispatchCandidate:
+    """创建一个只指向固定 Skill 或子工作流版本的 Dispatch 候选。
 
-    ``router`` 会遍历候选映射并调用本函数，以构建 ``RouterDefinition``；该定义再由
-    ``WorkflowPipeline.router`` 或 ``node`` 放入流水线。``description`` 保存为
-    ``RouterCandidate.description``：运行时会随 Router 的候选列表传给 LLM，也会随
-    ``RouterSelectionRequest`` 展示给用户；它不替代被选中 Skill 的
+    ``dispatch`` 会遍历候选映射并调用本函数，以构建 ``DispatchDefinition``；该定义
+    再由 ``WorkflowPipeline.dispatch`` 或 ``node`` 放入流水线。``description`` 保存为
+    ``DispatchCandidate.description``：包含 LLM 的 Selector 会把它随候选列表传给模型，
+    需要人工选择时也会随 ``DispatchSelectionRequest`` 展示；它不替代被选中 Skill 的
     ``SkillDefinition.description``。这里通过 ``_coerce_target`` 统一字符串快捷写法，
-    并明确禁止 Router 嵌套 Router。
+    并明确禁止 Dispatch 嵌套 Dispatch。没有这层限制，单目标派发会变成难以审计的递归
+    决策树，恢复时也无法直接定位真正目标。
     """
 
     resolved = _coerce_target(target)
-    if isinstance(resolved, RouterDefinition):
-        raise WorkflowPipelineError("router candidate cannot target another router")
+    if isinstance(resolved, DispatchDefinition):
+        raise WorkflowPipelineError(
+            "dispatch candidate cannot target another dispatch"
+        )
     if isinstance(resolved, SkillRef):
-        return RouterCandidate(
+        return DispatchCandidate(
             id=candidate_id,
             description=description,
             skill=resolved.name,
             skill_version=resolved.version,
         )
-    return RouterCandidate(
+    return DispatchCandidate(
         id=candidate_id, description=description, subworkflow=resolved
     )
 
 
-def router(
+def dispatch(
     *,
     candidates: Mapping[
         str, SkillRef | SubworkflowRef | str
     ],  # 候选 ID 到目标的白名单映射。
-    rule: str | None = None,  # 用于建议或约束路由选择的可选规则。
-    require_confirmation: bool = True,  # 是否要求用户确认最终路由选择。
-    prompt: str = "请选择下一步处理方式",  # 请求用户选择时展示的提示文案。
-) -> RouterDefinition:
-    """以显式白名单创建 Router 定义。
+    selector: DispatchSelector,  # 必填：使用 Rule、LLM，还是两者共同选择。
+    confirmation: DispatchConfirmation,  # 必填：始终确认、仅歧义确认或从不确认。
+    rule_name: str | None = None,  # 使用 Rule 的 Selector 所绑定的确定性规则名称。
+    selector_prompt: str | None = None,  # 只提供给 LLM Selector 的补充说明。
+    confirmation_prompt: str = "请选择下一步处理方式",  # 请求用户选择时展示的问题。
+) -> DispatchDefinition:
+    """以显式白名单和两项正交策略创建 Dispatch 定义。
 
-    本函数逐个调用 ``router_candidate`` 固化候选目标；返回值可交给
-    ``WorkflowPipeline.router`` 或 ``node``。之后 ``step`` 与 ``_append_stage`` 会把
-    它接入 DAG，``_workflow_step`` 则将其编译为 ``WorkflowStepKind.ROUTER``。
+    本函数逐个调用 ``dispatch_candidate`` 固化候选目标；返回值可交给
+    ``WorkflowPipeline.dispatch`` 或 ``node``。之后 ``step`` 与 ``_append_stage`` 会把
+    它接入 DAG，``_workflow_step`` 则将其编译为 ``WorkflowStepKind.DISPATCH``。
+    ``selector`` 与 ``confirmation`` 都要求调用方显式填写，避免定义升级后因为默认值
+    变化而悄悄增加模型调用或跳过人工选择。
     """
 
-    return RouterDefinition(
+    return DispatchDefinition(
         candidates=tuple(
-            router_candidate(candidate_id, target)
+            dispatch_candidate(candidate_id, target)
             for candidate_id, target in candidates.items()
         ),
-        rule=rule,
-        require_confirmation=require_confirmation,
-        prompt=prompt,
+        selector=selector,
+        confirmation=confirmation,
+        rule_name=rule_name,
+        selector_prompt=selector_prompt,
+        confirmation_prompt=confirmation_prompt,
     )
 
 
 def node(
     node_id: str,  # 流水线节点的稳定唯一 ID。
-    target: WorkflowTargetReference,  # 节点执行的 Skill、子工作流或 Router 目标。
+    target: WorkflowTargetReference,  # 节点执行的 Skill、子工作流或 Dispatch 目标。
     *,
     description: str = "",  # 当前节点任务说明；编译为 WorkflowStep.description，进入执行请求的 active_step 上下文，不进入 Tool schema。
     allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可设为 True；模型必须通过唯一 Tool 显式返回 SKIP。
-    agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
+    agent_mode: StepAgentMode | None = None,  # 只适用于普通 Skill；None 编译为 Skill 的 REQUIRED，非 Skill 保持不适用。
     convergence: ConvergencePolicy
-    | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Router。
+    | None = None,  # 可选 Node Convergence；适用于 Skill、Subworkflow 和 Dispatch。
 ) -> PipelineNode:
     """创建一个带稳定 ID 的显式流水线节点。
 
@@ -284,7 +294,7 @@ class WorkflowPipeline:
     ) -> None:
         """初始化一个尚未编译的工作流 DAG 构建器。
 
-        ``workflow`` 是创建此对象的推荐入口；``step``、``subworkflow``、``router``、
+        ``workflow`` 是创建此对象的推荐入口；``step``、``subworkflow``、``dispatch``、
         ``parallel``、``serial`` 和 ``fan_out`` 会逐步填充内部步骤与阶段索引，最后由
         ``build`` 输出 ``TaskDefinition``。``description`` 只描述整个任务并保存到
         ``TaskDefinition.description``；若要给 LLM 设置全局业务指令，应配置
@@ -320,12 +330,12 @@ class WorkflowPipeline:
     def step(
         self,
         step_id: str,  # 新步骤的稳定唯一 ID。
-        target: WorkflowTargetReference,  # 步骤执行的 Skill、子工作流或 Router 目标。
+        target: WorkflowTargetReference,  # 步骤执行的 Skill、子工作流或 Dispatch 目标。
         *,
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # 当前步骤任务说明；编译为 WorkflowStep.description，执行时进入 active_step 上下文，不影响 Tool 绑定或 Skill 选择。
         allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可开启；通过 Tool 显式返回 SKIP。
-        agent_mode: StepAgentMode = StepAgentMode.REQUIRED,  # 普通 Skill 是否需要 WorkflowAgent；DISABLED 时直接调用 Handler。
+        agent_mode: StepAgentMode | None = None,  # 只适用于普通 Skill；None 会编译为 REQUIRED。
         convergence: ConvergencePolicy
         | None = None,  # 可选 Node Convergence；Candidate 接受前不会解锁下游。
     ) -> Self:
@@ -337,7 +347,7 @@ class WorkflowPipeline:
         ``SkillDefinition.description``，也不会扩展 Tool scope。``allow_skip``、
         ``agent_mode`` 与 ``convergence`` 都属于版本化 DAG 契约：前者授权
         REQUIRED Agent 显式跳过，中间字段决定当前 Skill 是否调用 LLM，最后一个字段
-        固定当前 Node 的 Evaluator、预算和耗尽处理。``subworkflow`` 和 ``router`` 是它的专用
+        固定当前 Node 的 Evaluator、预算和耗尽处理。``subworkflow`` 和 ``dispatch`` 是它的专用
         快捷封装，``build`` 会收集这里加入的步骤。
         """
 
@@ -390,37 +400,42 @@ class WorkflowPipeline:
             convergence=convergence,
         )
 
-    def router(
+    def dispatch(
         self,
-        step_id: str,  # 新 Router 步骤的稳定唯一 ID。
+        step_id: str,  # 新 Dispatch 步骤的稳定唯一 ID。
         *,
         candidates: Mapping[
             str, SkillRef | SubworkflowRef | str
         ],  # 候选 ID 到目标的白名单映射。
-        rule: str | None = None,  # 用于建议或约束路由选择的可选规则。
-        require_confirmation: bool = True,  # 是否要求用户确认最终路由选择。
-        prompt: str = "请选择下一步处理方式",  # 请求用户选择时展示的提示文案。
+        selector: DispatchSelector,  # 必填：Rule、LLM 或 Rule 与 LLM 共同选择。
+        confirmation: DispatchConfirmation,  # 必填：人工选择策略。
+        rule_name: str | None = None,  # 使用 Rule 时绑定的规则名称。
+        selector_prompt: str | None = None,  # 只发送给 LLM Selector 的补充说明。
+        confirmation_prompt: str = "请选择下一步处理方式",  # 用户选择时展示的问题。
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
-        description: str = "",  # Router 节点说明；编译为 WorkflowStep.description，进入 Router 建议/选择的 active_step 上下文，不描述候选 Skill Tool。
+        description: str = "",  # Dispatch 节点说明；进入选择上下文，不描述候选 Skill Tool。
         convergence: ConvergencePolicy
         | None = None,  # 对已选定分支的 Candidate 做 Node Convergence；后续轮次不重新选择。
     ) -> Self:
-        """追加一个由规则、LLM 建议和用户选择共同决定目标的受控步骤。
+        """追加一个从固定白名单中只选择一路的受控 Dispatch 步骤。
 
-        本方法先调用模块级 ``router`` 将候选白名单编译为 ``RouterDefinition``，再
-        交给 ``step`` 接入 DAG。``description`` 会随当前 Router 节点传给 LLM，帮助它
-        在既有候选中提出建议；候选本身的用途应写在 ``router_candidate.description``，
-        被选中 Skill 的能力应写在 ``SkillDefinition.description``。随后
-        ``_workflow_step`` 生成 Router 步骤，运行时路由逻辑据此选择下一个已声明目标。
+        本方法先调用模块级 ``dispatch`` 将候选白名单编译为 ``DispatchDefinition``，
+        再交给 ``step`` 接入 DAG。包含 LLM 的 Selector 会把 ``description`` 随当前
+        Dispatch 节点传给模型，帮助它在既有候选中提出建议；候选用途应写在
+        ``dispatch_candidate.description``，被选中 Skill 的能力应写在
+        ``SkillDefinition.description``。随后
+        ``_workflow_step`` 生成 Dispatch 步骤，运行时只派发一个已声明目标。
         """
 
         return self.step(
             step_id,
-            router(
+            dispatch(
                 candidates=candidates,
-                rule=rule,
-                require_confirmation=require_confirmation,
-                prompt=prompt,
+                selector=selector,
+                confirmation=confirmation,
+                rule_name=rule_name,
+                selector_prompt=selector_prompt,
+                confirmation_prompt=confirmation_prompt,
             ),
             after=after,
             description=description,
@@ -546,7 +561,7 @@ class WorkflowPipeline:
     def build(self) -> TaskDefinition:
         """将当前流水线快照编译为静态、版本化的 ``TaskDefinition``。
 
-        该方法收集此前通过 ``step``、``subworkflow``、``router``、``parallel``、
+        该方法收集此前通过 ``step``、``subworkflow``、``dispatch``、``parallel``、
         ``serial`` 和 ``fan_out`` 加入的 ``WorkflowStep``，供任务注册表和
         ``WorkflowEngine`` 使用；``TaskDefinition`` 还会承担最终的 DAG 环检测。
         """
@@ -656,7 +671,7 @@ class WorkflowPipeline:
         """将 ``PipelineNode`` 的目标编译为持久化 ``WorkflowStep``。
 
         ``_append_stage`` 在已解析依赖后调用本方法。它依据 ``SkillRef``、
-        ``SubworkflowRef`` 或 ``RouterDefinition`` 选择对应的 ``WorkflowStepKind``；
+        ``SubworkflowRef`` 或 ``DispatchDefinition`` 选择对应的 ``WorkflowStepKind``；
         ``build`` 随后将生成的步骤汇总进 ``TaskDefinition``，供工作流执行器使用。
         """
 
@@ -670,7 +685,7 @@ class WorkflowPipeline:
                 depends_on=depends_on,
                 description=pipeline_node.description,
                 allow_skip=pipeline_node.allow_skip,
-                agent_mode=pipeline_node.agent_mode,
+                agent_mode=pipeline_node.agent_mode or StepAgentMode.REQUIRED,
                 convergence=pipeline_node.convergence,
             )
         if isinstance(target, SubworkflowRef):
@@ -681,17 +696,17 @@ class WorkflowPipeline:
                 depends_on=depends_on,
                 description=pipeline_node.description,
                 allow_skip=pipeline_node.allow_skip,
-                agent_mode=pipeline_node.agent_mode,
+                agent_mode=None,
                 convergence=pipeline_node.convergence,
             )
         return WorkflowStep(
             id=pipeline_node.id,
-            kind=WorkflowStepKind.ROUTER,
-            router=target,
+            kind=WorkflowStepKind.DISPATCH,
+            dispatch=target,
             depends_on=depends_on,
             description=pipeline_node.description,
             allow_skip=pipeline_node.allow_skip,
-            agent_mode=pipeline_node.agent_mode,
+            agent_mode=None,
             convergence=pipeline_node.convergence,
         )
 
@@ -717,7 +732,7 @@ def workflow(
     """创建声明式工作流流水线的便捷入口。
 
     本函数仅封装 ``WorkflowPipeline`` 构造；调用方随后使用其 ``step``、``parallel``、
-    ``serial``、``fan_out``、``subworkflow`` 或 ``router`` 描述拓扑，并以 ``build`` 取得
+    ``serial``、``fan_out``、``subworkflow`` 或 ``dispatch`` 描述拓扑，并以 ``build`` 取得
     可注册和执行的 ``TaskDefinition``。``workflow_namespace`` 会成为定义精确键的一部分，
     使公共与垂直领域可以拥有互不冲突的名称空间；它不会自动成为运行实例的
     ``task_domain``。``description`` 仅描述整个任务并保存到
@@ -748,13 +763,13 @@ def _coerce_target(
 ) -> WorkflowTarget:
     """将字符串快捷写法标准化为显式工作流目标。
 
-    ``node`` 和 ``router_candidate`` 均调用本函数：已有的 ``SkillRef``、
-    ``SubworkflowRef`` 或 ``RouterDefinition`` 会原样保留，字符串则转换为默认版本的
+    ``node`` 和 ``dispatch_candidate`` 均调用本函数：已有的 ``SkillRef``、
+    ``SubworkflowRef`` 或 ``DispatchDefinition`` 会原样保留，字符串则转换为默认版本的
     ``SkillRef``。这使 ``_workflow_step`` 始终面对统一的目标联合类型。
     """
     return (
         value
-        if isinstance(value, (SkillRef, SubworkflowRef, RouterDefinition))
+        if isinstance(value, (SkillRef, SubworkflowRef, DispatchDefinition))
         else SkillRef(name=value)
     )
 

@@ -108,7 +108,7 @@ resolve it through `root_task_id` at execution time. Do not put system-loaded me
 business `input_data`, duplicate it into child payloads, or refresh it on ordinary `advance`.
 After an explicitly approved domain write succeeds, `refresh_memory_context()` may restart
 the same task only when it is a root `WAITING_INPUT` task whose DAG contains plain
-`NONE`/`READ` Skill steps and no Router, Subworkflow, Node Convergence, or write effect; the
+`NONE`/`READ` Skill steps and no Dispatch, Subworkflow, Node Convergence, or write effect; the
 whole DAG is invalidated so one result never mixes memory versions. Start a new task for more
 complex workflows. `WorkflowAgentDefinition.include_memory_context` controls AI visibility
 separately and defaults to `False`.
@@ -185,7 +185,7 @@ builder、Loop 耗尽、Supervisor、Workflow Run 用量归集和 child 对账�
 
 `TaskInstance.input_data` 可能同时含有业务输入和 Workflow 编排层的
 `__workflow_parent__` 等保留字段。完整任务快照继续用于 Repository、恢复、身份校验和审计；
-Handler、Evaluator、Router Rule、WorkflowAgent 的 Router/Subworkflow 请求以及新建
+Handler、Evaluator、Dispatch Rule、WorkflowAgent 的 Dispatch/Subworkflow 请求以及新建
 `WORKFLOW_RUN` 必须统一使用 `TaskTreeOrchestrator.business_input_snapshot()` 或
 `business_task_snapshot()`。不要把内部字段加入领域 Model，也不要在各垂直领域分别手写
 `pop`；投影失败必须记录 `workflow_business_input_projection_failed` 的完整 JSON 现场并继续

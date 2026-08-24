@@ -37,12 +37,13 @@ from business_platform.verticals.tutorial.constants import (
 )
 from business_platform.workflows import (
     ConfirmationRequest,
+    DispatchConfirmation,
+    DispatchDefinition,
+    DispatchRuleContext,
+    DispatchRuleResult,
+    DispatchSelector,
     InMemoryTaskRepository,
     InputRequest,
-    RouterDecisionSource,
-    RouterDefinition,
-    RouterRuleContext,
-    RouterRuleResult,
     SkillCandidate,
     SkillDefinition,
     SkillExecutionContext,
@@ -57,15 +58,14 @@ from business_platform.workflows import (
     WorkflowCatalog,
     WorkflowEngine,
     WorkflowModelFactory,
-    bind_router,
+    bind_dispatch,
     bind_skill,
+    dispatch,
     node,
-    router,
     skill,
     subworkflow,
     workflow,
 )
-
 
 # 这些上限同时进入 Provider 可见的 Tool Schema 和服务端 Pydantic 校验。数值与垂直服务
 # 现有边界保持一致：主题 2,000 字符、写作要求 10,000 字符、一般研究/审阅文本 20,000
@@ -681,7 +681,7 @@ def _store_llm_output_for_article_confirmation(
 ) -> SkillExecutionResult:
     """完整展示双维度结构化评审、待发布文章和写作要求，再设置确认屏障。
 
-    当前 `confirm-article` 仍是 `ConfirmationRequest`，不是 Router。批准表示用户同意
+    当前 `confirm-article` 仍是 `ConfirmationRequest`，不是 Dispatch。批准表示用户同意
     DAG 继续执行 `archive-article`，归档完成后再由 `finish-article` 交付发布稿；拒绝
     沿用 Engine 的确认拒绝失败语义。该 Handler 只负责组合已经受检的模型文章、任务
     输入和两个 review 输出，不重新生成或改写审阅内容。若没有这个专用 Handler，通用
@@ -833,15 +833,15 @@ def _build_writing_brief_confirmation(
     )
 
 
-def _filter_channels(context: RouterRuleContext) -> RouterRuleResult:
+def _filter_channels(context: DispatchRuleContext) -> DispatchRuleResult:
     """筛选渠道候选，并用已完成 draft 结果构造本次动态选择 prompt。
 
     Rule 总是允许两个定义期候选，并根据输入推荐其中一个；同时从
-    `RouterRuleContext.dependency_outputs` 读取大纲和初稿，放进
-    `RouterRuleResult.selection_prompt`。`RouterCoordinator` 只把该字段作为
-    `RouterSelectionRequest.prompt` 展示，不会从文章正文解析候选或执行分支。主 DAG
-    设置了 `require_confirmation=True`，所以推荐和完整草稿只帮助用户判断，最终仍由
-    用户提交白名单内的候选 ID。
+    `DispatchRuleContext.dependency_outputs` 读取大纲和初稿，放进
+    `DispatchRuleResult.confirmation_prompt`。`DispatchCoordinator` 只把该字段作为
+    `DispatchSelectionRequest.prompt` 展示，不会从文章正文解析候选或执行分支。主 DAG
+    设置了 `confirmation=ALWAYS`，所以 Rule 与 LLM 的推荐和完整草稿只帮助用户判断，
+    最终仍由用户提交白名单内的候选 ID。
     """
 
     outline = _required_dependency_text(
@@ -855,13 +855,13 @@ def _filter_channels(context: RouterRuleContext) -> RouterRuleResult:
         field="article",
     )
     wants_editor_review = bool(context.input_data.get("needs_editor_review"))
-    return RouterRuleResult(
+    return DispatchRuleResult(
         allowed_candidate_ids=("publish", "editor-review"),
         recommended_candidate_id=(
             "editor-review" if wants_editor_review else "publish"
         ),
         reason="用户要求编辑审阅时推荐审阅分支；否则推荐直接整理成稿。",
-        selection_prompt=(
+        confirmation_prompt=(
             "文章标题与详细大纲（draft-outline）：\n"
             f"{outline}\n\n"
             "完整的 Markdown 文章初稿（draft-article）：\n"
@@ -876,7 +876,7 @@ def build_tutorial_definition() -> TaskDefinition:
 
     结构概览（箭头表示 ``after`` 产生的依赖）：
 
-    ``step`` → ``parallel`` → ``step`` → ``step`` → ``serial`` → ``router``
+    ``step`` → ``parallel`` → ``step`` → ``step`` → ``serial`` → ``dispatch``
     → ``fan_out`` → ``step`` → ``subworkflow`` → ``step``
 
     每一个阶段名（例如 ``research``）只在构建期存在。Pipeline 会把
@@ -992,10 +992,10 @@ def build_tutorial_definition() -> TaskDefinition:
             ),
             after="confirm-writing-brief",
         )
-        # 6. ``router``：草稿完成后，用户在可直接润色和交给编辑审阅之间选择。它是
+        # 6. ``dispatch``：草稿完成后，用户在可直接润色和交给编辑审阅之间选择。它是
         #    ``WAITING_SELECTION`` 的示例，并确保 serial() 与 fan_out() 之间存在一次
         #    明确的人机交互。
-        .router(
+        .dispatch(
             step_id="choose-channel",
             candidates={
                 "publish": skill(
@@ -1007,12 +1007,16 @@ def build_tutorial_definition() -> TaskDefinition:
                     definition_version=TUTORIAL_VERSION,
                 ),
             },
-            rule="tutorial-filter-channels",
-            require_confirmation=True,
-            prompt="请选择直接整理为成稿，或交给编辑审阅后再继续。",
+            selector=DispatchSelector.RULE_AND_LLM,
+            confirmation=DispatchConfirmation.ALWAYS,
+            rule_name="tutorial-filter-channels",
+            selector_prompt=(
+                "结合当前主题、写作要求、大纲和初稿，在合法候选中给出你的独立建议。"
+            ),
+            confirmation_prompt="请选择直接整理为成稿，或交给编辑审阅后再继续。",
             after="draft",
             description=(
-                "Rule 筛选可发布与编辑审阅候选，并在动态 selection_prompt 中分别完整"
+                "Rule 筛选可发布与编辑审阅候选，并在动态 confirmation_prompt 中分别完整"
                 "展示 draft-outline 大纲和 draft-article 初稿，用户最终确认或改选。"
             ),
         )
@@ -1032,7 +1036,7 @@ def build_tutorial_definition() -> TaskDefinition:
         # 8. 先设置人工确认屏障。`after` 显式包含 draft、choose-channel 和 review，
         #    不只是为了满足拓扑顺序，还让当前 `WorkflowAgent` 在准备待发布文章时直接
         #    看到大纲、初稿、所选渠道结果和两项 review 输出。若只依赖 review，文章和
-        #    Router 结果只能从消息历史间接恢复，业务交接边界会变得不清晰。
+        #    Dispatch 结果只能从消息历史间接恢复，业务交接边界会变得不清晰。
         .step(
             step_id="confirm-article",
             target=skill(name="tutorial-confirm-article", version=TUTORIAL_VERSION),
@@ -1077,7 +1081,7 @@ def build_tutorial_definition() -> TaskDefinition:
 
 
 def build_editorial_review_definition() -> TaskDefinition:
-    """定义 Router 候选会启动的编辑审阅子工作流。
+    """定义 Dispatch 候选会启动的编辑审阅子工作流。
 
     该定义独立持久化，父任务只等待其终态。父 Agent 必须通过受 schema 约束的
     handoff 显式交接主题、文章和已经收集的可选 `writing_requirements`，子任务不会
@@ -1111,7 +1115,7 @@ def build_editorial_review_definition() -> TaskDefinition:
 def build_archive_definition() -> TaskDefinition:
     """定义主流程显式调用的归档跟进子工作流。
 
-    它展示即使没有 Router，主 DAG 也能通过 ``subworkflow`` 创建独立、可恢复的子
+    它展示即使没有 Dispatch，主 DAG 也能通过 ``subworkflow`` 创建独立、可恢复的子
     任务，用于隔离归档、审批或异步处理等责任。父 `WorkflowAgent` 通过
     `ArticleHandoffTaskInput` 交接主题、文章和可选 `writing_requirements`；没有这项
     显式 handoff，归档 child 就只能依赖父消息历史，无法获得稳定、可验证的业务输入。
@@ -1172,7 +1176,7 @@ def _skill_binding(
 
 
 def build_tutorial_catalog() -> WorkflowCatalog:
-    """在应用启动期把定义、Skill Handler 和 Router Rule 装配为静态目录。
+    """在应用启动期把定义、Skill Handler 和 Dispatch Rule 装配为静态目录。
 
     ``WorkflowCatalog`` 会在 ``create_engine`` 时验证每个步骤引用的 Skill、Rule 和
     子工作流都存在；以后 Catalog 被封存，运行中的对话不能修改 DAG。
@@ -1330,7 +1334,9 @@ def build_tutorial_catalog() -> WorkflowCatalog:
                 output_model=ArticleOutputInput,
             ),
         ),
-        routers=(bind_router(name="tutorial-filter-channels", rule=_filter_channels),),
+        dispatches=(
+            bind_dispatch(name="tutorial-filter-channels", rule=_filter_channels),
+        ),
     )
     editorial_review_registration = TaskRegistration(
         definition=build_editorial_review_definition(),
@@ -1386,66 +1392,55 @@ def create_tutorial_engine(model_factory: WorkflowModelFactory) -> WorkflowEngin
     )
 
 
-def build_router_source_recipes() -> dict[RouterDecisionSource, RouterDefinition]:
-    """展示 ``RouterDecisionSource`` 的全部四种最终来源。
+def build_dispatch_policy_recipes() -> dict[str, DispatchDefinition]:
+    """展示 Selector 与 Confirmation 可以怎样独立组合。
 
-    它们是四种可独立使用的 Router 配置，不是同一次 Router 决策会同时拥有的值：
-
-    * ``RULE``：Rule 推荐、且不要求确认时自动选择。
-    * ``LLM``：当前 Workflow 的独立 Agent 在候选白名单内提出建议、且不要求确认时
-      自动选择。
-    * ``USER``：Router 等待用户，调用方再提交候选 ID。
-    * ``AUTO``：无推荐但候选只剩一个时自动选择。
+    这些对象只用于教学说明，不会在同一个 Dispatch 中同时生效。每个例子都显式填写
+    ``selector`` 和 ``confirmation``，让初学者看出“系统怎样形成结论”和“是否交给用户
+    最终选择”是两件不同的事。如果仍按旧来源枚举组织示例，`CONSENSUS`、歧义和
+    `ALWAYS` 下的用户改选就会被错误地理解成四种互斥节点类型。
     """
 
+    candidates = {
+        "publish": skill(
+            name="tutorial-publish-article",
+            version=TUTORIAL_VERSION,
+        ),
+        "editor-review": subworkflow(
+            workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
+            task_name=EDITORIAL_REVIEW_TASK_NAME,
+            definition_version=TUTORIAL_VERSION,
+        ),
+    }
     return {
-        RouterDecisionSource.RULE: router(
-            candidates={
-                "publish": skill(
-                    name="tutorial-publish-article", version=TUTORIAL_VERSION
-                ),
-                "editor-review": subworkflow(
-                    workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
-                    task_name=EDITORIAL_REVIEW_TASK_NAME,
-                    definition_version=TUTORIAL_VERSION,
-                ),
-            },
-            rule="tutorial-filter-channels",
-            require_confirmation=False,
+        "rule_always": dispatch(
+            candidates=candidates,
+            selector=DispatchSelector.RULE,
+            confirmation=DispatchConfirmation.ALWAYS,
+            rule_name="tutorial-filter-channels",
         ),
-        RouterDecisionSource.LLM: router(
-            candidates={
-                "publish": skill(
-                    name="tutorial-publish-article", version=TUTORIAL_VERSION
-                ),
-                "editor-review": subworkflow(
-                    workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
-                    task_name=EDITORIAL_REVIEW_TASK_NAME,
-                    definition_version=TUTORIAL_VERSION,
-                ),
-            },
-            require_confirmation=False,
+        "rule_never": dispatch(
+            candidates=candidates,
+            selector=DispatchSelector.RULE,
+            confirmation=DispatchConfirmation.NEVER,
+            rule_name="tutorial-filter-channels",
         ),
-        RouterDecisionSource.USER: router(
-            candidates={
-                "publish": skill(
-                    name="tutorial-publish-article", version=TUTORIAL_VERSION
-                ),
-                "editor-review": subworkflow(
-                    workflow_namespace=TUTORIAL_WORKFLOW_NAMESPACE,
-                    task_name=EDITORIAL_REVIEW_TASK_NAME,
-                    definition_version=TUTORIAL_VERSION,
-                ),
-            },
-            require_confirmation=True,
+        "llm_always": dispatch(
+            candidates=candidates,
+            selector=DispatchSelector.LLM,
+            confirmation=DispatchConfirmation.ALWAYS,
         ),
-        RouterDecisionSource.AUTO: router(
-            candidates={
-                "publish": skill(
-                    name="tutorial-publish-article", version=TUTORIAL_VERSION
-                )
-            },
-            require_confirmation=False,
+        "llm_never": dispatch(
+            candidates=candidates,
+            selector=DispatchSelector.LLM,
+            confirmation=DispatchConfirmation.NEVER,
+        ),
+        "rule_and_llm_when_ambiguous": dispatch(
+            candidates=candidates,
+            selector=DispatchSelector.RULE_AND_LLM,
+            confirmation=DispatchConfirmation.WHEN_AMBIGUOUS,
+            rule_name="tutorial-filter-channels",
+            selector_prompt="在 Rule 允许的候选中给出独立建议。",
         ),
     }
 
@@ -1467,7 +1462,7 @@ TASK_STATUS_GUIDE: dict[TaskStatus, str] = {
         "某个 Skill 已生成暂存结果，正在等待用户批准或拒绝。批准后该步骤完成并提交输出；拒绝后该步骤和任务失败。"
     ),
     TaskStatus.WAITING_SELECTION: (
-        "Router 已展示允许的候选分支，正在等待用户选择或改选。选定后会执行对应的 Skill，或创建对应的 child TaskInstance。"
+        "Dispatch 已展示允许的候选分支，正在等待用户选择或改选。选定后会执行对应的 Skill，或创建对应的 child TaskInstance。"
     ),
     TaskStatus.WAITING_CHILD: (
         "父步骤已创建 child TaskInstance，正在等待它结束。child 成功后父步骤继续；child 失败或取消会使父步骤失败。child 的交互必须直接回答给 child。"
@@ -1485,7 +1480,7 @@ TASK_STATUS_GUIDE: dict[TaskStatus, str] = {
         "任务由 cancel() 终止，未结束的 child TaskInstance 和待答交互也会被取消。已经发生的外部副作用不会自动回滚，应检查 effect ledger。"
     ),
     TaskStatus.FAILED: (
-        "Skill 异常、确认被拒绝、Router 决策失败或必要 child TaskInstance 失败时进入终态。系统不会自动重试；应查看 error、步骤状态和 effect ledger 后再处理。"
+        "Skill 异常、确认被拒绝、Dispatch 决策失败或必要 child TaskInstance 失败时进入终态。系统不会自动重试；应查看 error、步骤状态和 effect ledger 后再处理。"
     ),
 }
 
@@ -1503,14 +1498,14 @@ STEP_STATUS_GUIDE: dict[StepStatus, str] = {
         "Handler 已得出暂存结果，但需要用户批准。批准后步骤完成；拒绝后步骤失败。"
     ),
     StepStatus.WAITING_SELECTION: (
-        "Router 已给出允许的候选分支，正在等待用户选择。选定后会继续执行对应的 Skill，或创建对应的 child TaskInstance。"
+        "Dispatch 已给出允许的候选分支，正在等待用户选择。选定后会继续执行对应的 Skill，或创建对应的 child TaskInstance。"
     ),
     StepStatus.WAITING_CHILD: (
         "SUBWORKFLOW 已创建 child TaskInstance，父步骤正在等待它结束。child 成功则父步骤完成；child 失败或被取消则父步骤失败。"
     ),
     StepStatus.COMPLETED: "步骤已成功结束，结果已可供依赖它的后续步骤使用。",
     StepStatus.FAILED: (
-        "步骤无法继续，例如 Handler 异常、确认被拒绝、Router 决策失败，或 child TaskInstance 失败/取消；通常会使整个任务失败。"
+        "步骤无法继续，例如 Handler 异常、确认被拒绝、Dispatch 决策失败，或 child TaskInstance 失败/取消；通常会使整个任务失败。"
     ),
     StepStatus.SKIPPED: (
         "步骤被上层明确判定为无需执行，但仍按成功结束处理，因此后续依赖步骤可以继续。"
@@ -1523,7 +1518,7 @@ TEST_CONVERSATION_GUIDE = """
 ========================================
 
 前提：宿主（例如 integrations.deerflow 的 Tool 或 HTTP 路由）创建本示例的引擎和
-根任务。它应把每一轮对话内容转换为 input_patch、Router 选择或 interaction response。
+根任务。它应把每一轮对话内容转换为 input_patch、Dispatch 选择或 interaction response。
 
 第 1 轮：用户说“帮我写一篇文章。”
   - 宿主启动 tutorial-write-article，但不提供 topic。
@@ -1553,14 +1548,14 @@ TEST_CONVERSATION_GUIDE = """
 
 第 3 轮：用户说“确认这个写作方向。”
   - 宿主批准写作简报的 ConfirmationRequest；draft 中的两个 node 依次生成大纲和初稿。
-  - choose-channel 的 Rule 用 `selection_prompt` 分别完整展示 draft-outline 的文章标题
-    与详细大纲，以及 draft-article 的完整 Markdown 初稿，再给出渠道建议。因为
-    require_confirmation=True，任务进入 WAITING_SELECTION；此交互位于 serial() 与
-    fan_out() 之间。
+  - choose-channel 使用 `RULE_AND_LLM`：Rule 用 `confirmation_prompt` 分别完整展示
+    draft-outline 的文章标题与详细大纲，以及 draft-article 的完整 Markdown 初稿，
+    LLM 只在 Rule 允许的候选中给出独立建议。因为 `confirmation=ALWAYS`，任务进入
+    WAITING_SELECTION；此交互位于 serial() 与 fan_out() 之间。
 
 第 4 轮：用户说“请选择交给编辑审阅。”
-  - 宿主把 editor-review 作为 Router 选择提交。该决策的来源是 USER。
-  - Router 启动 editorial-review 子任务；父任务会经历 WAITING_CHILD。父 Agent 通过
+  - 宿主把 editor-review 作为 Dispatch 选择提交。最终选择来源是 USER。
+  - Dispatch 启动 editorial-review 子任务；父任务会经历 WAITING_CHILD。父 Agent 通过
     受 schema 约束的 handoff 显式交接主题、文章和已经提供的可选
     writing_requirements，子 Agent 按这些要求生成编辑意见；没有写作要求时不得虚构。
   - 子任务完成后，review fan-out 的两个节点并行审阅。
@@ -1584,11 +1579,13 @@ TEST_CONVERSATION_GUIDE = """
   - RUNNING 是 Agent/Handler 执行前的短暂持久化状态；BLOCKED 和 SKIPPED 是边界/上层场景，
     应通过状态表理解，不应通过手工篡改持久化快照制造。
 
-RouterDecisionSource 的单独体验：
-  - RULE：使用 build_router_source_recipes()[RULE]，Rule 推荐且不要求确认。
-  - LLM：同样不要求确认，由当前 Workflow 的 LLM 在受限 Router Tool 中提出建议。
-  - USER：使用 require_confirmation=True 的配方，用户提交候选 ID。
-  - AUTO：只声明一个候选且没有推荐时，Router 自动选择它。
+Dispatch 策略的单独体验：
+  - `rule_always`：Rule 形成建议后始终让用户选择。
+  - `rule_never`：Rule 形成唯一结论后自动执行；Rule 无法形成唯一结论时失败。
+  - `llm_always`：LLM 通过唯一 Dispatch Tool 选择，然后始终让用户确认或改选。
+  - `llm_never`：LLM 通过唯一 Dispatch Tool 选择后自动执行。
+  - `rule_and_llm_when_ambiguous`：Rule 先过滤，LLM 再选择；双方冲突时才询问用户。
+  - 可用 `build_dispatch_policy_recipes()` 查看以上静态定义。
 """.strip()
 
 

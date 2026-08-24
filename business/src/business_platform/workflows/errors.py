@@ -63,7 +63,7 @@ class WorkflowHandlerExecutionError(RuntimeError):
 class WorkflowStateError(RuntimeError):
     """调用方请求了与当前持久化状态不兼容的状态迁移时抛出。
 
-    典型情形包括推进终态任务、恢复非暂停任务、回答已解决的交互，或选择不在 Router
+    典型情形包括推进终态任务、恢复非暂停任务、回答已解决的交互，或选择不在 Dispatch
     白名单中的候选。上层应将它映射为可预期的冲突或校验错误，而不把它误报为系统
     内部异常。
     """

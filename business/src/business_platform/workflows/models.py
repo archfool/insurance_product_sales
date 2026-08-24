@@ -106,7 +106,7 @@ class TaskStatus(StrEnum):
     # HumanEvaluator 已展示当前 Candidate，正在等待用户接受、修改或拒绝。修改只会让
     # 当前 Loop 进入下一轮，不会跳转到任意其它步骤。
     WAITING_REVIEW = "waiting_review"
-    # Router 已展示白名单候选，正在等待用户选择或改选。调用方只能提交持久化候选
+    # Dispatch 已展示白名单候选，正在等待用户选择或改选。调用方只能提交持久化候选
     # 集合中的 ID；选择后才会执行对应 Skill 或创建 child ``TaskInstance``。
     WAITING_SELECTION = "waiting_selection"
     # 父 ``WorkflowStep`` 已创建 child ``TaskInstance``，正在等待它完成、失败或等待
@@ -169,7 +169,7 @@ class StepStatus(StrEnum):
     # HumanEvaluator 已为当前 Node Candidate 创建 ``ReviewRequest``。接受后继续提交，
     # 修改后只重做当前 Node，拒绝后失败。
     WAITING_REVIEW = "waiting_review"
-    # Router 已给出允许的候选分支，等待用户选择。选择后会执行对应 Skill，或创建对应
+    # Dispatch 已给出允许的候选分支，等待用户选择。选择后会执行对应 Skill，或创建对应
     # child ``TaskInstance``。
     WAITING_SELECTION = "waiting_selection"
     # SUBWORKFLOW 已创建 ``child_task_id``，父 ``WorkflowStep`` 正等待 child
@@ -177,7 +177,7 @@ class StepStatus(StrEnum):
     WAITING_CHILD = "waiting_child"
     # 当前 ``WorkflowStep`` 已成功结束，结果可供依赖它的后续 ``WorkflowStep`` 使用。
     COMPLETED = "completed"
-    # 当前 ``WorkflowStep`` 无法继续，例如 Handler 异常、确认被拒绝、Router 决策失败，
+    # 当前 ``WorkflowStep`` 无法继续，例如 Handler 异常、确认被拒绝、Dispatch 决策失败，
     # 或 child ``TaskInstance`` 失败/取消；通常会使 ``TaskInstance`` 失败。
     FAILED = "failed"
     # 上层执行器明确判定当前 ``WorkflowStep`` 无需执行，但仍按成功结束处理，因此后续
@@ -582,7 +582,7 @@ class ConvergencePolicy(BaseModel):
     # ReviewRequest；它必须在 Catalog 中解析为 Human Evaluator。
     escalation_evaluator: EvaluatorRef | None = None
     # 是否把本层 Loop 上一轮生成的 IterationFeedback 提供给下一轮 Producer。默认 True
-    # 让 WorkflowAgent、Router/Subworkflow Agent 和普通 Handler 能按未接受原因继续改进；
+    # 让 WorkflowAgent、Dispatch/Subworkflow Agent 和普通 Handler 能按未接受原因继续改进；
     # False 只关闭这条“生产侧投影”，不会删除 IterationRecord.feedback、
     # LoopExecution.latest_feedback 或 EvaluationOutcome，也不会阻止 Evaluator 读取历史
     # 反馈。Node 与 Workflow 各自使用自己的 ConvergencePolicy，因此一层关闭不会覆盖
@@ -954,12 +954,13 @@ class StepAgentDecision(BaseModel):
         return self
 
 
-class RouterAgentDecision(BaseModel):
-    """``WorkflowAgent`` 为一个 ``ROUTER`` 节点提出的受限候选建议。
+class DispatchLlmDecision(BaseModel):
+    """``WorkflowAgent`` 为一个使用 LLM 的 ``DISPATCH`` 节点生成的受控决定。
 
-    Router 不是 Python Skill Handler，仍由 ``RouterCoordinator`` 执行 Rule、用户确认和
-    状态迁移；本模型只保存 LLM 在该节点的候选建议。候选 ID 必须再经过 Router 的静态
-    白名单与 Rule 允许集检查，因而模型无法借建议跳转到未声明的 workflow 或 Skill。
+    本模型只保存模型通过唯一 Tool 返回的候选和理由，不负责执行目标，也不代表用户已经
+    确认。``DispatchCoordinator`` 会把它与 Rule 的确定性结果合并，再按照
+    ``DispatchConfirmation`` 决定自动执行、等待用户选择或报告歧义。如果缺少这个窄
+    契约，模型自由文本就可能被误当成可执行分支，Rule 的硬过滤也无法得到服务端复核。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -1155,31 +1156,31 @@ class SkillDefinition(BaseModel):
 class WorkflowStepKind(StrEnum):
     """``WorkflowStep`` 的可执行目标类型。
 
-    ``SKILL`` 保持既有的 Python Handler 调用路径；``SUBWORKFLOW`` 将创建一项
-    独立、可持久化的 child ``TaskInstance``，而不是在 Handler 内隐式递归调用
-    ``WorkflowEngine``。
+    ``SKILL`` 保持既有的 Python Handler 调用路径；``DISPATCH`` 从静态白名单中选择
+    一个目标；``SUBWORKFLOW`` 将创建一项独立、可持久化的 child ``TaskInstance``，
+    而不是在 Handler 内隐式递归调用 ``WorkflowEngine``。
     """
 
     # 直接调用一个版本固定的 Skill Handler。
     SKILL = "skill"
     # 原子创建并推进一个独立、可持久化的子工作流任务。
     SUBWORKFLOW = "subworkflow"
-    # 依据 Rule、LLM 建议和/或用户选择，从声明白名单中决定后续目标。
-    ROUTER = "router"
+    # 从声明白名单中选出一个固定目标并派发执行；它不会一次选择多个分支。
+    DISPATCH = "dispatch"
 
 
 class StepAgentMode(StrEnum):
     """声明一个 ``WorkflowStep`` 是否需要 LLM Agent 参与参数准备。
 
-    ``WorkflowStepKind`` 决定节点最终执行的是 Skill、Router 还是 Subworkflow；
-    ``StepAgentMode`` 则只控制普通 Skill 在调用固定 Handler 前是否经过
+    ``WorkflowStepKind`` 决定节点最终执行的是 Skill、Dispatch 还是 Subworkflow；
+    ``StepAgentMode`` 只控制普通 Skill 在调用固定 Handler 前是否经过
     ``WorkflowAgent``。把这项选择保存进版本化 DAG，可以让恢复任务、审计记录和执行器
     使用同一份确定性契约；如果只在 Handler 内临时判断，运行时就无法区分“模型本应
     返回决定但失败”和“该节点设计上从未调用模型”。
 
-    第一阶段只允许 ``WorkflowStepKind.SKILL`` 使用 ``DISABLED``。Router 建议和
-    Subworkflow handoff 仍依赖各自的 Agent 协议，若直接关闭会失去候选建议或 child
-    输入的明确来源。
+    Dispatch 是否调用模型由 ``DispatchSelector`` 决定，Subworkflow 则使用自己的
+    handoff 协议；二者都不能填写 ``agent_mode``。如果继续给所有节点保存一个默认
+    ``REQUIRED``，Rule-only Dispatch 的审计记录就会错误地声称本节点使用过 Agent。
     """
 
     # 当前 Skill 必须由 WorkflowAgent 调用唯一 Tool，生成结构化执行决定。
@@ -1218,8 +1219,52 @@ class SubworkflowRef(BaseModel):
         )
 
 
-class RouterCandidate(BaseModel):
-    """受控 Router 可以选择的一个版本固定目标。
+class DispatchSelector(StrEnum):
+    """声明 ``DISPATCH`` 用什么方式形成单一候选结论。
+
+    该枚举只决定选择阶段，不改变被选中 Skill 或 Subworkflow 自己是否使用模型。
+    ``RULE_AND_LLM`` 中 Rule 先形成硬性合法集合，LLM 只能在该集合里选择；两者不能
+    交换顺序，否则 LLM 可能先看到并推荐一个实际上不允许执行的目标。
+    """
+
+    RULE = "rule"
+    LLM = "llm"
+    RULE_AND_LLM = "rule_and_llm"
+
+    @property
+    def uses_rule(self) -> bool:
+        """当前 Selector 是否必须调用已注册的 Python Rule。"""
+
+        return self in {type(self).RULE, type(self).RULE_AND_LLM}
+
+    @property
+    def uses_llm(self) -> bool:
+        """当前 Selector 是否必须调用 ``WorkflowAgent``。"""
+
+        return self in {type(self).LLM, type(self).RULE_AND_LLM}
+
+
+class DispatchConfirmation(StrEnum):
+    """声明 Selector 完成后何时需要用户做最终选择。
+
+    本策略只控制分支选择，不代替写操作授权或领域 Confirmation。把二者混在一起会让
+    一个看似普通的派发确认意外成为高风险写入的唯一保护层。
+    """
+
+    ALWAYS = "always"
+    WHEN_AMBIGUOUS = "when_ambiguous"
+    NEVER = "never"
+
+
+class DispatchResolutionStatus(StrEnum):
+    """记录 Selector 是否已经形成唯一结论。"""
+
+    RESOLVED = "resolved"
+    AMBIGUOUS = "ambiguous"
+
+
+class DispatchCandidate(BaseModel):
+    """受控 Dispatch 可以选择的一个版本固定目标。
 
     候选必须是一个已注册 Python Skill 或一个已发布子工作流；它不能携带 Handler、
     Python 表达式或运行时生成的 DAG。``id`` 是 Rule、LLM 建议和用户选择共享的
@@ -1228,7 +1273,7 @@ class RouterCandidate(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # 在当前 Router 白名单内唯一的候选标识，也是 Rule、LLM 和用户提交的值。
+    # 在当前 Dispatch 白名单内唯一的候选标识，也是 Rule、LLM 和用户提交的值。
     id: str = Field(min_length=1)
     # 供 UI/Agent 解释该分支用途的可展示说明。
     description: str = ""
@@ -1240,15 +1285,15 @@ class RouterCandidate(BaseModel):
     subworkflow: SubworkflowRef | None = None
 
     @model_validator(mode="after")
-    def validate_target(self) -> RouterCandidate:
+    def validate_target(self) -> DispatchCandidate:
         if self.skill is not None and self.subworkflow is not None:
-            raise ValueError("router candidate must declare exactly one target")
+            raise ValueError("dispatch candidate must declare exactly one target")
         if self.skill is not None:
             if not self.skill.strip():
-                raise ValueError("router skill candidate requires a skill")
+                raise ValueError("dispatch skill candidate requires a skill")
             return self
         if self.subworkflow is None:
-            raise ValueError("router candidate requires a skill or subworkflow")
+            raise ValueError("dispatch candidate requires a skill or subworkflow")
         return self
 
     @property
@@ -1258,46 +1303,99 @@ class RouterCandidate(BaseModel):
         return self.skill is not None
 
 
-class RouterDefinition(BaseModel):
-    """一个声明期白名单、可选 Rule 和用户确认策略组成的 Router。"""
+class DispatchDefinition(BaseModel):
+    """声明一个只会选出一路的受控 Dispatch。
 
-    model_config = ConfigDict(frozen=True)
+    ``selector`` 和 ``confirmation`` 都没有默认值，定义作者必须分别说明“系统怎样形成
+    建议”和“何时交给用户决定”。如果继续使用旧的 ``rule + require_confirmation``
+    隐式组合，运行时无法判断 Rule-only 是否应该跳过 LLM，也无法区分歧义确认和始终
+    确认。``WorkflowCatalog`` 负责绑定 Rule，``DispatchCoordinator`` 负责运行归约，
+    ``WorkflowEngine`` 最后执行唯一目标。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 声明期固定的候选白名单，Rule、LLM 或用户都不能跳出该集合。
-    candidates: tuple[RouterCandidate, ...] = Field(min_length=1)
-    # 启动时注册的 Python Rule 名称；为空时只使用 candidates 白名单。
-    rule: str | None = Field(default=None, min_length=1)
-    # 是否始终创建选择交互；False 时可由合法 Rule/LLM 建议自动确定唯一候选。
-    require_confirmation: bool = True
-    # 需要用户选择时显示的提示文案。
-    prompt: str = "请选择下一步处理方式"
+    candidates: tuple[DispatchCandidate, ...] = Field(min_length=1)
+    # 必填的选择方式；不设置默认值可以阻止新定义无意中调用 LLM。
+    selector: DispatchSelector
+    # 必填的人工确认策略，与 selector 保持正交。
+    confirmation: DispatchConfirmation
+    # 启动时注册的 Python Rule 名称；只有使用 Rule 的 selector 才允许填写。
+    rule_name: str | None = Field(default=None, min_length=1)
+    # 只提供给包含 LLM 的 Selector 的补充说明；Rule-only 不允许保存无效配置。
+    selector_prompt: str | None = Field(default=None, min_length=1)
+    # 需要用户选择时显示的默认问题；动态 Rule 可以为本次运行覆盖它。
+    confirmation_prompt: str = Field(
+        default="请选择下一步处理方式",
+        min_length=1,
+    )
 
     @model_validator(mode="after")
-    def validate_candidates(self) -> RouterDefinition:
+    def validate_configuration(self) -> DispatchDefinition:
+        """同时校验候选唯一性和 Selector 对 Rule/Prompt 的要求。"""
+
         ids = [candidate.id for candidate in self.candidates]
         if len(ids) != len(set(ids)):
-            raise ValueError("router candidate ids must be unique")
+            raise ValueError("dispatch candidate ids must be unique")
+        if self.selector.uses_rule and self.rule_name is None:
+            raise ValueError("rule-based dispatch selector requires rule_name")
+        if not self.selector.uses_rule and self.rule_name is not None:
+            raise ValueError("llm dispatch selector must not declare rule_name")
+        if self.selector is DispatchSelector.RULE and self.selector_prompt is not None:
+            raise ValueError("rule-only dispatch must not declare selector_prompt")
         return self
 
 
-class RouterDecisionSource(StrEnum):
+class DispatchDecisionSource(StrEnum):
     """最终选中候选的来源，供审计与 UI 解释。"""
 
     # 最终选择直接来自已注册 Rule 的确定性结果。
     RULE = "rule"
     # 最终选择来自通过 Rule 白名单校验的 LLM/Agent 建议。
     LLM = "llm"
+    # Rule 和 LLM 对同一候选形成一致意见。
+    CONSENSUS = "consensus"
     # 最终选择由用户回答 WorkflowInteraction 明确提交。
     USER = "user"
     # ``WorkflowEngine`` 在无需确认且唯一合法候选时自动确定。
     AUTO = "auto"
 
 
-class RouterDecision(BaseModel):
-    """一次 Router 运行的可持久化筛选、建议和最终选择快照。"""
+class DispatchRecommendation(BaseModel):
+    """人工选择界面可独立展示的一条 Rule 或 LLM 推荐。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source: DispatchDecisionSource
+    candidate_id: str = Field(min_length=1)
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def validate_source(self) -> DispatchRecommendation:
+        if self.source not in {
+            DispatchDecisionSource.RULE,
+            DispatchDecisionSource.LLM,
+        }:
+            raise ValueError("dispatch recommendation source must be rule or llm")
+        return self
+
+
+class DispatchDecision(BaseModel):
+    """一次 Dispatch 运行的完整、可恢复决定快照。
+
+    本模型同时保存 Selector 输入信号、归约结果和最终选择。Selector 已经运行但等待用户
+    时，``resolved_candidate_id`` 可能有值而 ``selected_candidate_id`` 仍为空；恢复时
+    必须继续等待同一个 Interaction，不能重新调用 Rule 或 LLM。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    selector: DispatchSelector
+    confirmation: DispatchConfirmation
 
     # 当前任务事实经过 Rule 筛选后仍允许执行的完整候选对象快照。
-    allowed_candidates: tuple[RouterCandidate, ...]
+    allowed_candidates: tuple[DispatchCandidate, ...] = Field(min_length=1)
     # 实际参与筛选的 Rule 名称；未配置 Rule 时为空。
     rule_name: str | None = None
     # Rule 给出的筛选或推荐理由，供审计和 UI 解释。
@@ -1306,44 +1404,109 @@ class RouterDecision(BaseModel):
     llm_candidate_id: str | None = None
     # LLM/Agent 生成该建议时附带的理由。
     llm_reason: str = ""
-    # 产生建议的 WorkflowAgent 模型配置，便于 Router 后续执行 Skill 时仍可回放建议来源。
+    # 产生建议的 WorkflowAgent 模型配置，便于 Dispatch 后续执行 Skill 时回放建议来源。
     llm_model_name: str | None = None
     # 产生建议的 Prompt 契约版本；Prompt 演进后可据此审计旧任务的决策环境。
     llm_prompt_version: str | None = None
-    # LLM 建议是否通过声明白名单和 Rule 允许集校验。
-    llm_accepted: bool = False
-    # ``WorkflowEngine`` 最终展示给用户或准备自动采用的推荐候选 ID。
-    suggested_candidate_id: str | None = None
-    # 推荐候选的综合理由，可能来自 Rule、LLM 或自动决策。
-    suggestion_reason: str = ""
+    # Rule 在合法集合中推荐的候选；Rule 仅过滤、不推荐时为空。
+    rule_recommended_candidate_id: str | None = None
+    # Selector 是否已经形成唯一结论。
+    resolution_status: DispatchResolutionStatus
+    # Selector 形成的唯一候选；歧义时为空。
+    resolved_candidate_id: str | None = None
+    # 唯一结论来自 Rule、LLM、两者共识还是单候选自动归约；歧义时为空。
+    resolution_source: DispatchDecisionSource | None = None
+    # 面向审计和用户的归约说明；歧义时应清楚说明冲突或缺少推荐。
+    resolution_reason: str = ""
     # 已经确定的候选 ID；等待用户选择阶段仍为空。
     selected_candidate_id: str | None = None
     # 与 selected_candidate_id 对应的完整、版本固定候选快照。
-    selected_candidate: RouterCandidate | None = None
+    selected_candidate: DispatchCandidate | None = None
     # 记录最终选择来自 Rule、LLM、用户还是自动决策。
-    selection_source: RouterDecisionSource | None = None
+    selection_source: DispatchDecisionSource | None = None
+
+    @model_validator(mode="after")
+    def validate_resolution(self) -> DispatchDecision:
+        """防止歧义状态、唯一结论和最终选择互相矛盾。"""
+
+        ids = [candidate.id for candidate in self.allowed_candidates]
+        if len(ids) != len(set(ids)):
+            raise ValueError("dispatch decision candidate ids must be unique")
+        allowed_ids = set(ids)
+        for candidate_id, field_name in (
+            (self.rule_recommended_candidate_id, "rule recommendation"),
+            (self.llm_candidate_id, "llm decision"),
+            (self.resolved_candidate_id, "resolved candidate"),
+            (self.selected_candidate_id, "selected candidate"),
+        ):
+            if candidate_id is not None and candidate_id not in allowed_ids:
+                raise ValueError(f"dispatch {field_name} must be allowed")
+        if self.resolution_status is DispatchResolutionStatus.RESOLVED:
+            if self.resolved_candidate_id is None or self.resolution_source is None:
+                raise ValueError("resolved dispatch requires candidate and source")
+        elif self.resolved_candidate_id is not None or self.resolution_source is not None:
+            raise ValueError("ambiguous dispatch must not carry a resolved candidate")
+        if (self.selected_candidate_id is None) != (self.selected_candidate is None):
+            raise ValueError("dispatch selected candidate snapshot must be complete")
+        if self.selected_candidate is not None:
+            if self.selected_candidate.id != self.selected_candidate_id:
+                raise ValueError("dispatch selected candidate snapshot does not match")
+            if self.selection_source is None:
+                raise ValueError("selected dispatch requires selection_source")
+        elif self.selection_source is not None:
+            raise ValueError("unselected dispatch must not carry selection_source")
+        return self
 
 
-class RouterSelectionRequest(BaseModel):
-    """Router 等待当前用户确认或改选时的持久化展示模型。"""
+class DispatchSelectionRequest(BaseModel):
+    """Dispatch 等待当前用户确认或解决歧义时的持久化展示模型。
+
+    ``recommendations`` 分别保留 Rule 和 LLM 的意见，避免发生冲突时用一段拼接文本
+    冒充唯一结论。调用方只能提交 ``candidates`` 中的一个 ID。
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     # 引导用户确认或改选的可展示问题文本。
-    prompt: str
+    prompt: str = Field(min_length=1)
     # 用户本次可提交的完整、版本固定候选白名单。
-    candidates: tuple[RouterCandidate, ...]
+    candidates: tuple[DispatchCandidate, ...] = Field(min_length=1)
     # 推荐优先展示的候选 ID；为空表示没有推荐，不限制用户选择其他合法候选。
     recommended_candidate_id: str | None = None
-    # 推荐理由或 Rule 对当前候选集合的说明。
+    # Rule 和 LLM 的原始推荐；可能为空、只有一条或两条冲突意见。
+    recommendations: tuple[DispatchRecommendation, ...] = ()
+    # Selector 对“为什么需要用户选择”的综合说明。
     reason: str = ""
+
+    @model_validator(mode="after")
+    def validate_recommendations(self) -> DispatchSelectionRequest:
+        """确保展示层不会推荐不可选择的候选或重复伪造同一来源。"""
+
+        candidate_ids = [candidate.id for candidate in self.candidates]
+        if len(candidate_ids) != len(set(candidate_ids)):
+            raise ValueError("dispatch selection candidate ids must be unique")
+        allowed_ids = set(candidate_ids)
+        if (
+            self.recommended_candidate_id is not None
+            and self.recommended_candidate_id not in allowed_ids
+        ):
+            raise ValueError("dispatch selection recommendation must be allowed")
+        sources = [recommendation.source for recommendation in self.recommendations]
+        if len(sources) != len(set(sources)):
+            raise ValueError("dispatch selection recommendation sources must be unique")
+        if any(
+            recommendation.candidate_id not in allowed_ids
+            for recommendation in self.recommendations
+        ):
+            raise ValueError("dispatch selection recommendations must be allowed")
+        return self
 
 
 class InteractionKind(StrEnum):
     """跨轮交互的受控类别。
 
     这里的类别描述的是调用方应如何回答，而不是具体 UI 控件。审核/批准使用
-    ``CONFIRMATION``，Router 的确认或改选使用 ``SELECTION``；未来的外部事件可在
+    ``CONFIRMATION``，Dispatch 的确认或改选使用 ``SELECTION``；未来的外部事件可在
     不破坏该通用读取/投递接口的前提下增加新类别。
     """
 
@@ -1353,7 +1516,7 @@ class InteractionKind(StrEnum):
     CONFIRMATION = "confirmation"
     # HumanEvaluator 请求用户接受、修改或拒绝当前 Candidate。
     REVIEW = "review"
-    # 请求用户从 Router 持久化候选白名单中选择一个分支。
+    # 请求用户从 Dispatch 持久化候选白名单中选择一个分支。
     SELECTION = "selection"
 
 
@@ -1404,8 +1567,8 @@ class WorkflowInteraction(BaseModel):
     confirmation_request: ConfirmationRequest | None = None
     # kind 为 REVIEW 时唯一非空的候选 revision 审阅请求。
     review_request: ReviewRequest | None = None
-    # kind 为 SELECTION 时唯一非空的 Router 候选展示请求。
-    selection_request: RouterSelectionRequest | None = None
+    # kind 为 SELECTION 时唯一非空的 Dispatch 候选展示请求。
+    selection_request: DispatchSelectionRequest | None = None
     # 交互进入待答状态的 UTC 时间，用于稳定排序和超时/审计展示。
     created_at: datetime = Field(default_factory=utc_now)
     # 回答被消费或交互被取消的 UTC 时间；仍待答时为空。
@@ -1650,62 +1813,55 @@ def workflow_step_idempotency_key(
     )
 
 
-class RouterSuggestion(BaseModel):
-    """由 Agent/LLM 适配层提供的结构化 Router 建议。
-
-    本模型不包含模型客户端或自由文本工具调用；``WorkflowEngine`` 会将 candidate_id
-    与 Rule 的
-    允许集合再次比对，越界建议不会获得执行权。
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    # Agent/LLM 建议的 ``RouterCandidate.id``；``WorkflowEngine`` 仍会重新校验其合法性。
-    candidate_id: str = Field(min_length=1)
-    # 建议该候选的可审计理由，不会绕过 Rule 或用户确认策略。
-    reason: str = ""
-    # 当前 Workflow 的逻辑 Agent 所使用的可选模型名称；由 Engine 仅用于审计投影。
-    model_name: str | None = None
-    # 当前 Workflow 的固定 Prompt 版本；不参与 Rule 或候选权限判断。
-    prompt_version: str = "1"
-
-
-class RouterRuleResult(BaseModel):
+class DispatchRuleResult(BaseModel):
     """启动期注册的 Python Rule 返回的受控候选集合与可选展示提示。
 
-    `RouterRuleResult` 是领域 Rule 与通用 `RouterCoordinator` 之间的窄接口：Rule
+    ``DispatchRuleResult`` 是领域 Rule 与 ``DispatchCoordinator`` 之间的窄接口：Rule
     可以筛选或推荐定义期已经声明的候选，也可以基于受检任务输入和依赖输出生成本次
-    `RouterSelectionRequest` 的展示 prompt，但不能创建候选、执行 Handler 或直接改变
-    `StepExecution`。如果没有可选 `selection_prompt`，运行时只能展示
-    `RouterDefinition.prompt` 的静态文本，像教程文章大纲、初稿这类运行期结果就无法在
+    ``DispatchSelectionRequest`` 的展示 prompt，但不能创建候选、执行 Handler 或直接
+    改变 ``StepExecution``。如果没有可选 ``confirmation_prompt``，运行时只能展示
+    ``DispatchDefinition.confirmation_prompt`` 的静态文本，像教程文章大纲、初稿这类运行期结果就无法在
     用户选择前确定性呈现；如果把动态 prompt 交给 LLM suggestion 的自由 `reason`，
     又无法保证字段完整且会混淆 Rule 与模型的职责。
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     # Rule 依据当前任务事实筛选后允许继续参与决策的候选 ID 集合。
-    allowed_candidate_ids: tuple[str, ...]
+    allowed_candidate_ids: tuple[str, ...] = Field(min_length=1)
     # Rule 推荐的候选 ID；必须同时属于 allowed_candidate_ids 才会被采用。
     recommended_candidate_id: str | None = None
-    # Rule 的业务判断说明，写入 RouterDecision 供审计、UI 和 Agent 解释。
+    # Rule 的业务判断说明，写入 DispatchDecision 供审计、UI 和 Agent 解释。
     reason: str = ""
-    # 可选的本次选择提示。`RouterCoordinator` 只把它投影到
-    # `RouterSelectionRequest.prompt`，不会把其中内容解释为候选 ID 或执行指令；为空时
-    # 继续使用版本化 `RouterDefinition.prompt`。该字段让领域 Rule 能确定性展示运行期
-    # 依赖输出，同时保持 Router 候选白名单和状态迁移仍由通用协调器控制。
-    selection_prompt: str | None = Field(default=None, min_length=1)
+    # 可选的本次选择提示。`DispatchCoordinator` 只把它投影到
+    # `DispatchSelectionRequest.prompt`，不会把其中内容解释为候选 ID 或执行指令；为空时
+    # 继续使用版本化 `DispatchDefinition.confirmation_prompt`。该字段让领域 Rule 能
+    # 确定性展示运行期依赖输出，同时保持 Dispatch 白名单和状态迁移由通用协调器控制。
+    confirmation_prompt: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_candidates(self) -> DispatchRuleResult:
+        """在进入 Coordinator 前拒绝重复 ID 和集合外推荐。"""
+
+        if len(self.allowed_candidate_ids) != len(set(self.allowed_candidate_ids)):
+            raise ValueError("dispatch rule candidate ids must be unique")
+        if (
+            self.recommended_candidate_id is not None
+            and self.recommended_candidate_id not in self.allowed_candidate_ids
+        ):
+            raise ValueError("dispatch rule recommendation must be allowed")
+        return self
 
 
 class WorkflowStep(BaseModel):
-    """任务 DAG 中声明一个 Skill 或子工作流调用的不可变节点。
+    """任务 DAG 中声明一个 Skill、Dispatch 或子工作流调用的不可变节点。
 
     步骤仅描述拓扑和目标，不保存执行结果。依赖目标是否存在、是否重复及是否形成环，
     需要在拥有完整步骤集合的 ``TaskDefinition`` 中统一验证；子工作流的跨定义引用
     和嵌套环由 ``WorkflowEngine`` / ``WorkflowCatalog`` 在装配期验证。
 
     使用 ``WorkflowPipeline`` 时，本类是 ``PipelineNode`` 的编译产物：Pipeline 先用
-    ``PipelineNode.target`` 表示尚未展开的 Skill、子工作流或 Router，再解析阶段和
+    ``PipelineNode.target`` 表示尚未展开的 Skill、子工作流或 Dispatch，再解析阶段和
     ``after`` 依赖，将其转换为本类明确的 ``kind``、目标字段与 ``depends_on``。
     两者共享稳定 ``id`` 和节点 ``description``；但 ``PipelineNode`` 仅用于 DSL
     构建期，本类会保存到 ``TaskDefinition.steps``，并成为运行、持久化和任务恢复所用
@@ -1716,7 +1872,7 @@ class WorkflowStep(BaseModel):
 
     # 同一 TaskDefinition 内唯一的步骤标识，也是运行时 steps 和输出映射的字典键。
     id: str = Field(min_length=1)
-    # 决定本节点是直接执行 Skill、创建子工作流，还是先运行 Router 决策。
+    # 决定本节点是直接执行 Skill、创建子工作流，还是先运行 Dispatch 决策。
     kind: WorkflowStepKind = WorkflowStepKind.SKILL
     # kind 为 SKILL 时必填的 Handler 名称；其他节点类型必须为空。
     skill: str | None = None
@@ -1724,8 +1880,8 @@ class WorkflowStep(BaseModel):
     skill_version: str = Field(default="1", min_length=1)
     # kind 为 SUBWORKFLOW 时必填的 ``SubworkflowRef``；其他类型必须为空。
     subworkflow: SubworkflowRef | None = None
-    # kind 为 ROUTER 时必填的受控候选、Rule 和确认策略定义；其他类型必须为空。
-    router: RouterDefinition | None = None
+    # kind 为 DISPATCH 时必填的受控候选、Selector 和确认策略定义；其他类型必须为空。
+    dispatch: DispatchDefinition | None = None
     # 当前步骤开始前必须成功结束的直接前置步骤 ID；声明顺序不影响依赖语义。
     depends_on: tuple[str, ...] = ()
     # 节点业务用途说明，供配置审阅、UI 和 Agent 理解 DAG，不参与运行分派。
@@ -1735,8 +1891,8 @@ class WorkflowStep(BaseModel):
     allow_skip: bool = False
     # 控制普通 Skill 是否在 Handler 前经过 WorkflowAgent。DISABLED 节点没有
     # StepAgentDecision，也不会创建 Agent 消息，但仍保留完整工作流执行边界。
-    agent_mode: StepAgentMode = StepAgentMode.REQUIRED
-    # 可选的 Node Convergence 策略。Skill、Subworkflow 和 Router 都可以产生 Candidate；
+    agent_mode: StepAgentMode | None
+    # 可选的 Node Convergence 策略。Skill、Subworkflow 和 Dispatch 都可以产生 Candidate；
     # 配置后 Candidate 先由 Evaluator 接受，才会提交到正式输出并解锁后续节点。
     convergence: ConvergencePolicy | None = None
 
@@ -1747,33 +1903,32 @@ class WorkflowStep(BaseModel):
         if self.kind is WorkflowStepKind.SKILL:
             if self.skill is None or not self.skill.strip():
                 raise ValueError("skill workflow step requires skill")
-            if self.subworkflow is not None or self.router is not None:
+            if self.subworkflow is not None or self.dispatch is not None:
                 raise ValueError(
-                    "skill workflow step must not declare subworkflow or router"
+                    "skill workflow step must not declare subworkflow or dispatch"
                 )
+            if self.agent_mode is None:
+                raise ValueError("skill workflow step requires agent_mode")
         elif self.kind is WorkflowStepKind.SUBWORKFLOW:
             if self.subworkflow is None:
                 raise ValueError("subworkflow step requires subworkflow reference")
-            if self.skill is not None or self.router is not None:
-                raise ValueError("subworkflow step must not declare skill or router")
-        elif self.router is None:
-            raise ValueError("router workflow step requires router definition")
+            if self.skill is not None or self.dispatch is not None:
+                raise ValueError("subworkflow step must not declare skill or dispatch")
+        elif self.dispatch is None:
+            raise ValueError("dispatch workflow step requires dispatch definition")
         elif self.skill is not None or self.subworkflow is not None:
             raise ValueError(
-                "router workflow step must not declare skill or subworkflow"
+                "dispatch workflow step must not declare skill or subworkflow"
             )
         if self.allow_skip and self.kind is not WorkflowStepKind.SKILL:
-            # SKIP 只属于普通 Skill 的显式 Agent 决定。Router 和 Subworkflow 决定
+            # SKIP 只属于普通 Skill 的显式 Agent 决定。Dispatch 和 Subworkflow 决定
             # DAG 分支或 child 生命周期，若允许它们消失，会让拓扑语义不可预测。
             raise ValueError("only skill workflow steps may allow skip")
-        if (
-            self.agent_mode is StepAgentMode.DISABLED
-            and self.kind is not WorkflowStepKind.SKILL
-        ):
-            raise ValueError("only skill workflow steps may disable the workflow agent")
+        if self.kind is not WorkflowStepKind.SKILL and self.agent_mode is not None:
+            raise ValueError("only skill workflow steps may declare agent_mode")
         if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
             # DISABLED 节点没有 StepAgentDecision，不能伪造一个 SKIP 决定。确定性的
-            # 条件分支应由 Router 或独立节点表达，而不是复用 LLM 专属的 allow_skip。
+            # 条件分支应由 Dispatch 或独立节点表达，而不是复用 LLM 专属的 allow_skip。
             raise ValueError("direct workflow steps may not allow agent skip")
         return self
 
@@ -2008,7 +2163,7 @@ class WorkflowFailure(BaseModel):
     """从最初失败位置开始、跨整棵任务树保持不变的结构化失败快照。
 
     ``WorkflowFailure`` 记录真正失败的 Task、Workflow，以及存在时的步骤和 execution
-    lease，而不是当前正在向上汇总的父节点。普通 Skill/Router/Subworkflow 创建错误发生
+    lease，而不是当前正在向上汇总的父节点。普通 Skill/Dispatch/Subworkflow 创建错误发生
     在具体 ``WorkflowStep``，所以步骤字段必须填写；Workflow Result Contract、Workflow
     Scope Evaluator 和 Supervisor 状态归约发生在任务级，没有真实 DAG Step，相关字段必须
     保持 ``None``，不能伪造一个 ``__workflow__`` 节点。Workflow Run、Convergence
@@ -2048,21 +2203,21 @@ class WorkflowFailure(BaseModel):
         """保证 Step 级身份要么完整出现，要么完整缺席。
 
         Result Contract 和 Workflow Scope Evaluator 没有真实 Step；普通 Handler 失败则
-        必须同时说明持久化 Step、实际调用 Step、类型和 Agent 模式。允许只填其中一半
-        会让日志查询误以为任务级错误属于某个节点，也会让父任务传播出无法解释的位置。
+        必须同时说明持久化 Step、实际调用 Step 和类型；普通 Skill 还必须说明 Agent
+        模式，Dispatch/Subworkflow 则必须保持为空。允许只填一部分会让日志查询误以为
+        任务级错误属于某个节点，也会让父任务传播出无法解释的位置。
         """
 
-        step_fields = (
-            self.step_id,
-            self.invoked_step_id,
-            self.step_kind,
-            self.agent_mode,
-        )
+        step_fields = (self.step_id, self.invoked_step_id, self.step_kind)
         has_step = self.step_id is not None
         if has_step != all(value is not None for value in step_fields):
             raise ValueError(
                 "workflow failure step identity must be fully present or absent"
             )
+        if self.step_kind is WorkflowStepKind.SKILL and self.agent_mode is None:
+            raise ValueError("skill workflow failure requires agent_mode")
+        if self.step_kind is not WorkflowStepKind.SKILL and self.agent_mode is not None:
+            raise ValueError("non-skill workflow failure must not carry agent_mode")
         if not has_step and (self.step_attempt != 0 or self.execution_id is not None):
             raise ValueError(
                 "task-level workflow failure cannot carry step attempt or execution ID"
@@ -2091,7 +2246,7 @@ class StepExecution(BaseModel):
     usage: ExecutionUsage = Field(default_factory=ExecutionUsage)
     # 最近一次 LLM 预处理的受控决定；重试写操作时可复用这份已审计的参数而非重新猜测。
     agent_decision: (
-        StepAgentDecision | RouterAgentDecision | SubworkflowAgentDecision | None
+        StepAgentDecision | DispatchLlmDecision | SubworkflowAgentDecision | None
     ) = None
     # WAITING_INPUT 时尚未满足的结构化问题集合；全部解决后 ``WorkflowEngine`` 才重新
     # 调度该 ``WorkflowStep``。
@@ -2101,10 +2256,10 @@ class StepExecution(BaseModel):
     # 配置 WorkflowStep.convergence 时保存 Node Loop 的全部状态。Human Review 请求
     # 统一放在 WorkflowInteraction，Candidate、评价和反馈统一放在该 LoopExecution。
     loop: LoopExecution | None = None
-    # ROUTER 运行后的完整筛选、建议和最终选择快照，恢复时不得重新猜测历史决定。
-    router_decision: RouterDecision | None = None
+    # DISPATCH 运行后的完整筛选、建议和最终选择快照，恢复时不得重新猜测历史决定。
+    dispatch_decision: DispatchDecision | None = None
     # WAITING_SELECTION 时面向用户的候选展示请求；选择完成后通常不再保留。
-    selection_request: RouterSelectionRequest | None = None
+    selection_request: DispatchSelectionRequest | None = None
     # 与本步骤当前等待状态关联的 WorkflowInteraction.id 集合，用于精确校验回答归属。
     interaction_ids: tuple[str, ...] = ()
     # SUBWORKFLOW 原子创建的直接 child ``TaskInstance`` ID；即使 child 终态也保留用于
@@ -2112,7 +2267,7 @@ class StepExecution(BaseModel):
     child_task_id: str | None = None
     # 最近一次从 child_task_id 读取并投影到父步骤的任务汇总状态。
     child_task_status: TaskStatus | None = None
-    # Handler、确认、Router 或 child ``TaskInstance`` 失败时记录的简短诊断信息，不存放
+    # Handler、确认、Dispatch 或 child ``TaskInstance`` 失败时记录的简短诊断信息，不存放
     # 完整异常堆栈。
     error: str | None = None
     # Handler 执行失败或 child 失败时保存的强类型根因。父任务只复制最深层对象，不覆盖
@@ -2212,8 +2367,8 @@ class TaskInstance(BaseModel):
     pending_interactions: tuple[WorkflowInteraction, ...] = ()
     # 当前所有 WAITING_INPUT 步骤的去重请求视图，仅供展示，不保存用户答案。
     pending_inputs: tuple[InputRequest, ...] = ()
-    # 当前 Router 选择请求的任务级展示视图；精确回答仍必须使用 pending_interactions。
-    pending_selections: tuple[RouterSelectionRequest, ...] = ()
+    # 当前 Dispatch 选择请求的任务级展示视图；精确回答仍必须使用 pending_interactions。
+    pending_selections: tuple[DispatchSelectionRequest, ...] = ()
     # 调用 suspend 时记录的业务原因；恢复成功后清空，不等同于失败错误。
     suspension_reason: str | None = None
     # 任务汇总级最近失败诊断，便于调用方展示；详情仍应查看具体步骤和 effect ledger。
@@ -2521,7 +2676,7 @@ class SkillExecutionContext(BaseModel):
     effect_ledger: Any | None = Field(default=None, exclude=True, repr=False)
 
 
-class RouterRuleContext(BaseModel):
+class DispatchRuleContext(BaseModel):
     """Rule 执行时获得的只读任务、依赖输出和白名单候选快照。"""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -2530,11 +2685,11 @@ class RouterRuleContext(BaseModel):
     task: TaskInstance
     # 由 Engine 从根任务投影的冻结记忆，供确定性 Rule 使用；不会复制进 child payload。
     memory_context: TaskMemoryContext | None
-    # 正在决策的 ROUTER 定义步骤。
+    # 正在决策的 DISPATCH 定义步骤。
     step: WorkflowStep
     # 当前任务累积输入的隔离快照，供 Rule 按业务事实筛选候选。
     input_data: dict[str, Any]
-    # 当前 Router 直接依赖步骤的完成输出快照，键为步骤 ID。
+    # 当前 Dispatch 直接依赖步骤的完成输出快照，键为步骤 ID。
     dependency_outputs: dict[str, dict[str, Any]]
     # 声明期候选白名单的完整快照；Rule 返回值只能从该集合中选择 ID。
-    candidates: tuple[RouterCandidate, ...]
+    candidates: tuple[DispatchCandidate, ...]

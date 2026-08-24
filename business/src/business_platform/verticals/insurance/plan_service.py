@@ -66,6 +66,7 @@ from business_platform.verticals.insurance.plan_recommendation import (
 from business_platform.verticals.insurance.models import CoverageNeeds
 from business_platform.workflows import (
     ConfirmationRequest,
+    DispatchSelectionRequest,
     InputRequest,
     InteractionKind,
     LoopScope,
@@ -76,7 +77,6 @@ from business_platform.workflows import (
     TaskInstance,
     TaskStatus,
     WorkflowFailure,
-    RouterSelectionRequest,
     WorkflowInteraction,
     WorkflowInteractionResponse,
 )
@@ -84,9 +84,12 @@ from business_platform.workflows import (
 from business_platform.verticals.insurance.service import InsuranceService
 
 INSURANCE_PLAN_SERVICE_ID = "insurance.plan-recommendation"
-INSURANCE_PLAN_SERVICE_VERSION = "6"
+# `DispatchSelectionRequest` 已进入公开 Workflow Interaction 输出合同。这里采用断代
+# 版本，
+# 只注册新 Service/Capability，不保留旧 Schema 别名或双读入口；旧 Run 不能由本版本继续。
+INSURANCE_PLAN_SERVICE_VERSION = "7"
 INSURANCE_PLAN_PRIMARY_CAPABILITY_ID = "insurance.plan-recommendation.primary"
-INSURANCE_PLAN_PRIMARY_CAPABILITY_VERSION = "6"
+INSURANCE_PLAN_PRIMARY_CAPABILITY_VERSION = "7"
 INSURANCE_PLAN_SUBJECT_RESOLVER = "insurance-plan-action-subject-v1"
 INSURANCE_PLAN_TARGET_POLICY = "insurance-plan-workflow-action-target-v6"
 
@@ -325,7 +328,7 @@ class PlanReviewInteractionView(_PlanInteractionViewBase):
 
 class PlanSelectionInteractionView(_PlanStepInteractionViewBase):
     kind: Literal["selection"]
-    selection_request: RouterSelectionRequest
+    selection_request: DispatchSelectionRequest
 
 
 PlanInteractionView: TypeAlias = Annotated[
@@ -391,7 +394,9 @@ def _interaction_payload(interaction: WorkflowInteraction) -> PlanInteractionVie
         )
     if interaction.kind is InteractionKind.SELECTION:
         if interaction.selection_request is None:
-            raise ValueError("SELECTION interaction is missing RouterSelectionRequest")
+            raise ValueError(
+                "SELECTION interaction is missing DispatchSelectionRequest"
+            )
         return PlanSelectionInteractionView(
             **common,
             kind="selection",
