@@ -60,3 +60,6 @@ config.yaml.bak
 /frontend/playwright-report/
 .gstack/
 .worktrees
+
+# 原始需求和参考资料仅保存在本地，不提交 Git
+**/docs/source_materials/originals/**
