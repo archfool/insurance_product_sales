@@ -192,6 +192,7 @@ from business_platform.workflows.errors import (
     WorkflowAgentProtocolError,
     WorkflowExecutionIssue,
     WorkflowHandlerExecutionError,
+    WorkflowModelContextProjectionError,
 )
 from business_platform.workflows.evaluation import (
     AIEvaluatorProtocolError,
@@ -279,6 +280,7 @@ from business_platform.workflows.models import (
     WorkflowFailureIssue,
     WorkflowInteraction,
     WorkflowInteractionResponse,
+    WorkflowModelContextProjectionSource,
     WorkflowStep,
     WorkflowStepKind,
     WorkflowTaskFocus,
@@ -310,6 +312,8 @@ from business_platform.workflows.registry import (
     SkillRegistry,
     SubworkflowInputMapper,
     SubworkflowInputMapperRegistry,
+    WorkflowModelContextProjector,
+    WorkflowModelContextProjectorRegistry,
 )
 from business_platform.workflows.repository import (
     EvaluationLease,
@@ -458,6 +462,10 @@ __all__ = [
     "WorkflowInteraction",
     "WorkflowInteractionResponse",
     "WorkflowModelFactory",
+    "WorkflowModelContextProjectionError",
+    "WorkflowModelContextProjectionSource",
+    "WorkflowModelContextProjector",
+    "WorkflowModelContextProjectorRegistry",
     "WorkflowPipeline",
     "WorkflowPipelineError",
     "WorkflowStateError",

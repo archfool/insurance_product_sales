@@ -14,9 +14,13 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
-from business_platform.workflows.errors import SkillOutputProtocolError
+from business_platform.workflows.errors import (
+    SkillOutputProtocolError,
+    WorkflowModelContextProjectionError,
+)
 from business_platform.workflows.evaluation import (
     AIEvaluator,
     CompositeEvaluatorExecutionError,
@@ -47,6 +51,7 @@ from business_platform.workflows.models import (
     SubworkflowInputMapperContext,
     SubworkflowInputMapperResult,
     TaskDefinition,
+    WorkflowModelContextProjectionSource,
     WorkflowStepKind,
 )
 
@@ -65,6 +70,13 @@ DispatchRule = Callable[
 SubworkflowInputMapper = Callable[
     [SubworkflowInputMapperContext],
     Awaitable[SubworkflowInputMapperResult] | SubworkflowInputMapperResult,
+]
+# ``WorkflowModelContextProjector`` 与 Handler 的边界不同：它只整理模型可见数据，必须
+# 同步、确定性且无副作用，也不能返回自由字典。声明为独立 callable 后，Catalog 可以
+# 在启动期把 projector 与精确 Skill 版本配对；WorkflowAgent 则能在调用模型前统一执行
+# 失败关闭和诊断记录。
+WorkflowModelContextProjector = Callable[
+    [WorkflowModelContextProjectionSource], BaseModel
 ]
 
 
@@ -306,6 +318,141 @@ class SkillRegistry:
                 ) from exc
             value = value.model_copy(update={"output": normalized_output})
         return value
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkflowModelContextProjectorEntry:
+    """Registry 内部保存的投影结果 Model 与唯一实现。
+
+    两者必须在同一条记录中，避免 projector 返回一种结构，而 Catalog 审计或
+    ``WorkflowAgent`` 序列化另一种 Schema。本类型不作为领域 API 暴露；领域模块通过
+    ``bind_skill`` 声明 Model 和 projector。
+    """
+
+    model_context_model: type[BaseModel]
+    projector: WorkflowModelContextProjector
+
+
+class WorkflowModelContextProjectorRegistry:
+    """按 Skill 精确版本保存确定性节点模型输入 projector。
+
+    每张 ``TaskDefinition`` 拥有独立 Registry，因此同名 Skill 在另一个 Workflow 中
+    绑定的 projector 不会被这里借用。Registry 只执行纯 Python 数据变换，不调用模型、
+    Handler、Repository 或外部服务。返回值必须已经是绑定的封闭 Pydantic Model；如果
+    实现抛错、错误地返回 awaitable/自由字典，或结果不符合 Model，Registry 会抛出
+    ``WorkflowModelContextProjectionError``。这样 ``WorkflowAgent`` 可以在模型调用前
+    停止，而不是回退到完整大输入。
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[
+            tuple[str, str], _WorkflowModelContextProjectorEntry
+        ] = {}
+
+    def register(
+        self,
+        definition: SkillDefinition,
+        *,
+        model_context_model: type[BaseModel],
+        projector: WorkflowModelContextProjector,
+    ) -> None:
+        """为一个精确 Skill 版本注册唯一的同步 projector。"""
+
+        if definition.key in self._entries:
+            raise ValueError(
+                "workflow model context projector already registered: "
+                f"{definition.key}"
+            )
+        if not isinstance(model_context_model, type) or not issubclass(
+            model_context_model, BaseModel
+        ):
+            raise TypeError("model_context_model must be a BaseModel subclass")
+        if model_context_model is BaseModel:
+            raise ValueError("model_context_model must not be BaseModel itself")
+        schema = model_context_model.model_json_schema()
+        if schema.get("type") != "object":
+            raise ValueError("model_context_model must define a JSON object")
+        if schema.get("additionalProperties") is not False:
+            raise ValueError(
+                "model_context_model must forbid undeclared root properties"
+            )
+        if not callable(projector):
+            raise TypeError("workflow model context projector must be callable")
+        if inspect.iscoroutinefunction(projector) or inspect.iscoroutinefunction(
+            getattr(projector, "__call__", None)
+        ):
+            raise ValueError(
+                "workflow model context projector must be synchronous"
+            )
+        self._entries[definition.key] = _WorkflowModelContextProjectorEntry(
+            model_context_model=model_context_model,
+            projector=projector,
+        )
+
+    def get_optional(
+        self,
+        name: str,
+        version: str,
+    ) -> tuple[type[BaseModel], WorkflowModelContextProjector] | None:
+        """返回当前 Workflow 局部绑定；未迁移 Skill 明确返回 None。"""
+
+        entry = self._entries.get((name, version))
+        if entry is None:
+            return None
+        return entry.model_context_model, entry.projector
+
+    def project(
+        self,
+        name: str,
+        version: str,
+        source: WorkflowModelContextProjectionSource,
+    ) -> BaseModel:
+        """同步执行 projector，并把所有错误归入稳定的模型前失败类型。"""
+
+        entry = self._entries.get((name, version))
+        if entry is None:
+            raise WorkflowModelContextProjectionError(
+                f"workflow model context projector is not registered: {name}@{version}",
+                reason_code="WORKFLOW_MODEL_CONTEXT_PROJECTOR_NOT_REGISTERED",
+            )
+        try:
+            value = entry.projector(source)
+        except Exception as exc:
+            raise WorkflowModelContextProjectionError(
+                f"workflow model context projector failed for {name}@{version}: "
+                f"{type(exc).__name__}: {exc}",
+                reason_code="WORKFLOW_MODEL_CONTEXT_PROJECTOR_EXECUTION_FAILED",
+            ) from exc
+        if inspect.isawaitable(value):
+            # async projector 会把一次简单数据整理变成新的超时和副作用边界。关闭原生
+            # coroutine 只为避免 Python 发出“从未 await”警告；结果仍立即按配置错误失败。
+            close = getattr(value, "close", None)
+            if callable(close):
+                close()
+            raise WorkflowModelContextProjectionError(
+                f"workflow model context projector returned awaitable for {name}@{version}",
+                reason_code="WORKFLOW_MODEL_CONTEXT_PROJECTOR_RETURNED_AWAITABLE",
+            )
+        if not isinstance(value, entry.model_context_model):
+            raise WorkflowModelContextProjectionError(
+                f"workflow model context projector for {name}@{version} returned "
+                f"{type(value).__name__}, expected "
+                f"{entry.model_context_model.__name__}",
+                reason_code="WORKFLOW_MODEL_CONTEXT_PROJECTOR_RETURN_TYPE_INVALID",
+            )
+        try:
+            # 不直接返回 projector 持有的 Model 实例。先展开再重新校验会创建一份由
+            # Registry 独占的规范化结果，避免 projector 在返回后仍保留引用并修改内部
+            # list/dict，使日志中的视图和实际发送给模型的视图发生时间竞争。
+            return entry.model_context_model.model_validate(
+                value.model_dump(mode="python")
+            )
+        except Exception as exc:
+            raise WorkflowModelContextProjectionError(
+                f"workflow model context projector result violates "
+                f"{entry.model_context_model.__name__} for {name}@{version}: {exc}",
+                reason_code="WORKFLOW_MODEL_CONTEXT_PROJECTOR_RESULT_INVALID",
+            ) from exc
 
 
 class DispatchRuleRegistry:

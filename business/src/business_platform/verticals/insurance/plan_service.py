@@ -4,10 +4,10 @@ Lead Agent 不再选择 start/respond/advance 等 Workflow Action。它只进入
 服务并传入用户原话；服务内部 ``ServiceAgent`` 根据当前 ``ServiceInvocation``、
 ``ServiceCapabilityRun`` 和真实待答交互，调用本模块定义的唯一 Primary Capability。
 
-本模块没有改变保险方案 DAG。现有定价 Subworkflow 仍由 WorkflowEngine 在主任务内部
-调度，也没有新增“更新保费预算”等随时能力。若没有这层 Adapter，ServiceAgent 要么
-直接依赖保险领域类并复制任务状态判断，要么只能把 Workflow 的任意 Node 公开成 Tool，
-都会破坏服务层与 DAG 层的边界。
+本模块不把 Workflow Node 直接暴露给 Lead Agent。v15 的主 Workflow 会在内部依次调用
+“客观方案设计”和“主观方案调整”两个 child Workflow；ServiceAgent 始终只看到这一项
+Primary Capability。若没有这层 Adapter，ServiceAgent 要么直接依赖保险领域类并复制任务
+状态判断，要么只能把 Workflow 的任意 Node 公开成 Tool，都会破坏服务层与 DAG 层的边界。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal, NoReturn, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -27,21 +28,24 @@ from business_platform.services import (
     CapabilityExecutorKind,
     CapabilityExposure,
     CapabilityRunStatus,
+    RepairTargetDecision,
+    ResolvedTargetDecision,
     ServiceAgentDefinition,
     ServiceCapabilityContext,
     ServiceCapabilityDefinition,
     ServiceCapabilityExecutionResult,
+    ServiceCapabilityModelInputContext,
+    ServiceCapabilityModelInputConversion,
+    ServiceCapabilityModelInputPathMapping,
     ServiceCapabilityModelSchemaContext,
     ServiceCapabilityRun,
     ServiceCapabilitySubjectContext,
     ServiceCapabilityTarget,
     ServiceCapabilityTargetCandidate,
     ServiceCapabilityTargetContext,
-    ServiceExposure,
     ServiceExecutionPhase,
+    ServiceExposure,
     ServiceSideEffectState,
-    RepairTargetDecision,
-    ResolvedTargetDecision,
     TargetInputDecision,
     TargetNoActionDecision,
     TargetPolicyDecision,
@@ -57,21 +61,21 @@ from business_platform.services import (
     service_registration,
 )
 from business_platform.verticals.insurance.plan_recommendation import (
-    AnnualPremiumBudget,
-    FinalPlanReportOutput,
     PLAN_RECOMMENDATION_RESULT_STEP_ID,
+    PLAN_RECOMMENDATION_SUBJECTIVE_TASK_NAME,
     PLAN_RECOMMENDATION_TASK_NAME,
-    ProfileConflictResolution,
+    CustomerContextAnswerBatch,
+    FinalInsurancePlanDeliverable,
 )
-from business_platform.verticals.insurance.models import CoverageNeeds
+from business_platform.verticals.insurance.service import InsuranceService
 from business_platform.workflows import (
     ConfirmationRequest,
     DispatchSelectionRequest,
     InputRequest,
     InteractionKind,
     LoopScope,
-    ReviewRequest,
     ReviewDecision,
+    ReviewRequest,
     ReviewResponse,
     SideEffectLevel,
     TaskInstance,
@@ -81,19 +85,53 @@ from business_platform.workflows import (
     WorkflowInteractionResponse,
 )
 
-from business_platform.verticals.insurance.service import InsuranceService
-
 INSURANCE_PLAN_SERVICE_ID = "insurance.plan-recommendation"
-# `DispatchSelectionRequest` 已进入公开 Workflow Interaction 输出合同。这里采用断代
-# 版本，
+# `DispatchSelectionRequest` 已进入公开 Workflow Interaction 输出合同。这里采用断代版本，
 # 只注册新 Service/Capability，不保留旧 Schema 别名或双读入口；旧 Run 不能由本版本继续。
-INSURANCE_PLAN_SERVICE_VERSION = "7"
+INSURANCE_PLAN_SERVICE_VERSION = "10"
 INSURANCE_PLAN_PRIMARY_CAPABILITY_ID = "insurance.plan-recommendation.primary"
-INSURANCE_PLAN_PRIMARY_CAPABILITY_VERSION = "7"
+INSURANCE_PLAN_PRIMARY_CAPABILITY_VERSION = "10"
 INSURANCE_PLAN_SUBJECT_RESOLVER = "insurance-plan-action-subject-v1"
-INSURANCE_PLAN_TARGET_POLICY = "insurance-plan-workflow-action-target-v6"
+INSURANCE_PLAN_TARGET_POLICY = "insurance-plan-workflow-action-target-v7"
 
 logger = logging.getLogger(__name__)
+
+
+def _requests_protected_subjective_change(instructions: str) -> bool:
+    """识别阶段四明确要求改客户事实、主题或预算的 Review 意见。
+
+    这里只拦截带“修改动作”的明确短语，不会因为意见中正常出现“在预算内降低保费”就
+    误判。命中后 TargetPolicy 在调用 Workflow Handler 前结束本次 Capability 尝试，原
+    Workflow Review 仍保持 PENDING，销售人员可以改为调整方案字段、接受或拒绝。
+    """
+
+    lowered = instructions.lower()
+    protected_phrases = (
+        "修改客户事实",
+        "更改客户事实",
+        "调整客户信息",
+        "改客户信息",
+        "修改关注主题",
+        "更改关注主题",
+        "调整关注主题",
+        "修改咨询主题",
+        "更改咨询主题",
+        "调整咨询主题",
+        "修改预算",
+        "更改预算",
+        "调整预算",
+        "提高预算",
+        "增加预算",
+        "降低预算",
+        "预算改成",
+        "预算改为",
+        "change customer facts",
+        "change focus topic",
+        "change budget",
+        "increase budget",
+        "decrease budget",
+    )
+    return any(item in lowered for item in protected_phrases)
 
 
 class _StrictPlanCapabilityModel(BaseModel):
@@ -106,37 +144,40 @@ class _StrictPlanCapabilityModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class CoverageNeedsInputAnswer(_StrictPlanCapabilityModel):
-    field: Literal["coverage_needs"]
-    value: CoverageNeeds
+class CustomerContextInputAnswer(_StrictPlanCapabilityModel):
+    """阶段二一整轮客户信息回答。
 
+    M5 一轮可能同时询问多个缺失字段，所以这里传递完整的
+    ``CustomerContextAnswerBatch``，而不是把一次销售人员回答拆成多次 Workflow Input。
+    最多三轮的累计状态由 M5 的 ``continuation_state`` 保存。
+    """
 
-class PremiumBudgetInputAnswer(_StrictPlanCapabilityModel):
-    field: Literal["premium_budget"]
-    value: AnnualPremiumBudget
-
-
-class ProfileConflictResolutionInputAnswer(_StrictPlanCapabilityModel):
-    field: Literal["profile_conflict_resolution"]
-    value: ProfileConflictResolution
-
-
-PlanInputAnswer: TypeAlias = Annotated[
-    CoverageNeedsInputAnswer
-    | PremiumBudgetInputAnswer
-    | ProfileConflictResolutionInputAnswer,
-    Field(discriminator="field"),
-]
+    field: Literal["customer_context_answer"]
+    value: CustomerContextAnswerBatch
 
 
 class PlanInputInteractionAnswer(_StrictPlanCapabilityModel):
     kind: Literal["input"]
-    answer: PlanInputAnswer
+    answer: CustomerContextInputAnswer
 
 
 class PlanConfirmationInteractionAnswer(_StrictPlanCapabilityModel):
+    """Confirmation 回答以及可选的拒绝原因。
+
+    公共 ``WorkflowInteractionResponse`` 只有 ``approved``，因此
+    ``rejection_reason`` 不会写入 Workflow Task；完整 Capability 输入仍会保存在
+    ``ServiceCapabilityAttempt`` 中，足够支持本轮审计，又不会修改公共 Runtime 合同。
+    """
+
     kind: Literal["confirmation"]
     approved: bool
+    rejection_reason: str | None = Field(default=None, min_length=1, max_length=4_000)
+
+    @model_validator(mode="after")
+    def validate_rejection_reason(self) -> PlanConfirmationInteractionAnswer:
+        if self.approved and self.rejection_reason is not None:
+            raise ValueError("approved confirmation must not include rejection_reason")
+        return self
 
 
 class PlanReviewInteractionAnswer(ReviewResponse):
@@ -171,8 +212,6 @@ class StartPlanCommand(_StrictPlanCapabilityModel):
             "或示例中猜测。"
         ),
     )
-    coverage_needs: CoverageNeeds | None = None
-    premium_budget: AnnualPremiumBudget | None = None
 
 
 class StatusPlanCommand(_StrictPlanCapabilityModel):
@@ -224,6 +263,97 @@ class PlanRecommendationCapabilityInput(_StrictPlanCapabilityModel):
     """保险方案 Primary Capability 唯一的强类型 Tool 参数根。"""
 
     command: PlanRecommendationCommand
+
+
+class RespondCustomerContextModelOperation(CustomerContextAnswerBatch):
+    """模型回答阶段二客户信息补全时使用的浅层操作。
+
+    ``CustomerContextAnswerBatch`` 的所有现有字段和 Validator 直接复用，避免模型合同与
+    Workflow 输入合同各写一份。这里只增加模型侧判别字段 ``action``；可信 Runtime 会
+    注入真实 Interaction ID、``kind=input`` 和 ``field=customer_context_answer``。
+
+    本次刻意保留模型填写 ``round_number`` 的现有语义。轮次改为 Runtime 权威字段属于
+    已经登记、稍后处理的“合法 JSON 但没有完成实际补全”问题，不能在本次协议降层中顺手
+    改变。
+    """
+
+    action: Literal["respond_customer_context"]
+
+
+class RespondConfirmationModelOperation(_StrictPlanCapabilityModel):
+    """回答当前唯一 Confirmation 的浅层模型操作。"""
+
+    action: Literal["respond_confirmation"]
+    approved: bool
+    rejection_reason: str | None = Field(default=None, min_length=1, max_length=4_000)
+
+    @model_validator(mode="after")
+    def validate_rejection_reason(self) -> RespondConfirmationModelOperation:
+        if self.approved and self.rejection_reason is not None:
+            raise ValueError("approved confirmation must not include rejection_reason")
+        return self
+
+
+class RespondReviewModelOperation(ReviewResponse):
+    """回答当前唯一 Review 的浅层模型操作。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["respond_review"]
+
+
+class RespondSelectionModelOperation(_StrictPlanCapabilityModel):
+    """回答当前唯一 Selection 的浅层模型操作。"""
+
+    action: Literal["respond_selection"]
+    selected_candidate_id: str = Field(min_length=1)
+
+
+PlanRecommendationModelOperation: TypeAlias = Annotated[
+    StartPlanCommand
+    | StatusPlanCommand
+    | ListPlanInteractionsCommand
+    | AdvancePlanCommand
+    | SuspendPlanCommand
+    | ResumePlanCommand
+    | CancelPlanCommand
+    | RespondCustomerContextModelOperation
+    | RespondConfirmationModelOperation
+    | RespondReviewModelOperation
+    | RespondSelectionModelOperation,
+    Field(discriminator="action"),
+]
+
+
+class PlanRecommendationModelInput(_StrictPlanCapabilityModel):
+    """ServiceAgent 真正填写的浅层保险方案输入合同。
+
+    公共 Tool 根仍固定为 ``capability_input`` 和 ``selection_reason``；本模型只占
+    ``capability_input``，使用一层有业务含义的 ``operation`` 承载判别联合。普通 Lifecycle
+    Action 直接复用原 Command Model；受控 Workflow Interaction 使用四个浅层分支，模型
+    无需再生成 ``command.response.answer.value`` 固定外壳。
+
+    ``_insurance_plan_model_input_adapter()`` 会把本模型确定性转换成现有权威
+    ``PlanRecommendationCapabilityInput``。如果没有这层独立合同，模型必须继续复制大量
+    已由 Runtime 确定的 ID 和类型字段；如果直接改权威 Model，内部调用、TargetPolicy 和
+    Workflow Handler 又会被迫理解模型专用快捷 Action。
+    """
+
+    operation: PlanRecommendationModelOperation
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlledPlanInteraction:
+    """可信 Workflow Continuation 唯一定位出的待答项摘要。
+
+    Schema 投影器和输入转换器必须使用同一套定位逻辑。若两边各自搜索 Run 或解释
+    Interaction，模型可能看到“回答 A”的 Schema，转换器却把参数送给 B。该摘要只保留
+    转换需要的真实 ID、类型和 Input path；完整 Run 输出仍保存在 Repository 和日志中。
+    """
+
+    interaction_id: str
+    kind: str
+    input_path: str | None = None
 
 
 class _PlanInteractionViewBase(_StrictPlanCapabilityModel):
@@ -292,9 +422,7 @@ class PlanConfirmationInteractionView(_PlanInteractionViewBase):
                 "workflow confirmation must use loop_scope=workflow when step_id is null"
             )
         if self.step_id is not None and self.loop_scope is not None:
-            raise ValueError(
-                "node confirmation must not declare a loop_scope"
-            )
+            raise ValueError("node confirmation must not declare a loop_scope")
         return self
 
 
@@ -352,7 +480,7 @@ class PlanRecommendationCapabilityOutput(BaseModel):
     status: TaskStatus
     subject_id: str = Field(min_length=1)
     pending_interactions: tuple[PlanInteractionView, ...] = ()
-    output_data: FinalPlanReportOutput | None = None
+    output_data: FinalInsurancePlanDeliverable | None = None
     error: str | None = None
     # 失败时保留定价子 Workflow 最深层的真实失败位置和字段级问题。它与 error 摘要
     # 分开，避免经过 Supervisor、父 Subworkflow 和 Service Capability 后只剩通用文字。
@@ -497,7 +625,8 @@ async def _task_output(
 
     `TaskInstance.output_data` 是按步骤 ID 保存的完整 DAG 结果表，而
     `PlanRecommendationCapabilityOutput.output_data` 只接受最终的
-    `FinalPlanReportOutput`。完成态必须通过 `PLAN_RECOMMENDATION_RESULT_STEP_ID` 选出正式
+    `FinalInsurancePlanDeliverable`。完成态必须通过
+    `PLAN_RECOMMENDATION_RESULT_STEP_ID` 选出正式
     终点并再次校验；不能把整张表交给 Pydantic，否则最终报告的字段会被判为缺失，所有步骤
     ID 又会被判为额外字段，真实已完成任务也无法通过执行后对账。
     """
@@ -506,7 +635,7 @@ async def _task_output(
         task.id,
         owner_id=owner_id,
     )
-    final_report: FinalPlanReportOutput | None = None
+    final_report: FinalInsurancePlanDeliverable | None = None
     if task.status is TaskStatus.COMPLETED:
         final_step_output = task.output_data.get(PLAN_RECOMMENDATION_RESULT_STEP_ID)
         if final_step_output is None:
@@ -516,9 +645,10 @@ async def _task_output(
                 f"result step {PLAN_RECOMMENDATION_RESULT_STEP_ID!r}; available "
                 f"output step ids: {available_step_ids}"
             )
-        # 正式 Model 校验不仅确认对象可以读取，还会检查完整客户、预算、分配、保费和
-        # 理赔合同；执行返回与 workflow_state_probe 因此不会接受结构不完整的终态结果。
-        final_report = FinalPlanReportOutput.model_validate(final_step_output)
+        # 正式 Model 校验不仅确认对象可以读取，还会检查最终方案、销售话术、假设账本、
+        # 下一步行动和三份快照引用；执行返回与 workflow_state_probe 因此不会接受结构
+        # 不完整的终态结果。
+        final_report = FinalInsurancePlanDeliverable.model_validate(final_step_output)
 
     return PlanRecommendationCapabilityOutput(
         task_id=task.id,
@@ -575,8 +705,9 @@ def _user_message(output: PlanRecommendationCapabilityOutput) -> str:
 
     if output.pending_interactions:
         return (
-            "保险方案推荐正在等待用户回答。请原样展示 pending_interactions 中的 prompt、"
-            "reason、risk 和候选内容；收到回答后由本服务继续处理真实 interaction_id。"
+            "保险方案推荐正在等待保险销售人员回答。请原样展示 pending_interactions 中的 "
+            "prompt、reason、risk 和候选内容；收到回答后由本服务继续处理真实 "
+            "interaction_id。"
         )
     if output.status is TaskStatus.COMPLETED:
         return "保险方案推荐 Workflow 已完成，完整结果位于 output_data。"
@@ -663,29 +794,25 @@ def _prune_unreachable_schema_definitions(schema: dict[str, Any]) -> dict[str, A
     return result
 
 
-def _insurance_plan_model_input_schema(
-    context: ServiceCapabilityModelSchemaContext,
-) -> dict[str, Any] | None:
-    """根据可信 Workflow Continuation 收窄本轮保险方案 Capability Schema。
+def _controlled_plan_interaction(
+    context: ServiceCapabilityModelSchemaContext | ServiceCapabilityModelInputContext,
+) -> _ControlledPlanInteraction | None:
+    """从可信 Continuation 和 Primary Run 快照唯一解析本轮待答项。
 
-    只有 ``reply_to_continuation`` 精确指向一个真实 Primary Run、且该 Run 的最近持久化
-    输出里恰好能找到一个待答项时才收窄。这里不会跨历史轮次搜索旧 Interaction，也不会
-    把快照当成执行授权；TargetPolicy 和 Workflow Repository 在真正提交前仍会重新核对
-    ``PENDING`` 状态。
+    Schema 投影和实际值转换都调用本函数，保证模型看到的回答分支与 Runtime 最后注入的
+    Interaction 完全一致。这里仍只读取快照，不授予执行权；TargetPolicy 和 Workflow
+    Repository 会在 Handler 前再次核对 owner、Run、Task 和 ``PENDING`` 状态。
     """
 
     continuation = context.request.reply_to_continuation
     if not isinstance(continuation, WorkflowInteractionContinuation):
         return None
 
-    def fail_projection(reason: str) -> NoReturn:
-        """拒绝把已确认的回答上下文重新扩大成完整 Lifecycle Schema。"""
-
+    def fail(reason: str) -> NoReturn:
         raise ValueError(
-            "insurance plan Workflow Continuation cannot be projected safely: "
+            "insurance plan Workflow Continuation cannot be resolved safely: "
             f"{reason}; capability_run_id={continuation.capability_run_id!r}; "
-            f"workflow_task_id={continuation.workflow_task_id!r}; "
-            "the request must not fall back to start/status/respond union"
+            f"workflow_task_id={continuation.workflow_task_id!r}"
         )
 
     run = next(
@@ -698,10 +825,10 @@ def _insurance_plan_model_input_schema(
         None,
     )
     if run is None or not isinstance(run.output_data, dict):
-        fail_projection("the referenced Primary Run or its output snapshot is missing")
+        fail("the referenced Primary Run or its output snapshot is missing")
     pending = run.output_data.get("pending_interactions")
     if not isinstance(pending, list):
-        fail_projection("the referenced Run has no typed pending_interactions list")
+        fail("the referenced Run has no typed pending_interactions list")
     allowed_ids = set(continuation.workflow_interaction_ids)
     matching = [
         item
@@ -711,69 +838,293 @@ def _insurance_plan_model_input_schema(
         and item["interaction_id"] in allowed_ids
     ]
     if len(matching) != 1:
-        fail_projection(
-            f"expected one matching pending interaction, found {len(matching)}"
-        )
+        fail(f"expected one matching pending interaction, found {len(matching)}")
 
     interaction = matching[0]
     interaction_id = str(interaction["interaction_id"])
     interaction_kind = str(interaction.get("kind") or "")
-    response_definition_by_kind = {
-        "confirmation": "PlanConfirmationInteractionAnswer",
-        "input": "PlanInputInteractionAnswer",
-        "review": "PlanReviewInteractionAnswer",
-        "selection": "PlanSelectionInteractionAnswer",
-    }
-    response_definition = response_definition_by_kind.get(interaction_kind)
-    if response_definition is None:
-        fail_projection(f"unsupported interaction kind {interaction_kind!r}")
+    if interaction_kind not in {"confirmation", "input", "review", "selection"}:
+        fail(f"unsupported interaction kind {interaction_kind!r}")
 
-    schema = deepcopy(context.full_input_schema)
-    definitions = schema.get("$defs")
-    properties = schema.get("properties")
-    if not isinstance(definitions, dict) or not isinstance(properties, dict):
-        fail_projection("the full Capability Schema has no object properties/$defs")
-    respond_schema = definitions.get("RespondPlanInteractionCommand")
-    response_schema = definitions.get(response_definition)
-    if not isinstance(respond_schema, dict) or not isinstance(response_schema, dict):
-        fail_projection("the respond command or response definition is missing")
-    respond_properties = respond_schema.get("properties")
-    if not isinstance(respond_properties, dict):
-        fail_projection("the respond command is not an object schema")
-
-    properties["command"] = {"$ref": "#/$defs/RespondPlanInteractionCommand"}
-    interaction_id_schema = respond_properties.get("interaction_id")
-    if not isinstance(interaction_id_schema, dict):
-        fail_projection("the respond command cannot bind the controlled interaction_id")
-    interaction_id_schema["const"] = interaction_id
-    interaction_id_schema["description"] = (
-        "当前受控 Workflow Continuation 唯一允许回答的真实 interaction_id"
-    )
-    respond_properties["response"] = {"$ref": f"#/$defs/{response_definition}"}
-
+    input_path: str | None = None
     if interaction_kind == "input":
         input_request = interaction.get("input_request")
         if not isinstance(input_request, dict):
-            fail_projection("the pending INPUT item has no typed input_request")
+            fail("the pending INPUT item has no typed input_request")
         input_path = str(input_request.get("path") or "").removeprefix("/")
-        answer_definition_by_field = {
-            "coverage_needs": "CoverageNeedsInputAnswer",
-            "premium_budget": "PremiumBudgetInputAnswer",
-            "profile_conflict_resolution": "ProfileConflictResolutionInputAnswer",
-        }
-        answer_definition = answer_definition_by_field.get(input_path)
-        if answer_definition is None:
-            fail_projection(f"unsupported INPUT path {input_path!r}")
-        response_properties = response_schema.get("properties")
-        if not isinstance(response_properties, dict):
-            fail_projection("the INPUT response definition has no object properties")
-        response_properties["answer"] = {"$ref": f"#/$defs/{answer_definition}"}
-
-    schema["description"] = (
-        f"当前轮只允许回答 interaction_id={interaction_id}、kind={interaction_kind} 的"
-        " Workflow Interaction；运行时仍使用完整保险方案输入模型复核。"
+        if input_path != "customer_context_answer":
+            fail(f"unsupported INPUT path {input_path!r}")
+    return _ControlledPlanInteraction(
+        interaction_id=interaction_id,
+        kind=interaction_kind,
+        input_path=input_path,
     )
-    return _prune_unreachable_schema_definitions(schema)
+
+
+def _model_operation_action(
+    branch_schema: Any,
+    *,
+    definitions: dict[str, Any],
+) -> str | None:
+    """读取一个 Pydantic 联合分支的 ``action`` 常量。"""
+
+    if not isinstance(branch_schema, dict):
+        return None
+    resolved = branch_schema
+    reference = branch_schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+        candidate = definitions.get(reference.removeprefix("#/$defs/"))
+        if not isinstance(candidate, dict):
+            return None
+        resolved = candidate
+    properties = resolved.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    action_schema = properties.get("action")
+    if not isinstance(action_schema, dict):
+        return None
+    action = action_schema.get("const")
+    return action if isinstance(action, str) and action else None
+
+
+def _project_plan_model_actions(
+    schema: dict[str, Any],
+    *,
+    allowed_actions: frozenset[str],
+) -> dict[str, Any]:
+    """把模型输入判别联合收窄到当前可信状态允许的 Action。
+
+    该函数只删除分支和不可达 ``$defs``，不会手写新字段，也不会把模型输入权限扩大到
+    ``PlanRecommendationModelInput`` 之外。若 Pydantic Schema 形状发生变化，它会立即
+    抛错并由 ServiceAgent 失败关闭，不能静默退回包含受控快捷 Action 的完整联合。
+    """
+
+    result = deepcopy(schema)
+    definitions = result.get("$defs")
+    properties = result.get("properties")
+    if not isinstance(definitions, dict) or not isinstance(properties, dict):
+        raise ValueError("insurance plan model input Schema requires properties/$defs")
+    operation_schema = properties.get("operation")
+    if not isinstance(operation_schema, dict):
+        raise ValueError("insurance plan model input Schema requires operation")
+    branches = operation_schema.get("oneOf")
+    if not isinstance(branches, list):
+        raise ValueError("insurance plan operation must be a discriminated union")
+
+    selected = [
+        branch
+        for branch in branches
+        if _model_operation_action(branch, definitions=definitions) in allowed_actions
+    ]
+    selected_actions = {
+        action
+        for branch in selected
+        if (action := _model_operation_action(branch, definitions=definitions))
+        is not None
+    }
+    if selected_actions != set(allowed_actions):
+        missing = sorted(set(allowed_actions) - selected_actions)
+        raise ValueError(f"insurance plan model actions are missing: {missing}")
+    operation_schema["oneOf"] = selected
+
+    discriminator = operation_schema.get("discriminator")
+    if isinstance(discriminator, dict):
+        mapping = discriminator.get("mapping")
+        if isinstance(mapping, dict):
+            discriminator["mapping"] = {
+                action: reference
+                for action, reference in mapping.items()
+                if action in allowed_actions
+            }
+    return _prune_unreachable_schema_definitions(result)
+
+
+def _insurance_plan_model_input_schema(
+    context: ServiceCapabilityModelSchemaContext,
+) -> dict[str, Any]:
+    """根据可信 Workflow Continuation 收窄浅层保险方案模型输入。
+
+    普通请求只看到标准 Lifecycle Action；四个 ``respond_*`` 快捷 Action 全部隐藏。可信
+    Workflow Continuation 存在时，则只展示与当前唯一待答项相符的一个浅层回答 Action，
+    不再把 ``interaction_id``、``kind`` 和 ``answer.field`` 交给模型填写。
+    """
+
+    controlled = _controlled_plan_interaction(context)
+    if controlled is None:
+        allowed_actions = frozenset(
+            {
+                "start",
+                "status",
+                "interactions",
+                "advance",
+                "suspend",
+                "resume",
+                "cancel",
+            }
+        )
+        description = "当前没有受控 Workflow Continuation，只允许标准 Lifecycle Action。"
+    else:
+        action_by_kind = {
+            "input": "respond_customer_context",
+            "confirmation": "respond_confirmation",
+            "review": "respond_review",
+            "selection": "respond_selection",
+        }
+        allowed_actions = frozenset({action_by_kind[controlled.kind]})
+        description = (
+            f"当前轮只允许回答 interaction_id={controlled.interaction_id}、"
+            f"kind={controlled.kind} 的 Workflow Interaction；真实 ID 和固定回答外壳由"
+            " Runtime 注入。"
+        )
+
+    projected = _project_plan_model_actions(
+        context.full_input_schema,
+        allowed_actions=allowed_actions,
+    )
+    projected["description"] = description
+    return projected
+
+
+def _insurance_plan_model_input_adapter(
+    context: ServiceCapabilityModelInputContext,
+) -> ServiceCapabilityModelInputConversion:
+    """把浅层保险方案模型操作转换成权威 Capability 输入。
+
+    普通 Lifecycle Action 只从 ``operation`` 移到 ``command``。受控回答则根据 Runtime
+    重新加载的 Continuation 和 Run 快照注入真实 ``interaction_id``、回答 ``kind`` 和
+    Input ``field``。本函数不读取 Repository、不调用 Workflow，也不推断客户事实；完整
+    结果还会由公共 Runtime 使用 ``PlanRecommendationCapabilityInput`` 再校验。
+    """
+
+    if not isinstance(context.model_input, PlanRecommendationModelInput):
+        raise TypeError("insurance plan adapter requires PlanRecommendationModelInput")
+    operation = context.model_input.operation
+    standard_command_types = (
+        StartPlanCommand,
+        StatusPlanCommand,
+        ListPlanInteractionsCommand,
+        AdvancePlanCommand,
+        SuspendPlanCommand,
+        ResumePlanCommand,
+        CancelPlanCommand,
+    )
+    if isinstance(operation, standard_command_types):
+        authoritative = PlanRecommendationCapabilityInput(command=operation)
+        return ServiceCapabilityModelInputConversion(
+            capability_input=authoritative.model_dump(mode="json"),
+            path_mappings=(
+                ServiceCapabilityModelInputPathMapping(
+                    model_prefix=("operation",),
+                    capability_prefix=("command",),
+                ),
+            ),
+        )
+
+    controlled = _controlled_plan_interaction(context)
+    if controlled is None:
+        raise ValueError(
+            "controlled insurance plan response requires Workflow Continuation"
+        )
+
+    if isinstance(operation, RespondCustomerContextModelOperation):
+        if controlled.kind != "input" or controlled.input_path != "customer_context_answer":
+            raise ValueError("customer context response does not match pending interaction")
+        answer_value = CustomerContextAnswerBatch.model_validate(
+            operation.model_dump(mode="python", exclude={"action"})
+        )
+        response: PlanInteractionAnswer = PlanInputInteractionAnswer(
+            kind="input",
+            answer=CustomerContextInputAnswer(
+                field="customer_context_answer",
+                value=answer_value,
+            ),
+        )
+        path_mappings = (
+            ServiceCapabilityModelInputPathMapping(
+                model_prefix=("operation",),
+                capability_prefix=("command", "response", "answer", "value"),
+            ),
+        )
+        controlled_paths = (
+            ("command", "action"),
+            ("command", "interaction_id"),
+            ("command", "response", "kind"),
+            ("command", "response", "answer", "field"),
+        )
+    elif isinstance(operation, RespondConfirmationModelOperation):
+        if controlled.kind != "confirmation":
+            raise ValueError("confirmation response does not match pending interaction")
+        response = PlanConfirmationInteractionAnswer(
+            kind="confirmation",
+            approved=operation.approved,
+            rejection_reason=operation.rejection_reason,
+        )
+        path_mappings = (
+            ServiceCapabilityModelInputPathMapping(
+                model_prefix=("operation",),
+                capability_prefix=("command", "response"),
+            ),
+        )
+        controlled_paths = (
+            ("command", "action"),
+            ("command", "interaction_id"),
+            ("command", "response", "kind"),
+        )
+    elif isinstance(operation, RespondReviewModelOperation):
+        if controlled.kind != "review":
+            raise ValueError("review response does not match pending interaction")
+        response = PlanReviewInteractionAnswer.model_validate(
+            {
+                "kind": "review",
+                **operation.model_dump(mode="python", exclude={"action"}),
+            }
+        )
+        path_mappings = (
+            ServiceCapabilityModelInputPathMapping(
+                model_prefix=("operation",),
+                capability_prefix=("command", "response"),
+            ),
+        )
+        controlled_paths = (
+            ("command", "action"),
+            ("command", "interaction_id"),
+            ("command", "response", "kind"),
+        )
+    elif isinstance(operation, RespondSelectionModelOperation):
+        if controlled.kind != "selection":
+            raise ValueError("selection response does not match pending interaction")
+        response = PlanSelectionInteractionAnswer(
+            kind="selection",
+            selected_candidate_id=operation.selected_candidate_id,
+        )
+        path_mappings = (
+            ServiceCapabilityModelInputPathMapping(
+                model_prefix=("operation",),
+                capability_prefix=("command", "response"),
+            ),
+        )
+        controlled_paths = (
+            ("command", "action"),
+            ("command", "interaction_id"),
+            ("command", "response", "kind"),
+        )
+    else:
+        raise TypeError(
+            f"unsupported insurance plan model operation: {type(operation).__name__}"
+        )
+
+    authoritative = PlanRecommendationCapabilityInput(
+        command=RespondPlanInteractionCommand(
+            action="respond",
+            interaction_id=controlled.interaction_id,
+            response=response,
+        )
+    )
+    return ServiceCapabilityModelInputConversion(
+        capability_input=authoritative.model_dump(mode="json"),
+        path_mappings=path_mappings,
+        runtime_controlled_paths=controlled_paths,
+    )
 
 
 def build_insurance_plan_service_registration(service: InsuranceService):
@@ -783,14 +1134,19 @@ def build_insurance_plan_service_registration(service: InsuranceService):
         capability_id=INSURANCE_PLAN_PRIMARY_CAPABILITY_ID,
         version=INSURANCE_PLAN_PRIMARY_CAPABILITY_VERSION,
         description=(
-            "启动或继续保险方案推荐主任务。该能力会按固定 DAG 读取并审核客户档案、"
-            "分析保障缺口、收集年度保费预算、分配保额、试算中国平安产品，并核验投保、"
-            "核保和理赔条件。capability_input.command 使用 action 判别联合：start 创建"
+            "启动或继续保险方案推荐主任务。该能力会按五个阶段加载并核对正式客户档案与"
+            "存量保单、在最多三轮内补全关键客户信息、设计并确认客观方案、在最多五次"
+            "完整运行内调整主观方案，最后输出最终方案、销售话术、假设账本和下一步行动。"
+            "V15 的产品快照首轮由本地临时目录确定性生成并在同一任务内复用；最终销售话术"
+            "中的 product_explanations 按最终方案的 plan_line_id 逐条关联。"
+            "capability_input.operation 使用 action 判别联合：start 创建"
             "新主任务，并且必须携带用户明确提供或确认的 customer_id；缺失时不要调用"
             "不完整的 start，也不要借用旧焦点，应先使用 service_request_user_input 询问。"
-            "已有 run 时选择 status、interactions、respond、advance、suspend、resume 或 "
-            "cancel。respond 必须使用最近输出中的真实 interaction_id，并按 INPUT、"
-            "CONFIRMATION、REVIEW 或 SELECTION 的强类型回答结构提交。"
+            "已有 run 且不是在回答待答项时，选择 status、interactions、advance、suspend、"
+            "resume 或 cancel。可信 Workflow Continuation 存在时，Schema 只展示对应的"
+            " respond_customer_context、respond_confirmation、respond_review 或"
+            " respond_selection 浅层操作；真实 Interaction ID 和固定回答外壳由 Runtime"
+            " 注入。"
         ),
         input_model=PlanRecommendationCapabilityInput,
         output_model=PlanRecommendationCapabilityOutput,
@@ -811,29 +1167,38 @@ def build_insurance_plan_service_registration(service: InsuranceService):
         service_id=INSURANCE_PLAN_SERVICE_ID,
         version=INSURANCE_PLAN_SERVICE_VERSION,
         description=(
-            "为指定客户制定可恢复、可人工审核的保险方案。服务内部管理主 Workflow 和"
-            "其定价 Subworkflow，Lead Agent 只需把用户关于保险方案推荐的原话交给本服务。"
+            "为指定客户制定可恢复、可人工审核的保险方案。服务内部管理一份主 Workflow、"
+            "一份客观方案设计 child Workflow 和一份主观方案调整 child Workflow；"
+            "Lead Agent 只需把用户关于保险方案推荐的原话交给本服务。"
         ),
         exposure=ServiceExposure.LEAD_AND_INTERNAL,
         agent=ServiceAgentDefinition(
             model_name=None,
-            prompt_version="insurance-plan-service-agent-v6",
+            prompt_version="insurance-plan-service-agent-v8",
             system_prompt=(
                 "你是保险方案推荐服务内部的 ServiceAgent。你只负责判断如何操作本服务的"
                 "完整 Primary Capability，不直接生成保险方案，不直接调用 Workflow Node。"
                 "实例和 Run 目标全部由 target_policy 根据持久化状态确定；Tool Schema 不会"
                 "提供 invocation_id、run_id 或 start_new_invocation，你不得在参数中补写或"
-                "猜测这些字段。所有业务参数都放在 capability_input.command 中；"
+                "猜测这些字段。所有业务参数都放在 capability_input.operation 中；"
                 "selection_reason 只在 Capability Tool 参数根填写一次，绝不能放进 "
-                "capability_input。首次明确要求制定方案时使用 command.action=start，且"
+                "capability_input。首次明确要求制定方案时使用 operation.action=start，且"
                 " customer_id 必须来自用户本轮明确提供或确认的客户编码。若用户没有给出"
                 "编码，必须调用 service_request_user_input 询问，不能从旧焦点、其它实例、"
                 "历史示例或常识猜一个编码。已有待答项时，"
                 "除非用户明确要求为另一位客户新建独立方案，否则不得再次 start。用户正在"
-                "回答 pending_interactions 时，使用 command.action=respond，并逐字采用"
-                "当前动态 Schema 用 const 固定的真实 interaction_id；task_id 由 Runtime"
-                "定位，不在 Capability 输入中，不得自行增加。response.kind 必须与真实"
-                " Interaction kind 一致，Input answer.field 必须与 InputRequest.path 一致。"
+                "回答 pending_interactions 时，只使用当前动态 Schema 展示的一个"
+                " respond_* 操作；interaction_id、response.kind 和 Input answer.field 都由"
+                " Runtime 根据可信 Continuation 注入，模型不得自行增加。阶段二的 INPUT"
+                " 使用 respond_customer_context，一次回答可以同时补充本轮"
+                "询问的多个客户字段；不得另造 coverage_needs、premium_budget 或旧版档案"
+                "冲突回答。参数结构示例（只示范 JSON 层级，不要复制占位符）："
+                '{"capability_input":{"operation":{'
+                '"action":"respond_customer_context","round_number":1}},'
+                '"selection_reason":"对应当前待答交互"}。'
+                "实际客户字段与 round_number 放在 operation 中。Confirmation 拒绝时可以"
+                "填写 rejection_reason，Runtime 会把它留在 Capability Attempt 审计中，"
+                "但不会把它当作新的 Workflow 输入。"
                 "不得替用户接受 Review、确认或编造输入。用户只是询问进度时用 status，"
                 "需要重新读取问题时用 interactions；只有状态可推进且没有待答交互时才用"
                 " advance。无法唯一确定实例时调用 service_request_user_input。"
@@ -844,9 +1209,9 @@ def build_insurance_plan_service_registration(service: InsuranceService):
             max_tool_calls=6,
             max_recent_runs=12,
             timeout_seconds=120,
-            # 当前保险环境使用的 DeepSeek OpenAI 兼容入口尚未确认支持 Provider ``strict``。
-            # 因此本服务暂时关闭；本地完整 Pydantic 校验和修正协议始终生效。
-            strict_tool_schema=False,
+            # 显式开启 Provider ``strict`` Tool Schema，减少不完整或非法的 Tool arguments；
+            # 本地完整 Pydantic 校验和修正协议仍然生效。
+            strict_tool_schema=True,
         ),
         capabilities=(capability,),
     )
@@ -1247,7 +1612,7 @@ def build_insurance_plan_service_registration(service: InsuranceService):
                         fingerprint=fingerprint,
                         instruction=(
                             "必须使用 reply_to_continuation 中刚展示且仍为 PENDING 的真实 "
-                            "interaction_id，并保留用户回答语义。"
+                            "interaction_id，并保留保险销售人员回答的语义。"
                         ),
                         candidates=candidates,
                         allowed_actions=("respond",),
@@ -1351,6 +1716,39 @@ def build_insurance_plan_service_registration(service: InsuranceService):
                     required_interaction_ids=(pending_interaction.id,),
                     public_fallback="本次回答格式与当前真实问题不匹配，未执行提交。",
                 )
+            if (
+                isinstance(command.response, PlanReviewInteractionAnswer)
+                and command.response.decision is ReviewDecision.REVISE
+                and _requests_protected_subjective_change(command.response.instructions)
+            ):
+                interaction_task = await service.tasks.get_task(
+                    pending_interaction.task_id,
+                    owner_id=context.request.owner_id,
+                )
+                if (
+                    interaction_task is not None
+                    and interaction_task.task_name
+                    == PLAN_RECOMMENDATION_SUBJECTIVE_TASK_NAME
+                ):
+                    return TargetRejectedDecision(
+                        reason_code=TargetReasonCode.ACTION_CONFLICT,
+                        state_fingerprint=fingerprint,
+                        public_message=(
+                            "阶段四不能修改已经确认的客户事实、关注主题或预算。"
+                            "当前方案 Review 仍保留，请改为调整产品、责任、保额、期限、"
+                            "缴费或结构字段；如果必须改变客户上下文，请拒绝当前任务后"
+                            "启动一个新任务。"
+                        ),
+                        operator_summary=(
+                            "subjective review requested a protected context change; "
+                            "the Workflow interaction was not consumed"
+                        ),
+                        allowed_next_actions=(
+                            "修改业务方案字段",
+                            "接受当前方案",
+                            "拒绝当前任务后新建任务",
+                        ),
+                    )
         elif call.run_id is not None:
             target_run = next((run for run in runs if run.id == call.run_id), None)
         elif call.invocation_id is not None:
@@ -1577,8 +1975,9 @@ def build_insurance_plan_service_registration(service: InsuranceService):
             task = await service.start_plan_recommendation(
                 owner_id=context.request.owner_id,
                 customer_id=command.customer_id,
-                coverage_needs=command.coverage_needs,
-                premium_budget=command.premium_budget,
+                # 用户原话是由 Lead Adapter 写入的可信 ``ServiceRequest`` 字段。这里直接
+                # 传给根任务，避免 ServiceAgent 在 start 参数里转述、删减或改写需求。
+                initial_request_text=context.request.user_request,
                 thread_id=context.request.thread_id,
                 on_task_created=report_created_task,
             )
@@ -1606,9 +2005,7 @@ def build_insurance_plan_service_registration(service: InsuranceService):
                 side_effect_state=ServiceSideEffectState.STARTED,
                 workflow_task_id=task.id,
             )
-            if command.action == "status":
-                pass
-            elif command.action == "interactions":
+            if command.action == "status" or command.action == "interactions":
                 pass
             elif command.action == "respond":
                 pending = await service.tasks.get_pending_interactions(
@@ -1757,6 +2154,8 @@ def build_insurance_plan_service_registration(service: InsuranceService):
             subject_resolver=resolve_subject,
             target_policy=resolve_target,
             workflow_state_probe=probe_workflow_state,
+            model_input_model=PlanRecommendationModelInput,
+            model_input_adapter=_insurance_plan_model_input_adapter,
             model_input_schema_projector=_insurance_plan_model_input_schema,
         ),
     )

@@ -101,6 +101,104 @@ class FactSource(StrEnum):
     MODEL_INFERENCE_CONFIRMED = "model_inference_confirmed"
 
 
+class CustomerPrimaryType(StrEnum):
+    """客户判型使用的主类型。
+
+    一位客户在现实中可能同时符合多个类型，但 v12 方案推荐只使用一个
+    ``primary_type`` 作为本次分析的主要观察角度。这个枚举不是互斥的统计分类，也
+    不能据此反向推断年龄、收入、健康或家庭成员等客户事实。
+    """
+
+    FAMILY_WITH_CHILDREN = "family_with_children"
+    NEWLY_MARRIED_COUPLE = "newly_married_couple"
+    BUSINESS_OWNER = "business_owner"
+    HIGH_NET_WORTH_FAMILY = "high_net_worth_family"
+    EXISTING_CUSTOMER_TOP_UP = "existing_customer_top_up"
+    SINGLE_EARLY_CAREER = "single_early_career"
+    PRE_RETIREMENT_FAMILY = "pre_retirement_family"
+    OTHER = "other"
+
+
+class CustomerTrait(StrEnum):
+    """客户判型可以同时保留的辅助特征。
+
+    ``CustomerTrait`` 只帮助销售人员理解主类型为什么可能不够完整。当前
+    ``CustomerType.secondary_traits`` 暂未启用，因此这里只保留类型定义，供未来恢复字段
+    时使用；恢复后也不能直接用它们决定产品、保额或预算。
+    """
+
+    YOUNG_CHILDREN = "young_children"
+    MULTIGENERATIONAL_RESPONSIBILITY = "multigenerational_responsibility"
+    SINGLE_INCOME = "single_income"
+    VARIABLE_INCOME = "variable_income"
+    HIGH_DEBT = "high_debt"
+    HIGH_INCOME = "high_income"
+    HEALTH_CONCERN = "health_concern"
+    RETIREMENT_NEAR = "retirement_near"
+    EXISTING_COVERAGE_GAP = "existing_coverage_gap"
+
+
+class CustomerType(_StrictInsuranceProfileModel):
+    """客户判型结果的正式数据结构。
+
+    当前业务只使用 ``primary_type`` 作为单一主类型；``secondary_traits`` 暂时不用，
+    相关字段和校验先保留为注释，后续需要启用时再重新评估候选比较和唯一性规则。
+    客户判型只是分类结果，不会自动补写客户档案中的其它字段。
+    """
+
+    primary_type: CustomerPrimaryType
+
+    # 暂不启用：当前方案推荐的候选比较、去重和 Handler 逻辑只需要 primary_type。
+    # 保留以下定义，后续真正使用 secondary_traits 时再恢复，并同步检查相关唯一性规则。
+    # secondary_traits: tuple[CustomerTrait, ...] = ()
+    #
+    # @model_validator(mode="after")
+    # def validate_unique_traits(self) -> CustomerType:
+    #     """避免同一个辅助特征被重复保存并造成展示或比较歧义。"""
+    #
+    #     if len(self.secondary_traits) != len(set(self.secondary_traits)):
+    #         raise ValueError("customer secondary traits must be unique")
+    #     return self
+
+
+class FocusTopicKind(StrEnum):
+    """一次保险咨询可以锁定的稳定主题。"""
+
+    COMPREHENSIVE_PROTECTION = "comprehensive_protection"
+    CRITICAL_ILLNESS = "critical_illness"
+    MEDICAL = "medical"
+    ACCIDENT = "accident"
+    DEATH_RESPONSIBILITY = "death_responsibility"
+    CHILD_EDUCATION = "child_education"
+    RETIREMENT = "retirement"
+    WEALTH_MANAGEMENT = "wealth_management"
+    LEGACY_PLANNING = "legacy_planning"
+    POLICY_TOP_UP = "policy_top_up"
+    OTHER = "other"
+
+
+class FocusTopic(_StrictInsuranceProfileModel):
+    """一次咨询的核心主题、辅助主题和销售人员说明。
+
+    正式 ``CustomerProfile`` 可以保存该字段，以支持以后由用户明确发起的写回操作；
+    保险方案推荐 v12 使用的是任务内快照，不会自动更新这里的正式值。
+    """
+
+    primary_topic: FocusTopicKind
+    supporting_topics: tuple[FocusTopicKind, ...] = ()
+    salesperson_statement: str | None = Field(default=None, max_length=2_000)
+
+    @model_validator(mode="after")
+    def validate_topics(self) -> FocusTopic:
+        """辅助主题必须唯一，也不能重复本次核心主题。"""
+
+        if len(self.supporting_topics) != len(set(self.supporting_topics)):
+            raise ValueError("focus supporting topics must be unique")
+        if self.primary_topic in self.supporting_topics:
+            raise ValueError("primary focus topic must not repeat as supporting topic")
+        return self
+
+
 class CoverageDimension(StrEnum):
     """家庭汇总保障需求使用的八个固定业务维度。
 
@@ -349,6 +447,12 @@ class CustomerProfileFacts(_StrictInsuranceProfileModel):
     household_name: str = Field(min_length=1)
     marital_status: str | None = None
     education_planning_intent: bool | None = None
+    # ``customer_type`` 是正式档案可选事实。方案推荐只在任务快照中判型，除非以后由
+    # 用户明确调用客户档案写入能力，否则不会把任务内结果自动写回这里。
+    customer_type: CustomerType | None = None
+    # ``focus_topic`` 在正式档案中只是一个可选的最近确认主题；v12 每个新任务都会使用
+    # 自己的任务内主题，不能把这里的历史值静默当成本次已经确认的主题。
+    focus_topic: FocusTopic | None = None
     members: list[FamilyMember] = Field(default_factory=list)
     financial: FinancialProfile = Field(default_factory=FinancialProfile)
     # ``None`` 表示尚未收集现有保障，绝不能强制转换为空列表，否则会制造出

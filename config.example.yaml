@@ -15,7 +15,7 @@
 # ============================================================================
 # Bump this number when the config schema changes.
 # Run `make config-upgrade` to merge new fields into your local config.yaml.
-config_version: 16
+config_version: 17
 
 # ============================================================================
 # Logging
@@ -57,6 +57,20 @@ token_budget:
 # the server default of 100. Raise this only if you legitimately run very
 # deeply nested subagent graphs.
 max_recursion_limit: 1000
+
+
+# ============================================================================
+# Business Domain Configuration
+# ============================================================================
+# business 包复用项目现有 config.yaml，但使用自己的强类型 Model 校验这一段。当前存量
+# 保单接口没有认证字段；以后真实接口需要认证时，应通过明确的新配置增加，不能把秘密写进
+# Workflow 输入、任务快照或日志。
+business:
+  insurance:
+    plan_recommendation:
+      existing_policy_api:
+        url: http://127.0.0.1:8080/customer-existing-policy-snapshot
+        timeout_seconds: 30
 
 
 # ============================================================================

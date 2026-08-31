@@ -20,79 +20,53 @@ DeerFlow、FastAPI 或任何宿主应用。
 - 相互独立的客户可见版和内部诊断版报告 Schema；
 - 家庭汇总的疾病、医疗、伤残、护理、身故、财富管理、养老储蓄、传承储备八维
   `coverage_needs`；
-- 可恢复的方案推荐任务：档案 Review、年度预算、已有保障核对、可调整目标的
-  单平衡档保额分配 Review、中国平安具体产品保费试算 Review、理赔核验和最终方案；
+- 可恢复的方案推荐 v15：加载并确认客户档案和存量保单、最多三轮补全客户上下文、
+  客观方案设计、主观方案调整、完整人工 Review 和最终交付；
 - Mock 外部数据 Adapter 和合成开发数据。
 
 六维保障检视仍不提供经过验证的行业参数、产品推荐或正式报价，其报告继续使用
-DRAFT/演示口径。方案推荐是单独的当前演示任务：按业务要求由 LLM 使用既有知识生成
-中国平安具体产品、保费和条款说明，不联网，也不查询产品、费率或条款数据库；生成
-结果的引用安全和派生金额由 Python 校验，业务偏差以警告形式进入 Review。
+DRAFT/演示口径。方案推荐是独立的 v15 实验任务：存量保单由配置的 HTTP API 按
+`customer_id + as_of` 读取，并在同一任务中冻结来源快照和规范化快照；可选产品和价格基础
+由 Python Handler 从本地临时目录确定性生成一次中国平安快照，并在同一任务的后续 Run 复用。
+节点级模型输入通过各 Node 的封闭 `node_context` 投影提供；引用安全、快照、未来年度保费、
+预算和派生金额由 Python Handler 校验。产品部分仍不冒充真实产品目录、正式报价、正式核保或
+正式理赔结论。
 
-## 方案推荐的目标与分配口径
+## 方案推荐 v15 的三份 Workflow
 
-方案推荐 V9 延续 V3 的单平衡档和可调整目标口径，不把档案
-`coverage_needs.target_amount` 当作不可改变的推荐结果。档案金额是本次咨询开始时的
-基线；当前只生成一个 `balanced` 平衡档，根据客户偏好、家庭收入负债、年龄、健康、
-职业、已有保障和保费预算形成建议。模型不重复填写可计算的维度合计、成员姓名、已有
-保障分摊、责任范围或保费合计；`_allocation_handler` 和
-`_premium_calculation_handler` 从实际分配行及已确认上游事实计算这些字段。调整依据
-与理由允许缺失，缺失时生成 `validation_warnings`，不得为了通过 Schema 编造依据。
-调整后目标只保存在当前方案中，Workflow 不自动回写客户档案；最终报告只可建议客户
-另行发起档案更新。
+v15 采用断代结构，只注册下面三份 `TaskDefinition`，不恢复 v14、v13、v12 及更早任务：
 
-V2 曾尝试在一次 Tool Call 中生成基础、平衡、充分三套完整八维方案。实际 Provider 在
-两万余字符处返回 `finish_reason=length`，导致 Tool arguments JSON 被截断。V3 为优先
-跑通完整流程，不增加 DAG 节点，只生成一套完整平衡档；保费、理赔和最终报告也只处理
-这一档。以后若恢复多档，必须使用分步生成和确定性汇总，不能直接恢复单次三档输出。
+| Workflow | 节点数 | 负责范围 | 循环上限 |
+| --- | ---: | --- | ---: |
+| `insurance-plan-recommendation/15` | 9 | 加载、确认、客户上下文补全、调用两个 child、最终交付 | 客户补全 3 轮；上下文 Review 3 个 Candidate |
+| `insurance-plan-objective-design/15` | 6 | G02、G03、G04/G05、基础 G07、确定性产品快照和 G06 | 3 个完整 Workflow Run |
+| `insurance-plan-subjective-adjustment/15` | 5 | G07、G10、方案调整、重新计算和人工 Review | 5 个完整 Workflow Run |
 
-阶段 1 的档案修改必须留在 `review-profile-draft` 任务草稿中，且只修改用户明确指定的
-字段。用户只调整年收入时，不得自动联动身故、伤残或其它档案目标；派生目标变化由后续
-保额分配形成方案建议。若活动档案 Review 期间从客户档案 Service、HTTP、Candidate 接受
-或外部权威同步尝试写正式文档，`PlanReviewCustomerProfileWritePolicy` 会按同一 owner 和
-customer 查找真实持久化任务并统一阻止。保护不再依赖 Lead Agent 是否选对某个 Tool 或
-当前 thread 焦点；真正的 `archive-profile` 只能携带匹配方案任务的受控写入用途归档。
+主 Workflow 先并行取得正式客户档案快照和存量保单快照。二者不一致时保留两份原值，向
+保险销售人员展示差异，并明确本次计算采用存量保单快照。阶段二只在任务快照中补全客户
+信息，同时完成 `M01` 客户判型、`S01` 主题锁定和 `S02` 保费水温；三轮后高风险字段仍
+缺失会结束任务。补全内容不会自动写回正式 `CustomerProfile`。
 
-用户接受档案后，`archive-profile` 仍执行乐观锁。V9 保留 V4 的冲突恢复：正式档案
-版本发生变化时不再直接让任务失败，也不会忽略版本继续覆盖，而是按原始快照、已接受
-草稿和最新档案形成顶层三方合并候选，完整展示并再次取得用户确认。确认期间再次发生
-并发变化时会基于新版本重复上述确认过程。
+客观 child 只做加保。`CustomerProfile.coverage_needs.*.target_amount` 是比较基线，不是
+要求模型机械凑齐的不可变合计。AI 只提交需要判断的保额、产品和结构选择；Handler 回填
+成员、产品、已有保障、缺口、稳定 ID、保费、合计、warnings 和 fingerprint。G03 始终称为
+“初步可投性判断”。产品必须来自同一任务冻结的 `ProductOfferSnapshot`。
 
-V6 起将“数据安全”和“方案质量”分开处理，V9 原样保留这些边界：
+G06 是明确的 `calculate-premium` 节点。已有未来年度保费只统计当前有效且未来十二个月仍
+需缴纳的金额，缴清和已完成趸缴不计入，月缴、季缴、半年缴和年缴按实际剩余期数计算。
+预算判断使用：
 
-- 未知客户、成员或分配行 ID、重复的核心引用、负数金额、预算上下界颠倒、受保护档案
-  字段写入和并发覆盖仍会终止，因为系统无法安全解释或保存这些数据；
-- 产品公司继续由 `Literal["中国平安"]` 强制限定，不因业务规则精简而放开；
-- 同一维度的 `adjusted_target_amount` 由 Python 汇总实际
-  `allocated_target_amount`，维度级已有保障来自已确认档案快照；模型不再填写行级
-  已有保障、行级缺口或 `allocation_scope`；
-- 缺失维度会补为空结果，成员未覆盖、调整因素/理由缺失、计划新增超过计算缺口、预计
-  或实际预算超限会写入 `validation_warnings`；
-- 产品未完整覆盖计划新增分配行、引用零新增行、被保险人与成员级分配行不一致，以及
-  理赔说明没有覆盖全部产品，也只形成警告并继续；
-- Review 和最终报告保留上述警告，让客户决定接受还是修改。
+`已有未来年度保费 + 新增方案年度保费 <= maximum_amount × 1.50`
 
-V9 继续保留阶段 4 的完整用户展示。`_premium_calculation_handler` 使用规范化后的
-`PremiumPlanOption.products` 按档案成员顺序逐项生成具体产品表，展示中国平安产品名称、
-类别、关联保障维度/责任、保额或领取目标、首年/续期保费、缴费/保障期限和配置作用。
-八维覆盖状态由产品真实 `allocation_line_ids` 与计划新增分配行比较得出，不再根据
-阶段 3 存在某个维度就直接显示为产品已覆盖。等待 Review 的适配层仍只投影
-`interaction.prompt`，不会重新暴露完整任务快照。
+主观 child 可以调整所有业务方案字段，但不能修改已确认的客户事实、关注主题和预算。G10
+只有同时引用冻结事实和当前产品或责任、能够直接说明的严重冲突才阻止通过；一般建议和
+资料不足只进入 warning。每次调整后都会重新校验产品引用、只加保、初步可投性、G10、保费
+和预算，并在 Review 中逐项展示产品、成员、责任、保额、保费、保障期和缴费期。
 
-V9 保留“保额分配 → 保费试算”的独立
-`insurance-plan-pricing-convergence` Subworkflow。Subworkflow 的输入是已经归档的档案、
-已确认预算和已有保障三份强类型快照，正式结果固定为 `CoveragePricingResult`，同时
-包含 `allocation_table` 与 `premium_calculation`。内部 `allocate-coverage` 使用 Node
-Convergence，只修改当前保额分配；整个 Subworkflow 使用 Workflow Convergence，保费
-Review 提出修改时由 `WorkflowSupervisor` 创建新的完整 Workflow Run，旧分配和试算
-继续作为审计记录保留。主 Workflow 只读取通过 `result_model` 校验并被接受的正式结果，
-不再依靠回退步骤 ID 清空旧节点。
-
-档案已有保障与有效保单不一致、保单责任可能跨多个维度、保额缺失或保单列表未知时，
-`confirm-existing-coverage` 默认采用已经过档案 Review 的维度级金额并记录警告，不再
-强制暂停。客户如主动提交确认则采用确认值；成员归属只是可选资料，不要求加总严格还原
-家庭总额。系统只对无歧义的定期寿险、重疾险和医疗险类别做直接金额核对，不凭保单类别
-猜测意外险、终身寿险、年金险或增额终身寿险应计入哪个维度。
+最终 `FinalInsurancePlanDeliverable` 包含已审核的最终方案、供销售人员使用的 S07 话术（每条产品
+解释保留对应的 `plan_line_id`）、
+M03 假设账本、M04 下一步行动、warnings 和快照引用。所有临时保单、产品、方案和 Candidate
+只保存在 `TaskRepository`；本流程没有 `archive-profile` 节点，也没有正式客户档案写回。
 
 ## 目录说明
 
@@ -104,8 +78,8 @@ Review 提出修改时由 `WorkflowSupervisor` 创建新的完整 Workflow Run�
 - `adapters.py`：外部客户数据端口和确定性 Mock。
 - `mock_data.py`：仅用于开发和测试的合成数据。
 - `coverage_review/`：任务定义、LLM Tool Schema、确定性六维公式和报告生成契约。
-- `plan_recommendation/`：真实档案读写、Convergence 评价、保额/保费 Subworkflow、
-  理赔 Schema 和方案推荐静态 DAG。
+- `plan_recommendation/`：三个 v15 `TaskDefinition`、存量保单 HTTP Adapter、封闭数据合同、
+  确定性规则、两个 Subworkflow MAPPER、Convergence 评价和最终交付。
 - `plan_service.py`：把整张方案主 Workflow 注册为服务 Primary Capability。
 - `service.py`：聚合全部已关联记忆模块并连接 Adapter 和工作流的应用服务。
 
@@ -130,7 +104,8 @@ Python 集合迭代顺序，也不能通过放宽 `WorkflowAgent` 对普通 JSON
 
 ## 启动期记忆模块装配
 
-`initialize_insurance_service()` 接收 `memory_module_factories`。每个 Factory 使用同一个
+`initialize_insurance_service()` 接收强类型 `business_config` 和 `memory_module_factories`。
+前者用于装配存量保单 HTTP 来源；后者的每个 Factory 使用同一个
 `SubjectMemoryRepository` 创建独立模块，随后由 `InsuranceService` 构造
 `SubjectMemoryCatalog` 并冻结，再一次性交给 `WorkflowTaskService`。传入空元组会启动
 零模块服务；默认集合目前只包含 `CustomerProfileMemoryModule`。

@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 | --- | --- |
 | 状态 | 已生效，已完成业务 Tool 早期完整方案的第二轮逐项验收 |
-| 版本 | 2.8 |
-| 最近更新 | 2026-08-24 |
+| 版本 | 2.10 |
+| 最近更新 | 2026-08-30 |
 | 主要适用范围 | `business/` 内由 LLM 选择、填参或消费结果的 Tool、Service Capability、Workflow Tool 和业务 Adapter |
-| 当前验证基础 | `ServiceAgent`、Workflow Skill/Dispatch/Subworkflow（含确定性 Input Mapper）、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
+| 当前验证基础 | `ServiceAgent`（含模型输入到权威输入的确定性转换、Request Receipt/Invocation 租约续租）、Workflow Skill/Dispatch/Subworkflow（含坏 JSON 安全修正与确定性 Input Mapper）、AI Evaluator、保险方案与教学服务的静态全量检视，以及保险方案真实对话故障 |
 | 后续工作 | 依照项目测试安排做动态验证；发现新的跨业务规律时继续修订 |
 
 ## 1. 为什么需要这份指南
@@ -97,8 +97,9 @@ flowchart TD
 
 ### 5.1 结构约束必须只有一个权威来源
 
-模型可见 Schema、运行时校验和 Handler 接收的业务结构，必须由同一份类型化 Model 推导。
-在当前业务代码中，通常以 Pydantic `input_model` 为权威来源。
+Handler 真正接收和执行的业务结构只能有一份权威合同。在当前业务代码中，它通常是 Pydantic
+`input_model`。模型可见 Schema 默认也由它生成；只有按 5.4.1 配置确定性浅层转换时，模型
+Schema 才由独立的 `model_input_model` 生成，但后者不能取代权威执行合同。
 
 必须做到：
 
@@ -106,7 +107,8 @@ flowchart TD
 - 需要拒绝未知字段的输入边界使用 `extra="forbid"`；
 - 必填、可选、数值范围、枚举、字符串长度和跨字段关系写进 Model；
 - Handler 只接收已经通过完整 Model 校验的对象；
-- Tool Schema 从该 Model 生成，不能再手写一份看起来相同的字段树；
+- 没有模型输入转换器时，Tool Schema 从该权威 Model 生成，不能再手写一份看起来相同的
+  字段树；
 - 修改 Model 时，同步核对 description、Prompt、示例、错误反馈和测试。
 
 禁止出现下面这种三方冲突：
@@ -117,13 +119,25 @@ flowchart TD
 
 这种冲突不是“模型不够聪明”，而是系统给出了互相矛盾的合同。应先统一合同，再评估模型。
 
+如果权威 Capability 输入为了内部调用、审计或 Handler 复用必须保留较深结构，可以另外定义
+一份封闭的 `model_input_model`。这不表示出现了两个执行权威：
+
+- `ServiceCapabilityDefinition.input_model` 始终是 Handler 前唯一的权威输入合同；
+- `model_input_model` 只定义 LLM 实际填写什么；
+- 两者之间必须由公共 Runtime 管理的确定性转换器连接；
+- Tool Schema 必须从 `model_input_model` 生成，转换结果仍必须通过权威 `input_model`；
+- 禁止手写两份相似 Schema 后依靠人工保持同步。
+
+具体转换规则见 5.4.1。
+
 ### 5.2 业务联合类型应使用明确判别字段
 
 当一个 Tool 支持多种 Action 或多种回答时，应当使用判别联合，让结构和状态一一对应。例如：
 
-- `command.action = "start" | "respond" | "status"`；
+- 模型侧 `operation.action = "start" | "respond_customer_context" | "status"`；
+- 权威侧 `command.action = "start" | "respond" | "status"`；
 - `response.kind = "input" | "confirmation" | "review" | "selection"`；
-- `answer.field = "customer_id" | "premium_budget" | ...`。
+- 权威回答侧 `answer.field = "customer_context_answer" | ...`。
 
 每个分支只保留该分支合法的字段。不要设计成十几个全部可选的字段，再依靠 Prompt 说明
 “选择 A 时不要填 B”。后者会产生大量结构上可表达、业务上却非法的组合。
@@ -144,21 +158,18 @@ flowchart TD
 
 ### 5.4 模型看到的结构应当尽可能小，但不能改变真实权限
 
-完整业务 Model 可以支持多个 Action；当前状态可能只允许其中一个。例如已经存在唯一的
-`premium_budget` Input Interaction 时，模型只需要看到：
-
-- `action="respond"`；
-- 当前真实 `interaction_id`；
-- `response.kind="input"`；
-- `answer.field="premium_budget"`；
-- `AnnualPremiumBudget` 的字段。
+完整业务 Model 可以支持多个 Action；当前状态可能只允许其中一个。例如已经由可信
+Continuation 唯一确定“正在回答客户信息补全”时，模型只需要看到浅层
+`operation.action="respond_customer_context"` 和本轮真实业务字段。`interaction_id`、权威
+`command.action="respond"`、`response.kind` 和 `answer.field` 都已经由 Runtime 确定，不应再
+要求模型复制。
 
 可以通过 `model_input_schema_projector` 一类扩展点动态收窄模型可见 Schema，但必须满足：
 
 - 只根据 Repository、受控 Continuation 等可信状态收窄，不能只根据用户文字猜状态；
 - 把已经确定的常量写成 `const` 或单值枚举；
 - 删除不可达分支和无用 `$defs`，减少模型阅读负担；
-- Runtime 仍使用完整 `input_model` 和最新持久化状态重新校验；
+- Runtime 仍使用完整权威 `input_model` 和最新持久化状态重新校验；
 - Schema 投影只减少选择范围，不授予权限，也不能跳过 TargetPolicy；
 - 无法可靠确定唯一状态时，可以不做投影并使用完整 Schema，或进入确定性的
   Selection/Input 流程；
@@ -166,6 +177,73 @@ flowchart TD
   字段、删除必填字段、留下失效 `$ref`，也没有重新引入 `Any`、裸 `dict` 或开放对象；
 - 投影器执行异常或返回不安全 Schema 时必须在 Handler 之前失败关闭，不能静默回退到更宽的
   Schema。否则一个代码缺陷会被伪装成“让模型多猜几个分支”。
+
+### 5.4.1 模型输入到权威 Capability 输入必须使用公共确定性转换层
+
+当模型可见协议需要比权威 Capability 输入更浅时，应把公共机制放在 Service Runtime，把
+领域字段映射放在具体业务模块。只在文档里约定“各业务自行转换”是不够的；各业务很容易漏掉
+Attempt、双重校验、错误路径映射或失败关闭。
+
+公共转换机制必须满足：
+
+1. `model_input_model` 与 `model_input_adapter` 成对绑定，任意一项缺失都在装配期拒绝；
+2. `model_input_model` 是封闭、强类型的 Pydantic Model；动态 Schema 投影以它为基础，只能
+   收窄分支，不能扩大字段；
+3. Runtime 先创建 `ServiceCapabilityAttempt`，再校验模型输入，并重新读取本轮最新的可信
+   Service 状态；
+4. `model_input_adapter` 只能同步、无副作用地做字段移动、固定包装和可信常量注入；不能调用
+   LLM、Repository、数据库、外部接口或 Handler，也不能推断新的用户事实；
+5. 转换器必须一次返回完整权威 `capability_input`，不能返回局部 Patch；
+6. 转换后必须再次通过 `ServiceCapabilityDefinition.input_model`；随后照常执行主体解析、
+   `TargetPolicy`、Interaction 状态、租约、并发和幂等复核；
+7. 内部调用和确定性 Rule 已经使用权威输入时直接走权威合同，不应被迫伪装成模型输入；
+8. 转换结果必须声明“模型路径 → 权威路径”的前缀映射，并单独声明 Runtime 注入的权威路径；
+   字段错误只能在有确定映射且不属于 Runtime 控制路径时交给模型修正；
+9. 转换器异常、无法映射的权威错误、Runtime 注入字段校验失败都属于实现或状态错误，必须在
+   Handler 前失败关闭，不能让模型反复猜；
+10. 日志保留原始模型输入、完整权威输入、转换器身份、路径声明和异常；模型修正消息继续使用
+    模型可见合同，不再附上一份可复制的深层权威对象；
+11. 已切换到浅层模型输入的 Capability 不得在失败时回退旧的深层模型格式，也不得同时尝试
+    两种格式。断代升级应让错误尽早暴露，而不是形成无法判断来源的双协议。
+
+`model_input_schema_projector` 与转换器职责不同：前者决定“本轮允许模型看到哪些分支”，后者
+决定“已经校验的浅层值怎样组装成权威对象”。两者可以共用同一份可信状态解析函数，但不能
+合并成一个既改 Schema、又改数据、还执行领域操作的函数。
+
+### 5.4.2 模型可见 JSON 的控制包装默认不超过三层
+
+本规则同时适用于 Tool 入参和模型可见 Tool 返回。这里限制的是“控制包装”，不是强迫所有
+自然领域对象都压成扁平键值表。
+
+统一按下面方式计数：从 Tool arguments 或模型可见结果的 JSON 根对象开始，沿一条路径走到
+第一个真正承载业务含义的对象；每经过一个对象或数组容器计一层。例如：
+
+```text
+Tool 参数根（第 1 层）
+  └─ capability_input（第 2 层）
+       └─ operation（第 3 层，开始承载 action 和业务字段）
+```
+
+新增或修改模型协议时，应当遵守：
+
+- 控制包装默认不超过 3 层；超过 3 层必须在设计或交接文档中说明每一层不可删除的业务含义，
+  并在代码评审中单独核对；
+- 禁止连续使用没有业务含义的单字段包装，例如
+  `payload.data.result.value`、`request.arguments.command.input`；
+- 已由 Runtime 确定的 Action、ID、回答类型和固定字段应从模型输入移除，通过 5.4.1 的转换层
+  注入；不能仅把它们改名后继续留在深层 JSON 中；
+- `member_updates[]`、保障需求、产品条款等自然领域对象可以按真实结构继续嵌套。不要为了满足
+  数字而改成任意字典、JSON 字符串、平行数组或含义不清的扁平字段；
+- 数组本身算一层，因此“多层数组套数组”也需要检查是否确有领域含义；
+- 模型可见返回应投影成短摘要、明确状态和当前必要业务数据。完整 Repository 快照、审计树、
+  原始外部响应可以更深，但只能保存在可信 artifact、Repository 或诊断日志中，不能原样反复
+  回放给模型；
+- 当前规则先用于新增 Tool 和本次修改的 Tool，不要求一次回溯重写所有存量模块；以后修改某个
+  存量 Tool 的模型可见合同或返回时，必须顺带完成该 Tool 的层级检查。
+
+“三层以内”不能替代 Schema 大小控制。即使只有两层，一个对象里同时放几十个联合分支或多份
+完整大文档，模型仍然容易截断；反过来，一个合理的强类型领域对象偶尔超过三层，也不应为了
+表面数字牺牲类型安全。
 
 ### 5.5 Prompt 是说明书，不是安全边界
 
@@ -633,6 +711,37 @@ Mapper，不应为了复制、改名或组合字段再调用 LLM。
 LLM 只填开放字段”的组合，必须另行设计可填写路径、覆盖权和冲突处理，不能暗中改变现有
 `MAPPER` 语义。
 
+### 5.30 Service Request Receipt 与 Invocation 的长执行必须定期续租
+
+`ServiceRequestReceipt` 和 `ServiceInvocation` 保护的范围不同：前者防止同一 Lead 请求被
+重复处理，后者防止同一服务实例的串行 Capability 被多个执行过程同时推进。因此两者必须有
+独立配置，不能继续共用一个含义模糊的租约时长。当前默认分别为
+`request_receipt_lease_seconds=180` 和 `invocation_lease_seconds=180`；运行时按每份租约时长
+的三分之一进行心跳，默认每 60 秒续租一次。
+
+实现必须遵守以下规则：
+
+- Repository 的续租必须在一个原子操作中同时核对记录身份、owner、当前 token、可续租状态
+  和“租约在本次心跳时仍未过期”；任一项不匹配都返回失败；
+- 续租只能延长到期时间，不能缩短租约，也不能让已经过期或已换 token 的旧执行者复活；
+- 心跳只更新物化租约字段，不增加业务 revision，不刷新业务 `updated_at`，也不改写业务
+  JSON 快照；普通业务状态保存同样不能用旧快照覆盖刚完成的续租；
+- Request Receipt 的接管必须在最终 UPDATE 中再次检查旧 token 和物化到期时间；最终保存
+  Response 必须再次检查当前 `claim_token`，不能只依赖没有被心跳改变的 revision；
+- Invocation 的心跳覆盖取得执行权之后到终态提交之前的整个串行区间。慢 Handler 或
+  Workflow 必须同时等待业务结果和失租信号；失租优先，晚到成功结果不能继续提交；
+- 正常终态提交前应停止后台心跳，再做一次原子续租确认，为紧接着的短事务取得一个完整租约
+  窗口；finally 中先等待心跳结束，再释放 Invocation token；
+- token 不匹配、租约过期、Repository 异常或任务取消都不能被吞掉。一次续租无法确认就采用
+  fail-closed：Handler 前停止执行；Handler 开始后保留 Attempt 和真实 Workflow 现场进行
+  对账，禁止自动重试或自动重放外部副作用；
+- 诊断日志必须区分 `request_receipt_lease_lost` 与 `invocation_lease_lost`，并保存租约身份、
+  token、配置时长、心跳周期和原始异常。这类错误不是模型参数错误，不能占用参数修正预算。
+
+同步 Handler 即使对应协程被取消，其工作线程也可能继续运行，这是 Python 无法安全强制停止
+线程的既有限制。同步 Handler 的外部副作用仍必须依靠自身幂等、超时和对账边界；租约心跳
+不能替代这些保护。
+
 ## 6. Tool 合同怎样设计
 
 ### 6.1 先写清输入和输出，再写 Handler
@@ -641,11 +750,13 @@ LLM 只填开放字段”的组合，必须另行设计可填写路径、覆盖�
 
 1. 写清 Tool 的业务目的、允许调用的状态和副作用；
 2. 列出每个输入字段的所有者；
-3. 定义封闭的 `input_model` 和判别联合；
-4. 定义类型化 `output_model` 或稳定结果协议；
-5. 明确成功、无操作、等待、失败语义；
-6. 明确哪些错误可以让模型修正；
-7. 最后实现 Handler。
+3. 定义封闭的权威 `input_model` 和判别联合；
+4. 检查模型可见控制包装深度；确需降层时，再定义成对的 `model_input_model`、确定性转换器、
+   路径映射和 Runtime 控制路径；
+5. 定义类型化 `output_model` 或稳定结果协议，并检查模型可见返回投影；
+6. 明确成功、无操作、等待、失败语义；
+7. 明确哪些错误可以让模型修正；
+8. 最后实现 Handler。
 
 如果先写 Handler，再用任意 `dict` 包一层暴露给模型，输入合同通常会变成 Handler 内部条件
 分支的零散集合，难以生成准确 Schema，也难以返回可执行的修正意见。
@@ -657,7 +768,7 @@ LLM 只填开放字段”的组合，必须另行设计可填写路径、覆盖�
 ```json
 {
   "capability_input": {
-    "command": {
+    "operation": {
       "action": "status"
     }
   },
@@ -665,7 +776,8 @@ LLM 只填开放字段”的组合，必须另行设计可填写路径、覆盖�
 }
 ```
 
-- `capability_input`：只放该 Capability `input_model` 定义的业务输入；
+- `capability_input`：只放该 Capability 当前模型输入合同定义的业务输入；没有转换器时，它
+  就是权威 `input_model`，有转换器时则是 `model_input_model`；
 - `selection_reason`：只在公共外壳根部出现一次，说明为什么选择该 Capability 和 Action；
 - 目标实例字段只有在 `model_selects_target=True` 且 Schema 明确展示时才允许模型填写。
 
@@ -689,35 +801,46 @@ ServiceAgent 自带的控制 Tool 同样遵守这条规则：请求补充资料�
 
 ### 6.3 一个符合当前保险方案协议的示例
 
-下面示例用于说明层级，不代表模型可以自行猜测 `interaction_id`。真实 ID 应来自受控的当前
-状态投影：
+下面示例用于说明受控客户信息补全时的模型输入层级。真实 `interaction_id`、权威
+`action="respond"`、`response.kind` 和 `answer.field` 均由 Runtime 从受控 Continuation 注入，
+因此不会出现在模型参数中：
 
 ```json
 {
   "capability_input": {
-    "command": {
-      "action": "respond",
-      "interaction_id": "interaction-from-controlled-state",
-      "response": {
-        "kind": "input",
-        "answer": {
-          "field": "premium_budget",
-          "value": {
-            "currency": "CNY",
-            "minimum_amount": 30000,
-            "maximum_amount": 100000,
-            "includes_existing_policy_premiums": true
-          }
+    "operation": {
+      "action": "respond_customer_context",
+      "round_number": 3,
+      "member_updates": [
+        {
+          "member_id": "M001",
+          "health_summary": "身体健康"
         }
-      }
+      ],
+      "financial_update": {
+        "liabilities": []
+      },
+      "focus_topic": {
+        "primary_topic": "child_education",
+        "salesperson_statement": "本次咨询主题为子女教育"
+      },
+      "confirm_focus_topic": true,
+      "annual_budget": {
+        "currency": "CNY",
+        "minimum_amount": 50000,
+        "maximum_amount": 100000,
+        "basis": "existing_plus_new"
+      },
+      "confirm_annual_budget": true
     }
   },
-  "selection_reason": "用户补充了每年三万到十万元的保费预算"
+  "selection_reason": "用户正在回答当前客户信息补全问题"
 }
 ```
 
-这个结构明确区分了：公共外壳、业务 Action、Interaction 回答类型、回答字段和字段值。模型
-不需要同时理解其它 Interaction 类型，也不需要把“3-10 万”直接塞进一个任意字典。
+公共控制包装只有“Tool 根 → `capability_input` → `operation`”三层。`member_updates`、
+`focus_topic` 和 `annual_budget` 仍是自然的强类型领域对象；它们不属于无意义包装，不能为了
+把总 JSON 压成三层而改成字符串或任意字典。
 
 ### 6.4 字段命名检查
 
@@ -758,11 +881,13 @@ Schema 越大，不代表能力越强。过大的联合、重复 `$defs` 和一�
 
 应依次考虑：
 
-1. 按可信当前状态收窄分支；
-2. 删除模型不负责填写的字段；
-3. 让 Python Handler 派生确定性数据；
-4. 将超大输出拆成分步生成和确定性组装；
-5. 必要时拆分 Capability，但不能把内部 Workflow Node 直接暴露成 Tool。
+1. 按 5.4.2 计算控制包装层级，删除没有业务含义的单字段包装；
+2. 按可信当前状态收窄分支；
+3. 删除模型不负责填写的字段；
+4. 让 Python Handler 派生确定性数据；
+5. 必要时使用 5.4.1 的确定性转换层，而不是让模型复制 Runtime 已知外壳；
+6. 将超大输出拆成分步生成和确定性组装；
+7. 必要时拆分 Capability，但不能把内部 Workflow Node 直接暴露成 Tool。
 
 所有模型生成的长文本字段都应声明与业务相符的 `max_length`，让限制同时进入 Tool Schema
 和服务端校验。当前教学 Workflow 采用：主题 2,000、写作要求 10,000、研究/大纲等辅助文本
@@ -821,7 +946,7 @@ Schema 负责“能填什么”，description 负责“这个字段是什么意�
 
 ### 7.4 根据当前状态缩小 Prompt 内容
 
-当前只需要回答一个 `premium_budget` Interaction 时，不应继续向模型讲解所有 `start`、
+当前只需要回答一个 `customer_context_answer` Interaction 时，不应继续向模型讲解所有 `start`、
 `cancel`、`review` 和 `selection` 分支。可以保留稳定的公共职责说明，再附加当前状态的最小
 指令和收窄 Schema。
 
@@ -840,15 +965,18 @@ Runtime 应按下面顺序推进，前一层未通过时禁止进入后一层：
 1. Provider 响应和 Tool Call 基本结构；
 2. 原始 `arguments` JSON 解析；
 3. Capability Tool 公共外壳校验；
-4. 完整业务 `input_model` 校验；
-5. Capability 与目标实例的组合策略；
-6. owner、scope、Run、Interaction 和当前状态校验；
-7. 租约、revision、并发和幂等复核；
-8. Handler 或 Workflow 执行；
-9. 输出 Model、状态投影和副作用证据；
-10. ToolMessage 与受控 artifact 生成。
+4. 如已配置独立模型合同，先做完整 `model_input_model` 校验；
+5. 创建或确认 Attempt 后，使用最新可信状态执行同步确定性转换；
+6. 完整权威 `ServiceCapabilityDefinition.input_model` 校验；
+7. Capability 与目标实例的组合策略；
+8. owner、scope、Run、Interaction 和当前状态校验；
+9. 租约、revision、并发和幂等复核；
+10. Handler 或 Workflow 执行；
+11. 输出 Model、状态投影和副作用证据；
+12. ToolMessage 与受控 artifact 生成。
 
-必须在第 8 步之前完成所有可预见的输入协议校验。否则一个原本只需要模型删除错误字段的问题，
+没有配置模型输入转换器时，第 4～6 步合并为原有的一次权威 `input_model` 校验。必须在第 10
+步之前完成所有可预见的输入协议校验。否则一个原本只需要模型删除错误字段的问题，
 可能变成“外部操作是否已经执行”的恢复问题。
 
 ## 9. 错误怎样分类
@@ -859,7 +987,9 @@ Runtime 应按下面顺序推进，前一层未通过时禁止进入后一层：
 | --- | --- | --- | --- |
 | Tool JSON 语法错误 | 截断、缺引号、括号不配对 | 否 | 保存完整原文，允许有界重新生成 |
 | 公共外壳错误 | 缺 `capability_input`、外层字段放错 | 否 | 返回结构化修正动作 |
-| 业务 Model 错误 | 字段缺失、额外字段、金额范围错误 | 否 | 返回逐字段结构化修正动作 |
+| 模型输入 Model 错误 | 浅层字段缺失、额外字段、金额范围错误 | 否 | 按模型可见路径返回逐字段结构化修正动作 |
+| 转换或 Runtime 注入错误 | 转换器异常、真实 ID 组装失败、权威错误无法映射 | 否 | 作为实现或可信状态错误失败关闭，禁止模型重试 |
+| 权威业务 Model 错误 | 转换后的字段组合未通过权威合同 | 否 | 只有错误能映射到模型字段时才修正；否则失败关闭 |
 | 目标策略错误 | Action 与当前实例不兼容 | 否 | 由 `TargetPolicyDecision` 明确选择 Input、Selection、NoAction、拒绝或有限修正 |
 | 状态或并发错误 | Interaction 已回答、revision 已变化 | 通常否 | 读取最新状态后确定性结束或请求用户决策 |
 | Handler 业务拒绝 | 受保护字段、领域规则不允许 | 可能已开始 | 返回明确业务结论，不自动重复执行 |
@@ -887,7 +1017,11 @@ Runtime 应按下面顺序推进，前一层未通过时禁止进入后一层：
 - `allowed_fields_at_parent`：该父对象允许的字段；
 - `expected_shape`：当前 Tool 参数的最小正确形状。
 
-同时保留本次被拒绝的完整 arguments 和 Pydantic 原始错误，分别服务于模型修正和开发者复盘。
+使用模型输入转换器时，上述三个路径都必须指向模型实际看到的
+`capability_input`，不能返回只存在于权威对象中的 `command.response.answer.value`。完整转换
+后对象、权威 Schema 和路径映射保存在诊断日志；内部修正 ToolMessage 仍携带模型提交的完整
+arguments 和原始 Pydantic 错误，但不再额外附上一份可供复制的深层权威对象。字段实际怎么改，
+以已经映射的 `field_errors` 为准。
 
 ### 10.2 典型错误：把 `reason` 放错层级
 
@@ -896,7 +1030,7 @@ Runtime 应按下面顺序推进，前一层未通过时禁止进入后一层：
 ```json
 {
   "capability_input": {
-    "command": {
+    "operation": {
       "action": "status"
     },
     "reason": "想查看任务状态"
@@ -908,7 +1042,7 @@ Runtime 应按下面顺序推进，前一层未通过时禁止进入后一层：
 只返回下面这段 Pydantic 文字是不够的：
 
 ```text
-PlanRecommendationCapabilityInput
+PlanRecommendationModelInput
 reason
 Extra inputs are not permitted
 type=extra_forbidden
@@ -932,15 +1066,15 @@ type=extra_forbidden
       "message": "capability_input 里不允许出现 reason。",
       "suggestion": "删除 $.capability_input.reason；不要删除最外层 $.selection_reason。",
       "preserve_paths": [
-        "$.capability_input.command",
+        "$.capability_input.operation",
         "$.selection_reason"
       ],
       "allowed_fields_at_parent": [
-        "command"
+        "operation"
       ],
       "expected_shape": {
         "capability_input": {
-          "command": {
+          "operation": {
             "action": "status"
           }
         },
@@ -1009,6 +1143,7 @@ LangGraph 或 DeerFlow。
 
 禁止把以下内容放进停滞指纹：
 
+- 随机 Tool Call ID；
 - 随机 `attempt_id`；
 - 随机 `error_id`；
 - 用户本轮具体错误值；
@@ -1040,6 +1175,11 @@ LangGraph 或 DeerFlow。
 - `status`：`success` 或 `error`。
 
 可展示文字不是可信状态，可信状态也不应只存在于一段文字里。
+
+模型可见的 `content` 和结果投影同样遵守 5.4.2：默认使用三层以内的控制包装，直接给出状态、
+当前必要数据和下一步。深层完整业务结果可以留在类型化 `artifact` 或 Repository，但进入下一
+轮模型历史前必须按当前任务投影，不能把审计树再包成 `result.payload.data.snapshot` 后原样
+回放。
 
 等待用户回答时，`content` 内部还必须遵守“长正文只有一个权威位置”的规则：
 
@@ -1159,6 +1299,20 @@ JSON 无法解析时，`parsed_arguments` 本来就不存在。如果只记录�
 同样地，疑似无效 Tool Call 不能只打印 Tool 名；还要记录完整原始 arguments、模型响应、
 实际绑定的 Tool Schema 和当轮消息历史。
 
+但“日志完整”不等于“把坏 JSON 再交给模型”。ServiceAgent 和 WorkflowAgent 的下一次修正
+调用必须使用一份单向生成的安全摘要：
+
+- 不回放被拒绝的 `AIMessage`，避免留下悬空 Tool Call；
+- 不包含坏 arguments、随机 Tool Call ID、Provider 异常正文、字符位置或完整 Tool Schema；
+- 只包含当前 Tool 名、稳定语法类别、是否疑似末尾截断、根层必填形状和“从参数根重新生成
+  完整 Tool Call”的明确动作；
+- 下一轮仍通过 Provider 绑定取得完整当前 Schema，不在修正正文中再复制一份；
+- 可解析但没有通过 Pydantic 的合法 JSON 仍使用字段级反馈，不能因为本条而删掉
+  `field_errors`、允许字段和保留路径。
+
+坏 JSON 的停滞指纹同样不能包含 Tool Call ID、字符位置、参数长度、坏 JSON 正文或 Provider
+自由文本。同一模型连续在不同位置漏掉闭合符号，仍应被识别为相同语义错误。
+
 ### 13.3 Pydantic 错误必须同时保留两种形态
 
 - 完整异常正文，方便人工阅读和复现；
@@ -1272,6 +1426,8 @@ Handler 已开始后的错误不能进入模型参数修正，也不能自动重
 ### 14.1 合同级检查
 
 - 从 `input_model` 生成的 Schema 能否独立说明完整结构；
+- 如果存在 `model_input_model`，它能否独立说明模型实际输入，并与转换器成对装配；
+- 模型输入、权威输入和模型可见输出的控制包装分别有多少层，超过三层的理由是什么；
 - 所有嵌套对象是否都有明确类型；
 - 判别联合能否排除非法字段组合；
 - `extra="forbid"` 是否位于真正的模型输入边界；
@@ -1289,6 +1445,8 @@ Handler 已开始后的错误不能进入模型参数修正，也不能自动重
 - 判别字段与分支内容不一致；
 - 数值范围或跨字段关系不合法；
 - 损坏或被截断的 Tool JSON；
+- 模型输入合法但转换器失败、Runtime 注入字段无效或权威错误无法映射；
+- 权威业务错误能映射回模型字段，以及不能映射时是否失败关闭；
 - 旧 Interaction ID、错误主体和已回答 Interaction；
 - 连续两次、三次重复同一语义错误；
 - Handler 执行前失败与执行后失败。
@@ -1302,6 +1460,8 @@ ToolMessage status、日志完整性和最终结束方式。
 - 修正后成功的比例和平均修正轮数；
 - 相同错误连续出现的比例；
 - Tool Schema 的大小和模型输入 Token；
+- 模型可见入参和返回的控制包装深度；
+- 转换前模型输入与转换后权威输入是否保持同一业务值；
 - Handler 是否只执行一次；
 - 等待用户时是否保留真实 Interaction；
 - 普通推理文字是否可能被误判为成功；
@@ -1328,6 +1488,11 @@ ToolMessage status、日志完整性和最终结束方式。
 下面做法看起来省事，但应当在设计或评审阶段阻止：
 
 - 用 `dict[str, Any]` 接收复杂嵌套业务参数；
+- 用 `payload.data.result.value` 一类无业务含义的单字段外壳制造深层 JSON；
+- 为了表面上减少层级，把强类型领域对象改成 JSON 字符串、任意字典或平行数组；
+- 另外定义浅层模型 Schema，却没有公共确定性转换、权威复核和错误路径映射；
+- 浅层转换失败后自动尝试旧的深层模型格式；
+- 把转换后的深层权威对象原样放进下一轮模型修正消息；
 - Prompt 要求填写 Schema 中不存在或被禁止的字段；
 - Schema 暴露系统字段，再靠 Prompt 让模型不要填；
 - Provider 外壳、公共 Tool 外壳和业务对象都使用 `arguments`；
@@ -1351,6 +1516,7 @@ ToolMessage status、日志完整性和最终结束方式。
 - 包含 LLM 的 Dispatch、Subworkflow 或 Evaluator 只调用模型一次，失败后既无结构化反馈也无独立预算；
 - 明明可以从强类型依赖确定复制 Subworkflow 输入，却仍调用 LLM，或在 Mapper 失败后静默回退到 LLM；
 - 只记录异常摘要，不记录原始 Tool JSON、Schema 和消息历史；
+- 把日志中的坏 JSON、随机 Tool Call ID 和完整 Schema再次复制到模型修正 Prompt；
 - 把完整审计历史不加投影地反复回放给模型；
 - 只限制历史条数，不限制单项和总上下文大小；
 - 让模型填写随后必然被 Handler 覆盖的 warning、合计或系统字段；
@@ -1370,11 +1536,19 @@ ToolMessage status、日志完整性和最终结束方式。
 - [ ] 每个输入字段由用户、模型、Runtime 还是 Handler 产生？
 - [ ] 哪些 ID 和状态必须由系统绑定？
 - [ ] `input_model` 是否足够表达所有合法分支并排除非法组合？
+- [ ] Tool 入参和模型可见返回的控制包装分别有多少层，是否默认不超过三层？
+- [ ] 超过三层时，每一层是否都有不能删除的业务含义并已写入设计或交接说明？
+- [ ] 如果权威输入较深，是否需要成对的 `model_input_model` 和确定性转换器，而不是让模型
+      复制 Runtime 已知字段？
+- [ ] 转换后的每个可修正权威路径怎样映射回模型路径，哪些路径由 Runtime 控制？
 - [ ] 输出怎样证明 Tool 真正成功执行？
 - [ ] 语义不同的审阅或评价步骤是否各有专用结果 Model，而不是共用 `content: str`？
 - [ ] 该 Tool 是否有写操作或外部副作用？
 - [ ] 哪些错误可以自动修正，修正预算是多少？
 - [ ] Handler 开始后怎样判断真实执行状态？
+- [ ] 一次请求处理时间或串行 Capability 执行时间可能超过初始租约吗？如果可能，两类租约
+      是否分别配置并定期续租？
+- [ ] 续租失败后怎样阻止旧执行者提交结果，并依据 Attempt/Workflow 现场保守对账？
 - [ ] 等待用户时，Interaction 如何安全进入下一轮？
 - [ ] 等待结果的完整正文是否只存在于一个模型可见字段？
 - [ ] Continuation 分类是否依据可信业务 Artifact，并排除普通展示 Tool？
@@ -1395,7 +1569,15 @@ ToolMessage status、日志完整性和最终结束方式。
 
 ## 17. 代码评审检查清单
 
-- [ ] Tool Schema 与运行时 `input_model` 来自同一权威定义；
+- [ ] 没有转换器时，Tool Schema 与运行时 `input_model` 来自同一权威定义；有转换器时，
+      Tool Schema 来自封闭的 `model_input_model`，转换结果仍通过权威 `input_model`；
+- [ ] `model_input_model` 与 `model_input_adapter` 成对装配；转换器同步、无副作用，不访问
+      Repository、数据库、外部接口或 LLM；
+- [ ] 转换器声明了完整路径映射和 Runtime 控制路径；无法映射或受控字段错误不会交给模型
+      修正；
+- [ ] 内部调用继续提交权威输入，浅层协议没有形成两种模型格式的兼容回退；
+- [ ] 模型可见入参和返回的控制包装默认不超过三层；超过时有明确理由，且没有无含义的
+      单字段包装；
 - [ ] 没有任意嵌套 `dict`、重复 Schema 或 Prompt/Model 冲突；
 - [ ] 字段名在各层级不歧义；
 - [ ] description 说明使用时机、限制、副作用和结束语义；
@@ -1420,7 +1602,14 @@ ToolMessage status、日志完整性和最终结束方式。
 - [ ] 错误包含绝对路径、稳定错误码、修正动作和保留路径；
 - [ ] 修正 ToolMessage 使用 `status="error"`；
 - [ ] 修正有独立预算，并能识别重复语义错误；
+- [ ] 损坏 JSON 的修正消息不含坏 arguments、随机 Tool Call ID、Provider 正文或完整
+      Schema；完整现场只进入受控日志；
 - [ ] 执行后错误不会自动重复副作用；
+- [ ] Request Receipt 与 Invocation 没有共用同一个租约配置；两种心跳都核对当前 token、
+      状态和未过期条件；
+- [ ] 续租不会增加业务 revision/更新时间，普通业务保存不会覆盖物化租约字段；Receipt 接管
+      和最终提交仍有 token/到期时间围栏；
+- [ ] 续租丢失采用失败关闭，晚到 Handler/Workflow 结果不会提交，也不会自动重放；
 - [ ] 成功只来自真实 Tool 结果；
 - [ ] 受控状态保存在 artifact 或 Repository，不只存在于文字；
 - [ ] 有可信入站 Continuation 时，普通 Capability 和结束 Tool 不会与回答 Tool 同轮竞争；
@@ -1449,8 +1638,9 @@ ToolMessage status、日志完整性和最终结束方式。
 1. 找到同一 `request_id`、`attempt_id` 和 Tool Call 的完整 JSON 日志；
 2. 查看模型实际收到的消息和 Tool Schema；
 3. 查看 Provider 返回的完整 `AIMessage` 与 `raw_arguments_text`；
-4. 对比原始 arguments、解析后对象和完整业务 Schema；
-5. 判断是 JSON 语法、外壳、业务 Model、目标状态、Handler 还是输出错误；
+4. 对比原始 arguments、模型输入对象、确定性转换后的权威对象和两份完整 Schema；
+5. 判断是 JSON 语法、外壳、模型输入 Model、转换层、权威业务 Model、目标状态、Handler
+   还是输出错误；
 6. 查看反馈给模型的修正消息是否指出了准确动作；
 7. 查看模型是否重复同一语义错误，以及系统是否正确识别；
 8. 核对 Handler 是否开始、有无写入或外部副作用；
@@ -1462,17 +1652,18 @@ ToolMessage status、日志完整性和最终结束方式。
 下面文件是本指南第一版的主要实现依据：
 
 - [`../../src/business_platform/services/agent.py`](../../src/business_platform/services/agent.py)：
-  Capability Tool 公共外壳、模型可见 Schema、模型调用和有界修正；
+  Capability Tool 公共外壳、浅层模型 Schema、模型调用、坏 JSON 安全反馈和有界修正；
 - [`../../src/business_platform/services/tool_protocol.py`](../../src/business_platform/services/tool_protocol.py)：
   公共字段名、JSONPath、JSON Pointer、允许字段和最小正确结构；
 - [`../../src/business_platform/services/models.py`](../../src/business_platform/services/models.py)：
   `ServiceFieldError`、`ServiceErrorEnvelope`、Attempt、Completion Policy 等协议 Model；
 - [`../../src/business_platform/services/orchestration.py`](../../src/business_platform/services/orchestration.py)：
-  完整业务输入校验、结构化修正结果和执行边界；
+  Attempt 后模型输入校验、确定性转换、权威输入复核、错误路径映射和执行边界；
 - [`../../src/business_platform/services/catalog.py`](../../src/business_platform/services/catalog.py)：
-  Capability 装配、启动期输入/输出合同审计和动态 Schema 投影安全复核；
+  Capability 模型输入转换合同、成对装配、启动期输入/输出审计和动态 Schema 投影安全复核；
 - [`../../src/business_platform/workflows/agent.py`](../../src/business_platform/workflows/agent.py)：
-  Skill、包含 LLM 的 Dispatch 和 Subworkflow handoff 的唯一 Tool、有界修正及完整诊断；
+  Skill、包含 LLM 的 Dispatch 和 Subworkflow handoff 的唯一 Tool、坏 JSON 隔离、稳定停滞
+  指纹、有界修正及完整诊断；
 - [`../../src/business_platform/workflows/dispatching.py`](../../src/business_platform/workflows/dispatching.py)：
   Dispatch 的 Rule 硬过滤、Rule/LLM 归约、Confirmation 策略和单目标投影；
 - [`../../src/business_platform/workflows/catalog.py`](../../src/business_platform/workflows/catalog.py)：
@@ -1485,7 +1676,8 @@ ToolMessage status、日志完整性和最终结束方式。
 - [`../../src/business_platform/workflows/evaluation.py`](../../src/business_platform/workflows/evaluation.py)：
   AI Evaluator 的最小模型字段、类型化评分、有界修正和可信系统字段注入；
 - [`../../src/business_platform/verticals/insurance/plan_service.py`](../../src/business_platform/verticals/insurance/plan_service.py)：
-  保险方案强类型 Action、Interaction Answer、状态 Schema 投影、Prompt 和 description；
+  保险方案浅层 `operation`、模型输入到权威 `command` 的确定性转换、状态 Schema 投影、
+  Prompt 和 description；
 - [`../../src/business_platform/integrations/deerflow/service_tools.py`](../../src/business_platform/integrations/deerflow/service_tools.py)：
   Lead Agent 与垂直服务之间的 ToolMessage 和可信 artifact 边界。
 
@@ -1493,7 +1685,8 @@ ToolMessage status、日志完整性和最终结束方式。
 
 - [`../work-progress/SERVICE_AGENT_TOOL_ARGUMENT_REPAIR_PROGRESS.md`](../work-progress/SERVICE_AGENT_TOOL_ARGUMENT_REPAIR_PROGRESS.md)；
 - [`../work-progress/INSURANCE_PLAN_LIVE_TEST_BUG_ANALYSIS_AND_FIX_HANDOFF.md`](../work-progress/INSURANCE_PLAN_LIVE_TEST_BUG_ANALYSIS_AND_FIX_HANDOFF.md)；
-- [`../work-progress/WORKFLOW_TOOL_JSON_DIAGNOSTICS_PROGRESS.md`](../work-progress/WORKFLOW_TOOL_JSON_DIAGNOSTICS_PROGRESS.md)。
+- [`../work-progress/WORKFLOW_TOOL_JSON_DIAGNOSTICS_PROGRESS.md`](../work-progress/WORKFLOW_TOOL_JSON_DIAGNOSTICS_PROGRESS.md)；
+- [`../work-progress/TOOL_ARGUMENT_SAFE_REPAIR_AND_SHALLOW_MODEL_INPUT_PROGRESS.md`](../work-progress/TOOL_ARGUMENT_SAFE_REPAIR_AND_SHALLOW_MODEL_INPUT_PROGRESS.md)。
 
 规范负责长期规则，交接文档负责说明当时为什么改、改到哪一步。后续不要把两者合并成一份
 不断增长、难以阅读的故障流水账。
@@ -1504,12 +1697,12 @@ ToolMessage status、日志完整性和最终结束方式。
 
 | 范围 | 当前状态 | 后续动作 |
 | --- | --- | --- |
-| `ServiceAgent` Capability 公共协议 | 已专项检视并形成实现 | 后续改协议时同步更新本指南 |
-| 保险方案 Primary Capability | 已结合真实多轮故障检视 | 继续观察不同 Provider 的首次成功率和修正效果 |
+| `ServiceAgent` Capability 公共协议 | 已专项检视，并增加模型输入到权威输入的公共确定性转换、双重校验和路径映射 | 后续接入新业务时核对转换器纯度和三层控制包装 |
+| 保险方案 Primary Capability | 已结合真实多轮故障检视，受控 Interaction 回答已断代改用浅层 `operation` | 按项目测试安排继续观察不同 Provider 的首次成功率和修正效果 |
 | 客户档案 Service Capability | 已完成静态专项检视：模型事实、版本/证据所有权、确认、输出合同和启动期 Schema 审计已落实 | 后续按项目测试安排观察真实模型首次成功率 |
 | 教学指导服务 | 已迁移为垂直服务，并完成强类型命令、动态 Interaction Schema、Workflow Skill 输出合同检视 | 后续按项目测试安排观察长文本 Provider 限制和并行实例选择 |
 | `insurance_coverage_review` | 已确认没有产品入口，停止常规维护 | 只在删除历史模块或处理安全问题时单独评估 |
-| WorkflowAgent 原生 Tool | 已完成 Skill、Dispatch、LLM Subworkflow handoff、AI Evaluator 的静态协议检视和公共修正；Rule-only Dispatch 与 Mapper handoff 不调用模型 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
+| WorkflowAgent 原生 Tool | 已完成 Skill、Dispatch、LLM Subworkflow handoff、AI Evaluator 的静态协议检视和公共修正；损坏 JSON 已与重试 Prompt 隔离，停滞指纹不再受随机 Tool Call ID 扰动；Rule-only Dispatch 与 Mapper handoff 不调用模型 | 后续按项目测试安排验证不同 Provider 的 Tool Schema 行为 |
 | Lead Agent 业务 Tool | 已完成 `business/src` 现有产品入口静态检视；Lead 只见客户档案、保险方案、教学三个垂直服务 Tool | 新服务继续遵守“一个服务一个 Lead Tool” |
 | DeerFlow 内置、MCP 和社区 Tool | 不属于本指南第一版的业务实现结论 | 如需统一全仓规范，先阅读对应模块 `AGENTS.md` 并专项检视 |
 | 其它模型 Provider | 当前以现有 DeepSeek 调用经验为主 | 验证 Tool Schema、严格模式、截断和错误返回差异 |
@@ -1541,6 +1734,8 @@ ToolMessage status、日志完整性和最终结束方式。
 
 | 版本 | 日期 | 变化 |
 | --- | --- | --- |
+| 2.10 | 2026-08-30 | 增加模型输入到权威 Capability 输入的公共确定性转换规则、双重校验、路径映射和失败关闭；规定模型可见 Tool 入参及返回的控制包装默认不超过三层，禁止无意义单字段包装；明确损坏 Tool JSON 完整现场只进日志，模型修正仅接收稳定安全摘要；更新保险方案浅层 `operation` 示例。 |
+| 2.9 | 2026-08-28 | 增加 Service Request Receipt 与 Invocation 长执行续租规则：拆分配置，按各自租约三分之一心跳；续租原子核对 token、状态和未过期条件，不修改业务 revision；Receipt 接管/终态与 Invocation 晚到结果继续使用 fenced commit；失租失败关闭并禁止自动重放。 |
 | 2.8 | 2026-08-24 | 增加 Subworkflow 确定性 Input Mapper 规则：handoff 策略位于调用边，MAPPER/LLM 必须显式互斥，Mapper 按父 Workflow 局部绑定并只读取业务快照，两种来源统一通过 child Model 和 handoff Decision；禁止模型用量伪造、错误型 REQUEST_INPUT 与 LLM 回退，并明确恢复和 Convergence 重跑语义。 |
 | 2.7 | 2026-08-24 | 将 Workflow Router 硬切换为 Dispatch；明确 `selector=RULE/LLM/RULE_AND_LLM` 与 `confirmation=ALWAYS/WHEN_AMBIGUOUS/NEVER` 的独立职责，规定 Rule-only 不创建模型协议、Rule 是 LLM 的硬过滤器、冲突才进入歧义处理，并补充 `dispatching.py` 检视入口。 |
 | 2.6 | 2026-08-14 | 增加 Workflow 内部输入与业务输入的公共投影规则：保留完整 `TaskInstance` 供 Repository/审计，Handler、Evaluator、Dispatch、Subworkflow Agent 和 `WORKFLOW_RUN` 只使用去除 `__workflow_parent__` 的业务快照；投影失败必须记录完整 JSON 诊断。 |

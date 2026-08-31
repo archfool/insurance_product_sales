@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol, Self
 
+from pydantic import BaseModel
+
 from business_platform.observability.json_logging import json_log
 from business_platform.services.models import (
     CapabilityExecutorKind,
@@ -105,9 +107,11 @@ class ServiceAvailabilityContext:
 class ServiceCapabilityModelSchemaContext:
     """模型侧 Capability Schema 投影器可读取的只读上下文。
 
-    ``full_input_schema`` 由唯一的 ``input_model`` 生成。投影器只能据此删除当前状态不可能
-    使用的分支、收紧真实 ID 等候选，不能增加运行时不接受的字段。投影结果只交给模型；
-    Runtime 仍使用完整 ``input_model`` 校验，因此动态收窄不会获得额外执行权限。
+    没有模型输入转换器时，``full_input_schema`` 由权威 ``input_model`` 生成；配置转换器
+    后，它由专门的 ``model_input_model`` 生成。投影器只能据此删除当前状态不可能使用的
+    分支、收紧真实候选，不能增加模型输入合同不接受的字段。投影结果只交给模型；Runtime
+    随后仍会先校验模型输入、执行确定性转换，再使用权威 ``input_model`` 复核，因此动态
+    收窄不会获得额外执行权限。
     """
 
     service_definition: VerticalServiceDefinition
@@ -118,6 +122,147 @@ class ServiceCapabilityModelSchemaContext:
     recent_runs: tuple[ServiceCapabilityRun, ...]
     pending_interactions: tuple[ServiceInteraction, ...]
     full_input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceCapabilityModelInputPathMapping:
+    """模型输入路径与权威 Capability 输入路径之间的一条前缀映射。
+
+    模型可能只看到 ``operation.member_updates``，而权威对象中的同一数据位于
+    ``command.response.answer.value.member_updates``。当权威 ``input_model`` 返回字段
+    错误时，Runtime 必须把它映射回模型真正见过的路径，否则下一轮模型无法按提示修正。
+
+    路径使用不带公共 ``capability_input`` 外壳的字段片段。数组下标使用非负整数，其它
+    片段使用非空字符串。转换结果可以声明多条映射，Runtime 总是选择权威前缀最长的一条，
+    使较具体的回答路径覆盖较宽的 ``operation → command`` 映射。
+    """
+
+    model_prefix: tuple[str | int, ...]
+    capability_prefix: tuple[str | int, ...]
+
+    def __post_init__(self) -> None:
+        for field_name, path in (
+            ("model_prefix", self.model_prefix),
+            ("capability_prefix", self.capability_prefix),
+        ):
+            if not isinstance(path, tuple):
+                raise TypeError(f"{field_name} must be a tuple")
+            for part in path:
+                if isinstance(part, bool) or not isinstance(part, (str, int)):
+                    raise TypeError(f"{field_name} parts must be strings or integers")
+                if isinstance(part, str) and not part:
+                    raise ValueError(f"{field_name} string parts must not be empty")
+                if isinstance(part, int) and part < 0:
+                    raise ValueError(f"{field_name} indexes must not be negative")
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceCapabilityModelInputConversion:
+    """领域转换器交给公共 Runtime 的完整确定性结果。
+
+    ``capability_input`` 是即将交给权威 ``ServiceCapabilityDefinition.input_model`` 的
+    完整对象。``path_mappings`` 只帮助把可修正错误投影回模型侧路径，绝不能改变数据；
+    ``runtime_controlled_paths`` 标记由可信状态注入的 Action、ID 和固定类型字段。若这些
+    路径校验失败，错误属于转换器或系统状态，而不是模型参数错误，Runtime 必须失败关闭。
+
+    如果没有这个封闭结果，领域代码很容易只返回一份任意字典，公共层便无法判断哪些字段
+    来自模型、哪些字段由系统注入，也无法安全生成下一轮修正消息。
+    """
+
+    capability_input: dict[str, Any]
+    path_mappings: tuple[ServiceCapabilityModelInputPathMapping, ...] = ()
+    runtime_controlled_paths: tuple[tuple[str | int, ...], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capability_input, dict):
+            raise TypeError("capability_input conversion result must be an object")
+        if any(not isinstance(key, str) for key in self.capability_input):
+            raise TypeError("capability_input root keys must be strings")
+        if not isinstance(self.path_mappings, tuple) or any(
+            not isinstance(item, ServiceCapabilityModelInputPathMapping)
+            for item in self.path_mappings
+        ):
+            raise TypeError(
+                "path_mappings must be a tuple of "
+                "ServiceCapabilityModelInputPathMapping"
+            )
+        if not isinstance(self.runtime_controlled_paths, tuple) or any(
+            not isinstance(path, tuple) for path in self.runtime_controlled_paths
+        ):
+            raise TypeError("runtime_controlled_paths must be a tuple of tuple paths")
+        capability_prefixes = [item.capability_prefix for item in self.path_mappings]
+        if len(capability_prefixes) != len(set(capability_prefixes)):
+            raise ValueError("path mappings must use unique capability prefixes")
+        if len(self.runtime_controlled_paths) != len(
+            set(self.runtime_controlled_paths)
+        ):
+            raise ValueError("runtime controlled paths must be unique")
+        for path in self.runtime_controlled_paths:
+            if not path:
+                # 空路径会把整个权威输入都标记成 Runtime 字段。这样一来，任何后置校验
+                # 错误都会被归为系统错误，模型真实填写的业务字段也失去修正机会。
+                raise ValueError("runtime controlled paths must not use the root path")
+            ServiceCapabilityModelInputPathMapping(
+                model_prefix=(),
+                capability_prefix=path,
+            )
+
+    @staticmethod
+    def _starts_with(
+        path: tuple[str | int, ...],
+        prefix: tuple[str | int, ...],
+    ) -> bool:
+        return len(path) >= len(prefix) and path[: len(prefix)] == prefix
+
+    def is_runtime_controlled(self, path: tuple[str | int, ...]) -> bool:
+        """判断权威错误路径是否位于 Runtime 注入字段之下。"""
+
+        return any(
+            self._starts_with(path, prefix)
+            for prefix in self.runtime_controlled_paths
+        )
+
+    def model_path_for(
+        self,
+        capability_path: tuple[str | int, ...],
+    ) -> tuple[str | int, ...] | None:
+        """按最长权威前缀把一个错误路径映射回模型输入。"""
+
+        matches = [
+            item
+            for item in self.path_mappings
+            if self._starts_with(capability_path, item.capability_prefix)
+        ]
+        if not matches:
+            return None
+        mapping = max(matches, key=lambda item: len(item.capability_prefix))
+        suffix = capability_path[len(mapping.capability_prefix) :]
+        return (*mapping.model_prefix, *suffix)
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceCapabilityModelInputContext:
+    """领域模型输入转换器能够读取的完整只读上下文。
+
+    Runtime 在创建 ``ServiceCapabilityAttempt`` 后重新加载这些状态，再把已经通过
+    ``model_input_model`` 校验的 ``model_input`` 放入上下文。领域转换器可以据此绑定真实
+    Continuation、Interaction 或 Run，但不能访问 Repository、调用 Handler 或执行外部
+    操作。公共层随后还会使用权威 ``input_model`` 和最新 TargetPolicy 复核转换结果。
+
+    如果转换器只收到模型字典，它只能继续要求模型猜 ID；如果直接把 Repository 交给
+    转换器，又会让一个本应纯粹的结构转换步骤产生读取时序和副作用边界。因此本上下文提供
+    一份由 Runtime 统一加载、可审计的状态快照。
+    """
+
+    service_definition: VerticalServiceDefinition
+    definition: ServiceCapabilityDefinition
+    request: ServiceRequest
+    focus: ServiceFocus | None
+    invocations: tuple[ServiceInvocation, ...]
+    recent_runs: tuple[ServiceCapabilityRun, ...]
+    pending_interactions: tuple[ServiceInteraction, ...]
+    selected_invocation: ServiceInvocation | None
+    model_input: BaseModel
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +356,10 @@ ServiceCapabilityModelSchemaProjector = Callable[
     [ServiceCapabilityModelSchemaContext],
     dict[str, Any] | None,
 ]
+ServiceCapabilityModelInputAdapter = Callable[
+    [ServiceCapabilityModelInputContext],
+    ServiceCapabilityModelInputConversion,
+]
 ServiceCapabilityConfirmationPromptBuilder = Callable[
     [ServiceCapabilityConfirmationContext], str
 ]
@@ -222,12 +371,16 @@ ServiceRoutingRule = Callable[
 
 @dataclass(frozen=True, slots=True)
 class ServiceCapabilityBinding:
-    """一项 Capability Definition 与执行、目标和模型 Schema 实现的绑定。
+    """一项 Capability Definition 与执行、目标和模型输入实现的绑定。
 
     ``model_input_schema_projector`` 只减少模型首次选择时看到的无关分支。例如已经确定要
-    回答保费预算时，可以只展示 ``respond + premium_budget``。没有这项投影，复杂联合
-    Schema 会让模型在很多当前不可能执行的 Action 之间猜测；但投影器绝不能代替 Handler
-    前的完整 ``input_model`` 校验。
+    回答客户信息补全时，可以只展示 ``respond_customer_context``。没有这项投影，复杂联合
+    Schema 会让模型在很多当前不可能执行的 Action 之间猜测。
+
+    ``model_input_model`` 与 ``model_input_adapter`` 用于模型协议比权威 Capability 输入
+    更浅的场景。两者必须成对配置：前者定义模型实际填写的封闭对象，后者把该对象和可信
+    Runtime 状态转换成完整权威输入。投影器、模型输入校验和转换器都不能代替 Handler 前
+    的 ``ServiceCapabilityDefinition.input_model`` 复核。
     """
 
     definition: ServiceCapabilityDefinition
@@ -236,6 +389,8 @@ class ServiceCapabilityBinding:
     subject_resolver: ServiceCapabilitySubjectResolver | None = None
     target_policy: ServiceCapabilityTargetPolicy | None = None
     workflow_state_probe: WorkflowCapabilityStateProbe | None = None
+    model_input_model: type[BaseModel] | None = None
+    model_input_adapter: ServiceCapabilityModelInputAdapter | None = None
     model_input_schema_projector: ServiceCapabilityModelSchemaProjector | None = None
     confirmation_prompt_builder: ServiceCapabilityConfirmationPromptBuilder | None = (
         None
@@ -297,6 +452,35 @@ class ServiceCapabilityBinding:
             raise ValueError(
                 "confirmation prompt builder requires a confirmation capability"
             )
+        if (self.model_input_model is None) != (self.model_input_adapter is None):
+            raise ValueError(
+                "model_input_model and model_input_adapter must be configured together"
+            )
+        if self.model_input_model is not None:
+            if not isinstance(self.model_input_model, type) or not issubclass(
+                self.model_input_model, BaseModel
+            ):
+                raise TypeError("model_input_model must be a BaseModel subclass")
+            if self.model_input_model.model_json_schema().get("type") != "object":
+                raise ValueError("model_input_model must define a JSON object")
+
+    @property
+    def has_model_input_adapter(self) -> bool:
+        """说明本 Capability 是否使用独立的模型输入合同。"""
+
+        return self.model_input_model is not None
+
+    def model_input_json_schema(self) -> dict[str, Any]:
+        """返回本 Capability 真正交给模型填写的基础 Schema。
+
+        没有配置转换器的存量 Capability 使用权威 ``input_model`` 的身份投影；配置转换器
+        后只返回专门的浅层 Model。这里不提供“浅层失败后再尝试权威旧结构”的回退，因此
+        已接入的 Capability 是明确的断代模型协议。
+        """
+
+        if self.model_input_model is None:
+            return self.definition.input_json_schema()
+        return self.model_input_model.model_json_schema()
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +528,8 @@ def bind_service_capability(
     subject_resolver: ServiceCapabilitySubjectResolver | None = None,
     target_policy: ServiceCapabilityTargetPolicy | None = None,
     workflow_state_probe: WorkflowCapabilityStateProbe | None = None,
+    model_input_model: type[BaseModel] | None = None,
+    model_input_adapter: ServiceCapabilityModelInputAdapter | None = None,
     model_input_schema_projector: ServiceCapabilityModelSchemaProjector | None = None,
     confirmation_prompt_builder: ServiceCapabilityConfirmationPromptBuilder
     | None = None,
@@ -357,6 +543,8 @@ def bind_service_capability(
         subject_resolver=subject_resolver,
         target_policy=target_policy,
         workflow_state_probe=workflow_state_probe,
+        model_input_model=model_input_model,
+        model_input_adapter=model_input_adapter,
         model_input_schema_projector=model_input_schema_projector,
         confirmation_prompt_builder=confirmation_prompt_builder,
     )
@@ -424,6 +612,9 @@ class ServiceCatalog:
         errors: list[str] = []
         for registration in self._registrations.values():
             for binding in registration.capabilities:
+                # 权威输入始终需要是封闭合同；如果 Capability 另外声明了浅层模型输入，
+                # 后者也必须独立通过同样审计。只审计浅层合同会让转换后的开放字典绕过
+                # Runtime，反过来只审计权威合同又会让模型实际看到 Any 或裸 dict。
                 schema = binding.definition.input_json_schema()
                 errors.extend(
                     audit_model_visible_schema(
@@ -435,6 +626,17 @@ class ServiceCatalog:
                         ),
                     )
                 )
+                if binding.has_model_input_adapter:
+                    errors.extend(
+                        audit_model_visible_schema(
+                            binding.model_input_json_schema(),
+                            contract=(
+                                f"{registration.definition.service_id}:"
+                                f"{binding.definition.capability_id}@"
+                                f"{binding.definition.version} model input"
+                            ),
+                        )
+                    )
                 errors.extend(
                     audit_model_visible_schema(
                         binding.definition.output_json_schema(),
@@ -789,6 +991,10 @@ __all__ = [
     "ServiceAvailabilityContext",
     "ServiceCapabilityBinding",
     "ServiceCapabilityContext",
+    "ServiceCapabilityModelInputAdapter",
+    "ServiceCapabilityModelInputContext",
+    "ServiceCapabilityModelInputConversion",
+    "ServiceCapabilityModelInputPathMapping",
     "ServiceCapabilityModelSchemaContext",
     "ServiceCapabilityModelSchemaProjector",
     "ServiceCapabilitySubjectContext",

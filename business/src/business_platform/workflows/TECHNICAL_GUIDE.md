@@ -242,10 +242,10 @@ Call。日志会包含完整业务数据，部署方必须限制读取权限、�
 
 普通 REQUIRED Skill 的准备与执行使用两个顺序但互不占用的预算：
 
-- `SkillDefinition.agent_timeout_seconds` 包围 `WorkflowAgent.prepare_step()` 的首次
-  模型调用和全部协议修复；
-- `SkillDefinition.handler_timeout_seconds` 只在合法 `EXECUTE` 决定产生后包围
-  `execute_prepared_step()`；DISABLED Skill 只使用该预算；
+- `SkillDefinition.agent_timeout_seconds` 默认 180 秒，包围 `WorkflowAgent.prepare_step()`
+  的首次模型调用和全部协议修复；
+- `SkillDefinition.handler_timeout_seconds` 默认 120 秒，只在合法 `EXECUTE` 决定产生后
+  包围 `execute_prepared_step()`；DISABLED Skill 只使用该预算；
 - 模型准备超时抛 `WorkflowAgentPreparationTimeoutError`，通过属性、异常链、Engine
   结构化日志和持久化错误字符串保留脱敏的 `last_protocol_error`；
 - 默认三次尝试中，前两次均为 Tool JSON 解码错误且第三次被模型总预算取消时，文案为
@@ -781,9 +781,10 @@ evaluation ID 和 Candidate revision。lease 解决的是“过期 worker 不得
 3. `business_platform.verticals.insurance.service` 为业务操作构建引擎并传入 owner/customer/thread；
 4. `business_platform.verticals.insurance.coverage_review.workflow` 注册收集、六个并行维度和报告 Skill，
    并构造 DAG；
-5. 方案推荐 V9 保留“保额分配 → 保费试算”的独立 pricing Subworkflow，并在其
-   `TaskDefinition` 上配置 Workflow Convergence；主 Workflow 只读取通过
-   `CoveragePricingResult` 校验的正式 child 结果；
+5. 方案推荐 V12 注册一份 9 节点主 Workflow、6 节点客观方案 Subworkflow 和 5 节点
+   主观调整 Subworkflow。主 Workflow 通过两个明确的 MAPPER 调用边传递强类型快照；
+   客观方案最多收敛 3 个完整 Run，主观调整最多收敛 5 个完整 Run，旧
+   `insurance-plan-pricing-convergence` 和 `CoveragePricingResult` 已退出当前 Catalog；
 6. 客户档案服务以完整文档和版本提交正式事实；纯只读保障检视在提交成功后显式刷新根
    `memory_context`、取消旧资料交互并从新快照重算，不把档案伪装成任务 `input_patch`；
 7. Lead Agent 每个垂直服务只调用一个 Gateway Tool，服务自己的 `ServiceAgent` 再从局部

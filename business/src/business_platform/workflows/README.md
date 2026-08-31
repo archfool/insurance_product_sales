@@ -16,6 +16,7 @@
 
 - `TaskDefinition`：由 `SKILL`、`DISPATCH` 和 `SUBWORKFLOW` 组成的不可变、带版本 DAG，并携带该 Workflow 专属的 `WorkflowAgentDefinition` 与 `input_model`。配置 Workflow Convergence 时，还必须声明唯一的 `result_step_id` 与 `result_model`。
 - `WorkflowStep.agent_mode`：只属于普通 `SKILL` 的节点级执行契约。`REQUIRED` 必须经当前 Workflow 的 LLM 返回唯一 Tool 决定；`DISABLED` 完全跳过模型并直接调用固定 Handler。`DISPATCH` 是否调用 LLM 由 `selector` 决定，`SUBWORKFLOW` 使用自己的 handoff 准备协议；两者的 `agent_mode` 都必须为 `None`。
+- `WorkflowStep.allow_request_input`：只控制 `REQUIRED` 普通 `SKILL` 的 WorkflowAgent 能否在 Handler 前主动补问。设为 `False` 后，当前唯一 Tool Schema 会移除 `request_input` 分支，响应解析和执行前复核也会拒绝越权动作；Handler 确定性返回的 `SkillNeedsInput` 不受影响。
 - `WorkflowAgent` / `WorkflowToolScope`：每个定义版本拥有独立 LangChain LLM、Prompt、任务消息历史和局部 Skill/Dispatch 表；父子任务只传递显式业务输入和输出，绝不共享 Agent 消息或 Tool schema。
 - `TaskMemoryContext` / `TaskMemoryCoordinator`：把服务启动时关联的全部
   `SubjectMemoryModuleSnapshot` 自动固化到根任务。记忆与 `input_data` 分开；child 和
@@ -411,13 +412,31 @@ token 和成本。Producer、协议修复、Evaluator 和 child Workflow 的已�
 
 - `REQUIRED`：当前 Workflow 的 LLM 只绑定当前步骤唯一 Tool，同时设置
   `tool_choice=<当前 Tool>` 与 `parallel_tool_calls=False`。必需节点只能显式返回
-  `execute` 或 `request_input`；`allow_skip=True` 的可选节点才额外允许显式
-  `skip`。零 Tool Call、多个 Tool Call、错误名称、`invalid_tool_calls`、非法外层结构
-  或不符合 `input_model` 的参数都是 `WorkflowAgentProtocolError`，默认总共尝试三次，
-  且修复期间绝不调用 Handler。
+  `execute`，默认 `allow_request_input=True` 时才同时提供 `request_input`；
+  `allow_skip=True` 的可选节点才额外允许显式 `skip`。Tool Schema、当前请求、协议修正
+  提示、响应解析和 Handler 前复核都读取同一个 Step 权限。零 Tool Call、多个 Tool Call、
+  错误名称、`invalid_tool_calls`、越权 Action、非法外层结构或不符合 `input_model` 的参数
+  都是 `WorkflowAgentProtocolError`，默认总共尝试三次，且修复期间绝不调用 Handler。
 - `DISABLED`：不执行 `bind_tools()` 或 `ainvoke()`，不产生 `StepAgentDecision` 与
   Agent 消息，直接以受检任务输入和依赖输出调用固定 Handler。当前只允许普通
-  `SKILL` 使用，且禁止与 `allow_skip=True` 组合。
+  `SKILL` 使用，且禁止与 `allow_skip=True` 组合。它没有 WorkflowAgent 补问阶段，因而
+  也不能声明 `allow_request_input=False`；是否返回 `SkillNeedsInput` 完全由 Handler 决定。
+
+纯审核、确定性装配等节点如果必须使用现有权威快照完成，不允许模型因为非关键空字段扩大
+资料收集范围，应在定义中明确关闭补问：
+
+```python
+.step(
+    "review-completed-context",
+    "review-completed-context",
+    allow_request_input=False,
+)
+```
+
+关闭后，模型只能选择该 Step 仍被授权的 `execute`（以及定义明确允许时的 `skip`）。模型应
+让未填写的非必需字段保持为空，不得自行编造。这个开关不能用来掩盖 Handler 的必需输入：
+如果节点确实缺少无法执行的关键参数，应把资料收集放到前置补全节点，或由 Handler 通过
+强类型 `SkillNeedsInput` 明确返回，而不是让审核节点临时补问。
 
 模型请求中的 `dependency_statuses` 让下游明确识别已执行和未执行的依赖。完整输入
 JSON Schema 只存在于当前唯一 Tool parameters，不会再复制进 request payload；
@@ -447,8 +466,8 @@ task/workflow/step/execution 关联键、`step.skill`、实际模型、`bound_mo
 `text` 摘要，tool-call block 额外保留 `name` 与受限 `args.reason` 摘要。所有正文和
 reason 都会截断，且不记录完整原始 arguments。
 
-模型准备/协议修复的总上限来自 `SkillDefinition.agent_timeout_seconds`，Handler 的独立
-上限来自 `handler_timeout_seconds`；前者不会挤占后者。准备超时会抛
+模型准备/协议修复的总上限来自 `SkillDefinition.agent_timeout_seconds`（默认 180 秒），
+Handler 的独立上限来自 `handler_timeout_seconds`（默认 120 秒）；前者不会挤占后者。准备超时会抛
 `WorkflowAgentPreparationTimeoutError` 并保留 `last_protocol_error`。当默认三次协议
 尝试中前两次均为 Tool JSON 解码错误、第三次被模型总预算取消时，错误以“Tool JSON
 连续无效，第三次修复因总时限取消”开头；实际 Handler 超时才抛

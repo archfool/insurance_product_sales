@@ -2,17 +2,22 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档状态 | 讨论稿，供开发者评审；尚未升级为强制开发规范 |
-| 版本 | 0.3 |
-| 日期 | 2026-08-24 |
-| 适用范围 | business/src/business_platform/verticals 下新垂直服务及其 Workflow |
+| 文档状态 | 方案记录；阶段 C 已完成但 10086 文档审核与升级延期；阶段 D 已完成代码和设计—代码核对，状态为 `IMPLEMENTED` |
+| 版本 | 0.9 |
+| 日期 | 2026-08-28 |
+| 适用范围 | business/src/business_platform/verticals 下新建、重构或由开发者明确纳入试点的垂直服务及其 Workflow |
 | 主要目标 | 降低“零散需求 → 人工 Prompt → AI 理解 → 代码”过程中的误解、遗漏和无审核自由发挥 |
-| 建议后续规范位置 | business/docs/development-standards/WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md |
+| 0.9 试行规范位置 | business/docs/development-standards/WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md |
+| 当前进度 | 阶段 A、B、C 已完成；阶段 D 的保险方案推荐三个 v14 Workflow 和版本核对已完成，状态为 `IMPLEMENTED` |
 | 当前依据 | 现有教学指导服务、保险方案推荐服务、Workflow Runtime 与 Tool 调用可靠性规范 |
 
-> 本文先把方案完整写成可讨论的架构提案，而没有立即把它登记为强制规范。原因是本文包含
-> 目录命名、审批责任、私密资料保存方式和自动化边界等需要开发者确认的选择。确认后，应从
-> 本文提炼正式规范、模板和检查工具，并把强制阅读入口加入 AGENTS.md。
+> 第 20 节中的十二项落地选择已经得到开发者确认。阶段 B 已按照这些决定发布 0.9 试行规范、
+> 四个模板、文档索引和 AGENTS.md 条件性阅读入口。开发者随后明确要求执行阶段 C；当前已经
+> 生成 10086 服务设计和三份 as-built 蓝图初稿。开发者已决定暂不审核，先把阶段 C 标记为
+> 已完成；这不表示文档已批准，审核和升级以后另行执行。当前不开发自动检查工具。开发者已经
+> 明确要求开始阶段 D，并完成了需求讨论、目标设计和审核。当前服务设计 `0.6` 与三份 v14
+> 工作流蓝图 `1.0` 已完成编码；v13 已由三个 v14 Workflow 断代替换，版本核对表也已完成，
+> 当前状态为 `IMPLEMENTED`。
 
 ## 1. 先说结论
 
@@ -56,7 +61,8 @@
 
 一个服务可以有多个 Workflow，因此应坚持：
 
-- 每个 Vertical Service 都要明确自己的服务职责范围；
+- 每个 Vertical Service 都要用 `SERVICE_DESIGN.md` 正式定义自己的服务职责范围和服务层设计；
+- 任务 `docs/README.md` 始终保留一份简短的服务职责范围摘要，并链接到 `SERVICE_DESIGN.md`；
 - 每一个独立 TaskDefinition 都有一份工作流蓝图；
 - 主 Workflow 和可独立版本化的 Subworkflow 分开写工作流蓝图；
 - Service Capability、主体解析、实例目标选择等服务层设计不能被误画成 DAG Node；
@@ -67,6 +73,9 @@
 “服务职责范围”指的是：一个 Vertical Service 接受哪些用户请求、能执行哪些业务操作、负责
 管理哪些服务实例和运行状态，以及哪些事情明确不由它负责。它回答的是“这个服务管到哪里”，
 不是在描述 DAG 中某个 Node 的输入和输出。
+
+完整服务职责范围在任务包的 `docs/SERVICE_DESIGN.md` 中正式定义；`docs/README.md` 只保留方便
+快速了解服务的摘要和链接。
 
 例如，保险方案推荐服务的职责范围是：
 
@@ -180,7 +189,7 @@ revision 同时成为从这一刻开始使用的当前需求基线。
 - 强制每条需求都有正式文档、精确页码，或要求开发者补写已经丢失的完整对话；
 - 用 Prompt 代替 Pydantic、TargetPolicy、Repository、Interaction 和幂等校验；
 - 在本方案中规定代码测试和业务验收；这些内容由单独的开发标准或任务计划负责；
-- 在尚未积累两到三个真实新服务样本前，直接开发复杂的工作流蓝图编译器；
+- 把自动读取、自动检查或自动生成代码的工具作为本方案生效的前提；
 - 为了机器解析而要求开发者同时手工维护 Markdown、YAML 和 JSON 三份相同事实。
 
 ## 4. 工作流蓝图怎样对应现有代码
@@ -300,6 +309,8 @@ DEC 记录当前结论；不能为了迁就旧文档而把已经变化的需求�
 - 每个 Node 的详细行为在对应的 Node 章节中正式定义；
 - AI 根据现有输入新增的设计和临时假设集中写入“AI 新增与待确认事项”；
 - 需求内容、当前状态、确认情况、落实位置和可选的已知依据集中写入“需求核对表”；
+- Vertical Service 的完整职责范围和服务层规则集中写入 `SERVICE_DESIGN.md`，任务
+  `docs/README.md` 只写摘要和引用；
 - 工作流蓝图与代码的对应关系集中写入“设计—代码核对表”。
 
 其他章节可以摘要或引用这些内容，但不能复制出另一份可以单独修改的详细定义，否则两处内容
@@ -460,7 +471,7 @@ archive-profile Node
 
 ### 6.1 跨服务的正式规范
 
-本文评审通过后，建议新增：
+阶段 B 已新增：
 
 ~~~text
 business/docs/development-standards/
@@ -469,6 +480,7 @@ business/docs/development-standards/
 ├── WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md
 └── templates/
     ├── SOURCE_INDEX_TEMPLATE.md
+    ├── SERVICE_DESIGN_TEMPLATE.md
     ├── WORKFLOW_BLUEPRINT_TEMPLATE.md
     └── DESIGN_CODE_CHECKLIST_TEMPLATE.md
 ~~~
@@ -477,17 +489,20 @@ business/docs/development-standards/
 
 - WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md：规定以后怎样从当前需求和可用资料生成工作流蓝图；
 - SOURCE_INDEX_TEMPLATE.md：有需求文档或参考资料时使用的可选资料清单模板；
+- SERVICE_DESIGN_TEMPLATE.md：记录 Vertical Service 职责范围和服务层设计的模板；
 - WORKFLOW_BLUEPRINT_TEMPLATE.md：一张 TaskDefinition 对应的工作流蓝图模板；
 - DESIGN_CODE_CHECKLIST_TEMPLATE.md：代码完成后的逐项对照模板。
 
-正式生效时还应更新：
+阶段 B 已同步更新：
 
 - business/docs/development-standards/README.md；
 - business/docs/README.md；
-- 仓库根 AGENTS.md 的强制阅读路由；
-- 必要时目标模块附近的 AGENTS.md。
+- 根 AGENTS.md 的 0.9 条件性试行阅读路由。
 
-### 6.2 每个具体任务包内的工作流蓝图和可选资料区
+当前不额外增加模块级 `AGENTS.md`：根阅读路由已经能够约束显式试点任务。以后某个模块确实需要
+更局部的规则时，再在开发者明确要求下补充。
+
+### 6.2 每个具体任务包内的服务设计、工作流蓝图和可选资料区
 
 推荐在具体服务或任务包内建立：
 
@@ -495,6 +510,7 @@ business/docs/development-standards/
 business/src/business_platform/verticals/<domain>/<task-package>/
 ├── docs/
 │   ├── README.md
+│   ├── SERVICE_DESIGN.md
 │   ├── source_materials/                 # 可选；有资料时才创建
 │   │   ├── SOURCE_INDEX.md
 │   │   ├── originals/
@@ -515,8 +531,31 @@ business/src/business_platform/verticals/<domain>/<task-package>/
 正式工作流蓝图；design_code_checklists 保存代码完成后的设计—代码核对表。当前有效工作流
 蓝图仍只有对应版本目录下的主 Markdown 文件。
 
-`source_materials` 不是必建目录。完全没有需求文档或参考资料时，任务包可以只有
-`workflow_blueprints` 和后续生成的 `design_code_checklists`；开发者当前确认的需求直接记录在
+任务 `docs/README.md` 始终创建，用作这个文档目录的简短入口，其中必须包含服务职责范围摘要，
+并链接到 `SERVICE_DESIGN.md`、各 TaskDefinition 的工作流蓝图、可选资料区和设计—代码核对表。
+`SERVICE_DESIGN.md` 也从第一版开始创建，用来正式定义服务职责范围、Capability、主体与目标选择、
+ServiceInvocation 协调等服务层设计。为了避免“双重真相”，完整服务层设计只在
+`SERVICE_DESIGN.md` 中正式定义；`docs/README.md` 只保留摘要和链接，不复制整套规则。
+
+`SERVICE_DESIGN.md` 至少包含：
+
+- 服务标识、业务目的、触发条件、负责事项和明确不负责事项；
+- 主体怎样解析和固定，以及服务实例、Primary Run 和待答 Interaction 的管理边界；
+- 对外 Service Capability 清单，每项 Capability 对应完整 Handler 还是完整 Workflow；
+- 启动、继续、查询、暂停、恢复、取消等服务级动作及其目标选择规则；
+- 会改变既有结果的操作、跨服务协调和副作用边界；
+- 本服务包含的 TaskDefinition 清单，以及指向各自工作流蓝图的链接；
+- AI 新增与待确认事项、开放问题和设计变更记录。
+
+具体 DAG 的 Node、直接依赖和 Node 合同不在 `SERVICE_DESIGN.md` 重复定义，而是链接到对应
+TaskDefinition 的工作流蓝图。
+
+`docs/README.md` 中的服务职责范围摘要保持简短，至少让开发者看到服务解决什么问题、接受哪些
+请求、明确不处理哪些请求，并能继续进入 `SERVICE_DESIGN.md` 和各工作流蓝图阅读细节。
+
+`source_materials` 不是必建目录。完全没有需求文档或参考资料时，任务包仍保留
+`docs/README.md`、`SERVICE_DESIGN.md`、`workflow_blueprints` 和后续生成的
+`design_code_checklists`，但不创建空的 `source_materials`；开发者当前确认的需求直接记录在
 工作流蓝图的需求核对表和变更记录中。
 
 如果领域包本身就是具体任务包，例如 tutorial，则路径可以是：
@@ -531,26 +570,32 @@ business/src/business_platform/verticals/tutorial/docs/
 business/src/business_platform/verticals/insurance/plan_recommendation/docs/
 ~~~
 
-### 6.3 两个现有服务按该约定展开后的示例
+### 6.3 两个试点服务按该约定展开后的目录示例
 
 ~~~text
 verticals/tutorial/docs/
+├── README.md
+├── SERVICE_DESIGN.md
 └── workflow_blueprints/
     ├── tutorial-write-article/v4.md
     ├── tutorial-editorial-review/v4.md
     └── tutorial-archive-article/v4.md
 
 verticals/insurance/plan_recommendation/docs/
+├── README.md
+├── SERVICE_DESIGN.md
 ├── workflow_blueprints/
-    ├── insurance-plan-recommendation/v10.md
-    └── insurance-plan-pricing-convergence/v10.md
+│   ├── <approved-main-task-definition>/v<approved-version>.md
+│   └── <approved-subworkflow-task-definition>/v<approved-version>.md  # 目标设计保留 Subworkflow 时
 └── source_materials/                     # 仅在确有资料时增加
     └── SOURCE_INDEX.md
 ~~~
 
-这些是未来补写“当前实现蓝图”时的建议路径，不是要求本次立刻根据代码反推并伪造原始需求。
+尖括号内容是占位说明，实际路径必须使用阶段 D 最终批准的 `TaskDefinition.name` 和
+`TaskDefinition.version`。保险方案推荐当前实验版的名称、版本和主/子 Workflow 拆分只是设计
+输入，不预先决定断代升级后的文档路径。这些目录示例也不构成自动开始阶段 D 的授权。
 
-### 6.4 为什么工作流蓝图和可选资料放在任务包旁边
+### 6.4 为什么服务设计、工作流蓝图和可选资料放在任务包旁边
 
 优点：
 
@@ -567,8 +612,8 @@ verticals/insurance/plan_recommendation/docs/
 - 大型 PDF、录音或图片会让 Git 仓库膨胀。
 
 因此正式实施时，建议在 business/pyproject.toml 中显式检查并配置构建排除规则，确保
-verticals/**/docs/** 不进入运行时 Wheel，除非团队明确希望发布这些资料。敏感原件是否进入
-Git 需要单独确认，不能因为目录位置统一就默认允许提交。
+verticals/**/docs/** 不进入运行时 Wheel，除非团队明确希望发布这些资料。哪些资料不提交 Git，
+直接通过仓库中的 `.gitignore` 规则排除；本方案不为资料增加分级字段、权限分类或运行时代码机制。
 
 ## 7. 有资料时才适用的资料区规则
 
@@ -630,7 +675,6 @@ SRC-003__external-api-contract__2026-08-18.yaml
 | 权威级别 | authoritative、supporting、example_only |
 | 状态 | active、superseded、draft |
 | 适用范围 | 整个服务、某个 Workflow 或某些 Node |
-| 机密级别 | public、internal、restricted、local_only |
 | 完整性 | full、excerpt、transcript、ocr |
 | 校验值 | 可选 SHA-256，用于确认原件是否变化 |
 | 备注 | 冲突、缺页、OCR 风险或使用限制 |
@@ -648,16 +692,21 @@ SRC-003__external-api-contract__2026-08-18.yaml
 AI 不应编造不存在的页码或行号。无法定位时写“文档级引用，无稳定位置”即可，不要求开发者
 为了补齐格式重新制作资料。
 
-### 7.6 敏感资料的建议
+### 7.6 用 `.gitignore` 决定哪些资料不提交
 
-建议把资料分成三类：
+本方案不建立 public、internal、restricted、local_only 等资料分类，也不在系统或代码框架中增加
+资料权限机制。需要保留在开发者本地、但不希望提交到 Git 的文件或目录，直接在仓库适用的
+`.gitignore` 中添加明确规则；是否提交由开发者通过这些规则控制。
 
-1. 可提交：已脱离真实客户、许可证允许进入仓库；
-2. 仓库内受限：团队明确允许，但需代码库权限保护；
-3. 本地私密：放在约定的 private 子目录并由 .gitignore 排除，SOURCE_INDEX 只提交逻辑名称、
-   版本、校验值和获取方式，不提交正文。
+使用时只需注意：
 
-任何 API Key、密码、Session、Authorization Header 都不属于业务需求资料，禁止保存在这里。
+- 放入资料前先确认目标路径已经被 `.gitignore` 匹配；
+- 提交代码前通过 Git 状态确认这些资料没有进入待提交列表；
+- `.gitignore` 不会自动停止跟踪已经提交过的文件，已经被 Git 跟踪的资料需要单独处理；
+- 本方案不要求为被忽略的资料建立机密级别字段或代码层权限对象。
+
+任何 API Key、密码、Session、Authorization Header 都不属于业务需求资料，禁止保存在这里，
+不能把 `.gitignore` 当成保存系统秘密的安全机制。
 
 ## 8. 工作流蓝图的文档状态与版本
 
@@ -668,7 +717,7 @@ AI 不应编造不存在的页码或行号。无法定位时写“文档级引�
 | DRAFT | AI 或开发者正在整理 | 否 |
 | NEEDS_CLARIFICATION | 存在阻塞问题、需求冲突或资料冲突 | 否；除非只做明确授权的技术原型 |
 | READY_FOR_REVIEW | 内容完整，等待开发者审阅 | 否 |
-| APPROVED_FOR_IMPLEMENTATION | 指定 revision 已由责任人批准 | 是 |
+| APPROVED_FOR_IMPLEMENTATION | 指定 revision 已由开发者明确批准 | 是 |
 | IMPLEMENTED | 已有代码与设计—代码核对表，蓝图与实现已经完成核对 | 已完成 |
 | SUPERSEDED | 已被新定义版本取代 | 只用于恢复或审计，不再修改 |
 
@@ -692,7 +741,7 @@ Interaction 或 Convergence 行为通常需要新的 definition version。是否
 - approved_source_index_revision（存在 SOURCE_INDEX 时才填写）；
 - 批准时采用的当前需求基线说明；
 - target_definition_version；
-- 批准人；
+- 批准人或确认者的可识别名称；不记录业务、产品、工程等角色；
 - 批准日期；
 - 尚未阻塞实现的已知问题；
 - 允许采用的假设 ID。
@@ -709,7 +758,7 @@ Interaction 或 Convergence 行为通常需要新的 definition version。是否
 
 ~~~yaml
 ---
-blueprint_schema_version: "1.0"
+blueprint_schema_version: "0.9"
 blueprint_id: "BP-insurance-insurance-plan-recommendation"
 blueprint_revision: "0.3"
 status: "READY_FOR_REVIEW"
@@ -722,9 +771,6 @@ source_index: "../../source_materials/SOURCE_INDEX.md"
 source_index_revision: "2"
 created_at: "2026-08-20"
 updated_at: "2026-08-20"
-owners:
-  business: ""
-  engineering: ""
 implementation_paths:
   - "../../../workflow.py"
 ---
@@ -811,6 +857,12 @@ Review 或合规审批，必须拆开定义。
 
 1. 面向人的 Mermaid 图；
 2. 正式拓扑表。
+
+这里的“拓扑表”不是单独的文档，也不是另一份 YAML 或 JSON 文件。它就放在**每个
+TaskDefinition 自己的工作流蓝图 Markdown 文件中**：按照第 19 节模板，`## 7. Mermaid DAG`
+之后紧接着写 `## 8. 正式拓扑表`。例如
+`docs/workflow_blueprints/tutorial-write-article/v4.md` 内部就同时包含 Mermaid 图和这张表。
+Mermaid 便于阅读；表中的“稳定 Step ID”和“直接依赖”才是 DAG 依赖关系的唯一正式定义处。
 
 示例：
 
@@ -906,24 +958,27 @@ flowchart LR
 
 Review、Confirmation、Input、Selection 必须分别描述，不能统一写成“等待用户回复”。
 
-### 9.13 Convergence 目录
+### 9.13 Convergence（质量收敛循环）目录
 
 每个质量循环写明：
 
-- scope：NODE 或 WORKFLOW；
-- Producer；
-- Candidate 合同；
-- Evaluator 类型和版本；
-- rubric；
-- ACCEPT、ITERATE、NEEDS_HUMAN、FAIL 各自代表的处理规则；
-- iteration_feedback 对下一轮的可见性；
-- max_iterations；
-- no_progress_limit；
-- 耗尽策略；
-- Evaluator 异常策略；
-- 副作用上限；
-- 人工升级；
-- 旧 Candidate/Run 的审计保留方式。
+- `scope`（质量循环的作用范围）：`NODE` 表示只反复生成和评估当前 Node 的候选结果；
+  `WORKFLOW` 表示对整个 Workflow 的正式结果进行评估，不通过时创建新的 Workflow Run；
+- `Producer`（候选结果生产者）：负责首次生成以及根据反馈修订候选结果的 Node 或 Workflow；
+- `Candidate`（待评估的候选结果）合同：明确交给评估者检查的数据结构、字段和版本；
+- `Evaluator`（评估者）的类型和版本：明确由哪个评估定义判断候选结果是否达到要求；
+- `rubric`（评估标准）：列出稳定的评估项 ID、每一项检查什么，以及怎样才算达到要求；
+- `ACCEPT`、`ITERATE`、`NEEDS_HUMAN`、`FAIL` 的处理规则：分别说明“接受候选结果”、
+  “带反馈继续修改”、“转交人工处理”和“质量循环失败”之后怎样继续；
+- `iteration_feedback`（迭代反馈）的可见性：说明本轮评估意见是否以及怎样提供给下一轮
+  `Producer`；
+- `max_iterations`（最大迭代次数）：允许“生成—评估—修改”最多执行多少轮；
+- `no_progress_limit`（无进展次数上限）：连续多少轮没有实质改进后停止继续迭代；
+- 耗尽策略：达到最大迭代次数或无进展上限后，是转人工、接受当前结果还是失败；
+- `Evaluator` 异常策略：评估者执行出错、输出不合法或无法判断时怎样处理；
+- 副作用上限：质量循环反复执行时，哪些写操作不得重复，以及最多允许发生几次；
+- 人工升级：什么情况下转交人工、向人工展示什么，以及人工处理后怎样继续；
+- 旧 `Candidate`（历史候选结果）和 `Run`（运行记录）的审计保留方式。
 
 ### 9.14 失败、警告与恢复矩阵
 
@@ -1468,8 +1523,8 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 两者是否一致？”
 
 它主要防止实现 AI 因为编码方便，悄悄改变 Step、依赖、输入输出、Interaction、Convergence、
-副作用或失败处理规则。第一阶段可以由实现 AI 填写、开发者审核；后续再自动导出部分拓扑和 Schema
-进行比较。
+副作用或失败处理规则。第一阶段可以由实现 AI 填写、开发者审核；以后如果人工核对确实成为明显
+负担，再考虑自动导出部分拓扑和 Schema 事实进行比较。
 
 代码完成后必须生成一份设计—代码核对表，至少包含：
 
@@ -1501,138 +1556,188 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 偏差只允许三种状态：
 
 - resolved：代码或工作流蓝图已修正；
-- approved_exception：责任人明确批准，并记录原因；
+- approved_exception：开发者明确批准，并记录原因；
 - blocking：不能合并。
 
 不能写“实现略有不同”后继续合并。
 
-## 16. 检查与自动化建议
+## 16. 以后是否需要自动检查（当前不是必做内容）
 
-### 16.1 第一阶段：先稳定文档协议
+工作流蓝图驱动开发的核心流程到第 15 节已经完整：开发者和 AI 共同整理当前需求、编写并审核
+工作流蓝图，AI 再依据批准后的工作流蓝图编写现有 `TaskDefinition`、`WorkflowStep`、
+`SkillDefinition` 等代码对象，最后由开发者审核设计—代码核对表。
 
-第一到第二个新服务先使用 Markdown 模板和人工检查，不急于开发完整解析器。原因：
+因此，采用本方案**不要求**另外开发“让机器读取蓝图、再按蓝图生成代码”的工具、检查脚本或
+新的 Workflow Runtime，也不要求立即接入 CI。工作流蓝图首先是一份供开发者理解、修改和批准
+的设计文档，不是必须交给机器执行的配置文件。
 
-- 字段结构仍会根据真实项目调整；
-- 过早写编译器会把不成熟模板固化；
-- 为了机器解析而牺牲可读性，会偏离本方案初衷。
+保留本节，是为了把自动化的边界说清楚：以后如果工作流蓝图数量明显增加，人工反复检查相同
+结构已经成为实际负担，团队可以再决定是否增加辅助检查。是否开发这些工具，不影响本方案成立，
+也不能作为工作流蓝图获批或开始试点的前置条件。
 
-### 16.2 第二阶段：轻量 Linter
+当前已经确认的决定是：**试行阶段不开发自动检查工具。**除非开发者以后另行明确提出，不启动
+附录 A 中的工具开发，也不因为完成了若干蓝图样本就自动进入工具开发阶段。
 
-模板稳定后，可以新增脚本检查：
-
-- Front Matter 必填字段；
-- Node ID 和 Step ID 唯一；
-- 拓扑表中的依赖都存在；
-- 不允许自依赖；
-- 图无环；
-- 每个拓扑 Node 都有详细章节；
-- 每个 Node 都有当前需求、平台约束或已批准 DEC；
-- MUST Requirement 都有映射；
-- 阻塞问题为零时才允许 APPROVED；
-- Subworkflow 引用包含精确版本；
-- Subworkflow 调用边包含显式 handoff mode；Mapper 名称和每个 child 字段来源均已登记；
-- 写操作包含副作用与恢复说明；
-- APPROVED 文档包含批准信息。
-
-脚本只检查结构，不声称能证明业务设计规则正确。
-
-### 16.3 第三阶段：从运行时代码导出事实
-
-可以利用 TaskDefinition 和 WorkflowCatalog 的真实对象导出：
-
-- namespace/name/version；
-- Step ID；
-- kind；
-- depends_on；
-- target/version；
-- agent_mode；
-- allow_skip；
-- convergence presence；
-- input/output JSON Schema 指纹。
-
-然后与工作流蓝图的正式拓扑表和合同索引比较。这样比解析 workflow.py 的源代码字符串更可靠。
-
-### 16.4 Mermaid 的处理
-
-不建议第一版手工维护独立 DAG YAML 再生成 Markdown，因为会产生双重真相。建议：
-
-- 拓扑表是 DAG 依赖关系的唯一正式定义处；
-- Mermaid 是可视化；
-- Linter 从拓扑表计算边，再检查 Mermaid 中是否覆盖相同 Step ID；
-- 等格式稳定后，再考虑由工具从拓扑表生成 Mermaid。
-
-### 16.5 后续自动一致性检查
-
-格式稳定后，可以把以下两项接入自动化：
-
-1. 工作流蓝图结构检查；
-2. 代码导出拓扑与工作流蓝图对照。
-
-这些检查只用于发现蓝图结构错误和蓝图—代码偏差，不承担其它代码质量或交付确认职责。
+可能采用的辅助检查设想已经移到“附录 A：以后按需要考虑的自动检查”。附录只记录备选思路，
+不是当前实施步骤或已经确定的开发任务。
 
 ## 17. 推荐的分阶段落地计划
 
-### 阶段 A：确认方案
+### 阶段 A（已完成）：固化已经确认的试行决策
 
-需要开发者先确认第 20 节中的关键问题，特别是：
+第 20 节列出的十二项问题已经得到开发者回复。本阶段已经把结论固化在本方案中，作为阶段 B
+编写 0.9 试行规范的输入基线，不再把它们当作待定项。特别是：一个 TaskDefinition 一份工作流
+蓝图、第一版只手工维护 Markdown、资料是否提交由 `.gitignore` 控制、不设计批准人角色、当前
+不开发自动检查工具，以及始终创建 `SERVICE_DESIGN.md`。
 
-- 试行还是立即强制；
-- 有资料时，私密资料是否允许进入 Git；
-- 谁批准工作流蓝图；
-- 一个 TaskDefinition 一份工作流蓝图；
-- Markdown 是唯一手工维护的正式版本；
-- 是否回填两个现有服务。
+第 17 节只是推荐执行顺序，不会自动触发存量蓝图补写或 Workflow 重构。阶段 C 已经在开发者明确
+指令下执行并关闭；阶段 D 也已收到单独指令并完成目标设计审核，当前停在编码开始之前。以后审核或升级 10086 文档
+仍需要单独指令，不会因阶段 C 标记为已完成而自动发生。
 
-### 阶段 B：建立正式规范和模板
+### 阶段 B（已完成）：建立 0.9 试行规范和模板
 
-建议改动：
+已完成：
 
-1. 从本文提炼 WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md；
-2. 新增三个模板；
-3. 更新 business/docs 索引；
-4. 更新根 AGENTS.md，要求新建/修改 Workflow 前读取规范；
-5. 明确正式规范与 Tool 调用可靠性规范的阅读顺序。
+1. 从本文提炼 `WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md` 0.9 试行版；
+2. 新增 `SOURCE_INDEX_TEMPLATE.md`、`SERVICE_DESIGN_TEMPLATE.md`、
+   `WORKFLOW_BLUEPRINT_TEMPLATE.md` 和 `DESIGN_CODE_CHECKLIST_TEMPLATE.md`；
+3. 更新 `business/docs/README.md` 和 `business/docs/development-standards/README.md`；
+4. 更新根 `AGENTS.md`，为开发者明确指定的试点任务增加条件性阅读路由；
+5. 明确工作流蓝图规范与 Tool 调用可靠性规范的阅读顺序和职责边界。
 
-### 阶段 C：用下一个新服务试点
+### 阶段 C（已完成；开发者审核与升级延期）：用 10086 的 as-built 工作流蓝图试行蓝图格式
 
-不要先追求自动化。对一个真实新服务完整执行：
+开发者已经明确要求执行本阶段，并在 2026-08-26 决定暂不进行内容审核，先把阶段 C 标记为
+已完成。这里的“阶段已完成”表示 10086 代码反向梳理、文档初稿生成和蓝图格式覆盖试验已经完成；
+它不表示开发者已经认可文档内容，也不表示任何蓝图已经获得实现批准。
 
-1. 整理开发者当前说明；
-2. 有资料时才建立 `source_materials` 和 `SOURCE_INDEX`；
-3. 生成当前需求核对表并声明需求基线；
-4. 生成并评审工作流蓝图；
-5. 批准；
-6. 实现；
-7. 生成设计—代码核对表；
-8. 记录哪些字段太重、缺失或含义重复；
-9. 修订规范到 1.0。
+先选择已有的 10086 教学服务，是因为它的代码和运行结构已经存在，不需要同时完成新需求设计和
+代码实现。发现蓝图字段、章节结构或表达方式有问题时，只需修改规范、模板和蓝图，试错链路更短。
 
-### 阶段 D：为现有服务补 as-built 工作流蓝图
+这一阶段是“工作流蓝图格式和表达能力试点”，不是完整开发流程试点，也不修改现有 Workflow
+代码。本阶段已经完成：
 
-推荐补写，但必须标明：
+1. 根据当前代码、开发者当前说明和能够找到的资料，分别为 10086 教学服务的三个
+   `TaskDefinition` 补写 as-built 工作流蓝图：`tutorial-write-article`、
+   `tutorial-editorial-review` 和 `tutorial-archive-article`；
+2. 检查蓝图能否清楚表达主 Workflow、Dispatch Subworkflow、单 Node Subworkflow、并行步骤、
+   Interaction、输入输出合同和恢复方式；
+3. 明确区分“开发者已经确认的当前要求”和“根据现有代码整理或推断的内容”；
+4. 根据代码推断但尚未得到开发者确认的设计规则标为 `DERIVED` 或待确认；
+5. 反向核对代码与蓝图数据流，集中记录三个高风险问题和其它 `DERIVED`、`CONFLICT`、
+   `OPEN_QUESTION` 项；
+6. 检查三份蓝图的固定章节、Node 字段、拓扑表、Mermaid 和实现映射是否完整落位。
 
-- 这是根据当前代码、开发者说明和能够找到的资料整理的 as-built 工作流蓝图；
+下列原计划内容由开发者明确延期，不再作为“阶段 C 已完成”的前置条件：
+
+1. 审核蓝图是否易读、字段是否足够、是否存在重复、遗漏或容易误解的表达；
+2. 逐项决定 `DERIVED` 内容和三个高风险问题；
+3. 根据审核结果修改 10086 服务设计、工作流蓝图、试行规范和模板；
+4. 批准某个精确 blueprint revision，或把任何文档标记为 `APPROVED_FOR_IMPLEMENTATION`。
+
+以后恢复这些工作时，把它作为单独的“10086 蓝图审核与升级”事项执行并形成新的文档 revision，
+不需要为了继续工作而把阶段 C 状态重新改回进行中。
+
+补写 as-built 工作流蓝图时必须遵守：
+
 - 不能把代码现状伪装成最初业务需求；
-- 根据代码推断但尚未得到开发者确认的规则标为 DERIVED 或待确认；
 - 历史依据不完整时，由开发者审核当前要求，并以批准的 blueprint revision 建立当前需求基线；
-- 发现代码与当前业务期望不一致时，先形成问题，不反向修改“需求”来迎合代码。
+- 发现代码与当前业务期望不一致时，先记录为问题，不反向修改“需求”来迎合代码；
+- 本阶段不因为补写蓝图而自动修改现有代码，也不包含代码测试或业务验收。
 
-建议顺序：
+当前阶段 C 产物位于 `business/src/business_platform/verticals/tutorial/docs/`：
 
-1. 10086 教学服务，结构覆盖广但业务风险较低；
-2. 保险定价 Subworkflow；
-3. 保险方案主 Workflow。
+- `SERVICE_DESIGN.md`；
+- `tutorial-write-article/6`、`tutorial-editorial-review/6`、
+  `tutorial-archive-article/6` 三份工作流蓝图；
+- 任务文档和蓝图导航 README。
 
-### 阶段 E：增加 Linter 和代码导出对照
+反向核对发现的三个高风险问题集中记录在主蓝图第 5 节：Dispatch 两条路径没有为后续评审提供
+统一的文章输入；两份各自合法的 research 全文合并后可能超过写作简报的输出上限；用户批准
+`confirm-article` 后，`finish-article` 仍可能生成不同文章。主蓝图和服务设计因此保持
+`NEEDS_CLARIFICATION`，两个 child 蓝图保持 `READY_FOR_REVIEW`。这些状态与“阶段 C 已完成”
+并不冲突：前者表示文档是否已审核和可用于实现，后者只表示本轮格式试点工作已经关闭。AI 没有
+自行批准文档或修改代码。
 
-至少有两到三个稳定工作流蓝图样本后再实现，避免把试行模板写死。
+### 阶段 D（进行中）：基于当前实验版“保险方案推荐”试行完整开发流程
 
-### 阶段 F：接入 CI 和开发入口
+当前“保险方案推荐”是实验版本，不作为上线版本的设计基线或兼容性合同。阶段 C 已经关闭，其
+延期的 10086 内容审核不再是阶段 D 的前置条件。开发者已经明确要求开始阶段 D；当前以这个实验
+版本作为现状参考和问题样本，执行“整理当前要求 → 设计目标方案 → 审核工作流蓝图 → 依据蓝图
+编码 → 设计—代码核对”的完整流程，将服务断代升级为面向上线要求的新版本。
 
-- 新 TaskDefinition 没有 APPROVED 工作流蓝图时 CI 提示或失败；
-- 修改已实现拓扑/Schema 时要求更新工作流蓝图，或说明这次修改不影响设计规则；
-- 设计—代码核对表成为 PR 交付物；
-- AGENTS.md 为 AI 提供固定阅读路由。
+本阶段允许重新判断当前服务中的每个 Node、直接依赖、Interaction、Convergence、Subworkflow、
+输入输出 Model、Prompt、失败规则和服务层边界：应当删除的删除，应当修改的修改，确有必要的
+新增。当前主 Workflow 的 8 个 Node、定价 Subworkflow 的 3 个 Node、两个 `TaskDefinition` 的
+拆分方式以及现有版本号都只是待审核的代码事实，不能因为已经存在就默认保留；最终
+`TaskDefinition` 数量和边界以开发者批准的新设计为准。
+
+不要先追求自动化。阶段 D 已得到开发者明确指令，按下面顺序执行：
+
+1. 整理开发者对上线版本的当前要求；有资料时才建立 `source_materials` 和
+   `SOURCE_INDEX.md`，没有资料时不补造来源；
+2. 盘点当前实验版的服务职责、Capability、两个 `TaskDefinition`、11 个 Node、字段合同、
+   Interaction、Convergence、Prompt、副作用、失败与恢复方式，把它们标为“当前代码事实”，
+   而不是自动升级为目标要求；
+3. 建立当前需求核对表，逐项决定现有设计的 `保留`、`修改`、`删除`，并记录为满足上线要求
+   需要 `新增` 的设计；根据代码推断且尚未确认的内容继续集中标为 `DERIVED`；
+4. 更新 `SERVICE_DESIGN.md`，重新确定服务职责、Capability、主体、TargetPolicy、
+   ServiceInvocation、Primary Run、正式结果和明确非目标；
+5. 重新确定目标 `TaskDefinition` 和 Subworkflow 边界，并按照“一个 `TaskDefinition` 一份蓝图”
+   生成目标版本工作流蓝图；不因为实验版已经采用两个 `TaskDefinition` 和 8+3 Node 结构就自动
+   保留。若目标设计需要改变当前强制开发规范中的边界，必须由开发者明确批准，并在同一变更中
+   同步修订相关规范，不能让蓝图和仓库规则互相冲突；
+6. 完整设计并审核目标 DAG、Node 合同、Interaction、Convergence、数据所有权、Prompt 边界、
+   警告、失败、恢复和副作用；所有高风险问题解决后，由开发者批准精确 blueprint revision；
+7. 对具有 `version` 且发生不兼容变化的 Service、Capability、`TaskDefinition` 和 Skill 发布新的
+   断代版本；发生不兼容变化的 Model 使用新的封闭 Schema，不解析旧 payload；新任务只进入新
+   版本；
+8. AI 只依据已批准的服务设计和工作流蓝图实现代码，不为了复用实验版代码而静默改变设计；
+9. 实现完成后生成并审核设计—代码核对表，逐项说明新设计怎样映射到代码，以及旧节点和旧流程
+   分别被删除、替换或保留在哪里；
+10. 记录规范、模板和开发流程中仍然过重、缺失、重复或容易误解的内容，并结合 10086 文档生成
+    经验与本次完整流程试点结果，决定是否已经具备把试行规范修订到 1.0 的条件；不得把延期的
+    10086 开发者审核伪装成已经完成的反馈。
+
+当前进度：第 1～9 步已经完成。当前服务设计 `0.6` 和三份 v14 蓝图 `1.0` 已完成；Service/
+Capability 和三个 v14 Workflow 已按断代方式实现，版本核对表的
+`blocking` 偏差为 0，当前状态为 `IMPLEMENTED`。第 10 步中“是否把试行规范升级到 1.0”的决定
+没有自动执行，仍需以后由开发者单独安排；这不影响当前 v14 实现状态。
+
+“断代式升级，不兼容旧方案”在本阶段具体表示：
+
+- 不要求新代码读取、迁移或恢复实验版 Workflow 的持久化任务 payload；
+- 不为旧 Step ID、旧 Model、旧 Prompt、旧 Capability 参数或旧任务状态增加兼容转换、fallback
+  或双版本路由；
+- 不为了兼容实验版而继续注册已经被新设计替代的旧 `TaskDefinition`；
+- 旧数据是否保留作审计、另行清理或停止访问，需要在实施前明确记录，但阶段 D 本身不授权自动
+  删除数据库中的历史数据；
+- 断代只免除对旧方案的兼容责任，不免除新版本对当前 Workflow Runtime、Tool 调用可靠性规范、
+  主体、权限、副作用和失败传播规则的遵守。
+
+### 阶段 E（已并入阶段 D）：不再单独补实验版保险方案的 as-built 蓝图
+
+原阶段 E 计划分别为实验版 `insurance-plan-pricing-convergence/11` 和
+`insurance-plan-recommendation/11` 补 as-built 蓝图。现在阶段 D 已改为直接以实验版为参考，
+重新设计并实现断代上线版本，因此不再先把实验版整理成一套准备长期维护或批准的正式设计基线。
+
+阶段 D 仍然必须盘点实验版的两个 `TaskDefinition` 和全部 11 个 Node，但盘点结果用于判断哪些
+内容应当保留、修改、删除或新增；正式工作流蓝图描述的是开发者准备批准和实现的目标版本。只有
+开发者以后明确要求保存实验版历史设计时，才另外为版本 `11` 补 as-built 蓝图。
+
+已经停用并从 Lead Agent 屏蔽的保障检视 Workflow `insurance/insurance-coverage-review/5` 仍不在
+本试点范围内；除非开发者以后单独明确要求，否则不为它补写蓝图或恢复产品入口。
+
+### 阶段 F（可选）：评估是否需要辅助检查
+
+当前不执行本阶段。只有开发者以后明确重新提出自动检查需求，并且工作流蓝图数量增加、人工检查
+反复产生明显负担时，才评估是否开发附录 A 中的辅助工具。即使不开发这些工具，工作流蓝图驱动
+开发也已经能够正常实施。
+
+### 阶段 G（可选）：决定是否接入 CI 或 PR 流程
+
+当前不执行本阶段。只有开发者以后明确决定开发辅助检查，并确认检查已经稳定且确有收益后，才
+决定是否接入 CI 或 PR 流程。是否接入不属于本方案当前的落地条件。
 
 ## 18. 常见失败方式与预防
 
@@ -1660,7 +1765,8 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 
 ### 18.6 同时手工维护 Markdown、YAML、JSON
 
-预防：第一版只手工维护一份正式 Markdown；派生视图由工具生成，不允许三份手改。
+预防：只手工维护一份正式 Markdown，不允许同时手工维护三份相同内容。以后如果确有需要增加
+机器使用的派生视图，也只能从正式 Markdown 生成，不能形成新的手工维护版本。
 
 ### 18.7 AI 一边审查一边静默修正
 
@@ -1677,7 +1783,8 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 
 ### 18.10 原始资料被打进 Wheel 或泄露
 
-预防：构建排除、资料分级、private 本地目录、禁止平台秘密、Git 审核。
+预防：构建排除、`.gitignore`、禁止保存平台秘密，并在提交前检查 Git 状态；不增加资料分级或
+代码层权限机制。
 
 ### 18.11 所有异常都做 hard failure
 
@@ -1693,7 +1800,7 @@ WorkflowAgentDefinition.model_name 默认使用 None 继承宿主默认模型，
 
 ~~~markdown
 ---
-blueprint_schema_version: "1.0"
+blueprint_schema_version: "0.9"
 blueprint_id: ""
 blueprint_revision: "0.1"
 status: "DRAFT"
@@ -1768,119 +1875,154 @@ source_index: "../../source_materials/SOURCE_INDEX.md"
 source_index_revision: "2"
 ~~~
 
-## 20. 需要与开发者讨论的问题
+## 20. 开发者已确认的落地决策
 
-下面的问题不影响理解本方案，但会影响正式落地方式。每项都给出推荐默认值，方便直接讨论。
+下面十二项问题已经得到开发者明确回复，不再作为待讨论的默认建议。正式规范和模板必须按照这些
+决定编写；以后如果结论变化，再通过新的文档 revision 记录变更。
 
-### Q-01：规范现在立即生效，还是先试行一次？
+### Q-01：规范现在立即生效，还是先试行？
 
-推荐：**先把本文作为讨论稿，确认后发布 0.9 试行规范；用下一个真实服务完成全流程后发布
-1.0。**
+**已确认决定：先试行。**
 
-原因：核心原则可以立即采用，但字段数量、目录名称和审批流程最好先用真实任务实践并调整一次。
+0.9 试行规范已经发布；10086 的 as-built 服务设计和三份蓝图初稿已经生成。开发者已知晓仍有
+文档格式、`DERIVED` 项和三个高风险问题需要审核，但决定暂不审核，先把阶段 C 标记为已完成。
+这些文档仍未批准，后续审核和升级作为独立事项执行，不阻塞阶段 D。阶段 D 已收到明确开始指令，
+并已根据当前实验版“保险方案推荐”完成删、改、增后的目标设计。服务设计后来升为 `0.5`，三份
+v13 蓝图为 `1.0`；开发者已批准并授权编码，代码和设计—代码核对均已完成。是否发布 1.0 仍需
+结合已有试点反馈，由开发者以后单独决定。
 
 ### Q-02：是否坚持“一个 TaskDefinition 一份工作流蓝图”？
 
-推荐：**坚持。**
+**已确认决定：是，一个 TaskDefinition 一份工作流蓝图。**
 
-原因：当前教学服务和保险方案都已经证明一个服务可以拥有多个独立 Workflow。按服务只写一份
-大文档，会模糊版本、输入、结果和恢复边界。
+一个 Vertical Service 可以有多个独立 `TaskDefinition`，因此也可以有多份工作流蓝图；不能按
+整个服务只写一份大蓝图，也不能按每个 Node 拆成一份蓝图。
 
 ### Q-03：工作流蓝图是否只用 Markdown？
 
-推荐：**第一版只手工维护 Markdown；DAG 依赖关系在拓扑表中正式定义，不同时手写 YAML/JSON。**
+**已确认决定：第一版只手工维护 Markdown。**
 
-原因：当前首要目标是让开发者容易阅读和修改。自动化成熟后可以从 Markdown 派生机器快照。
+“DAG 依赖关系在拓扑表中正式定义”中的拓扑表，就放在**每一个 TaskDefinition 自己的工作流
+蓝图 Markdown 文件里**，不是另一个文档。按照第 19 节模板，它是 `## 8. 正式拓扑表`，位于
+`## 7. Mermaid DAG` 之后。例如：
+
+~~~text
+docs/workflow_blueprints/tutorial-write-article/v4.md
+├── 第 7 节：Mermaid DAG       # 供人直观看图
+└── 第 8 节：正式拓扑表        # 正式记录每个 Step 及其直接依赖
+~~~
+
+第一版不再同时手工维护 DAG YAML 或 JSON。Mermaid 和其它摘要只帮助阅读；如果图与正式拓扑表
+不一致，以同一工作流蓝图内的正式拓扑表为准。
 
 ### Q-04：有原始资料时，是否全部提交 Git？
 
-推荐：**不默认全部提交。按 public/internal/restricted/local_only 分类；真实客户数据、受限
-材料和超大二进制文件采用本地私密或受控文档系统，仓库只保留索引、版本和校验值。**
+**已确认决定：不全部提交，直接使用 `.gitignore` 控制。**
 
-没有书面资料时不创建空的资料目录；有资料时再确认团队的实际权限、备份和审计方式。
+本方案不采用 public、internal、restricted、local_only 分类，也不在系统或代码框架层增加资料
+分级和权限机制。开发者不希望提交的资料路径直接写入适用的 `.gitignore`；提交前检查 Git 状态。
+`source_materials` 和 `SOURCE_INDEX.md` 仍然只在确有资料时创建。
 
 ### Q-05：谁有权把工作流蓝图标记为 APPROVED_FOR_IMPLEMENTATION？
 
-推荐：
+**已确认决定：本方案不定义批准人角色。**
 
-- 业务设计规则由产品/领域责任人批准；
-- 技术边界由实现责任人批准；
-- 高风险写操作、合规或隐私按现有组织流程增加审批者。
-
-小团队可以由同一个人兼任，但文档仍记录其两种责任。
+不区分产品、业务、工程或其它批准角色，也不记录批准人的角色。只有在开发者明确确认某个精确
+blueprint revision 后，才能把它标记为 `APPROVED_FOR_IMPLEMENTATION`；AI 不能自行批准。批准
+记录可以保留确认者的可识别名称和日期，但不增加角色或权限矩阵。
 
 ### Q-06：开放问题是否一律阻止编码？
 
-推荐：**只让高风险问题阻塞，但所有问题都记录。**
+**已确认决定：只让高风险问题阻塞，但所有问题都记录。**
 
-拓扑、主体、写操作、金额、人工批准、正式输出和失败处理规则相关问题必须阻塞；纯命名或展示问题
-可以带批准默认值继续。
+拓扑、主体、写操作、金额、人工批准、正式输出和失败处理规则等高风险问题必须先解决。纯命名、
+展示或其它已经具有明确临时处理方式的低风险问题，可以在完整记录后继续。
 
 ### Q-07：是否为两个现有服务补工作流蓝图？
 
-推荐：**补，但作为 as-built 工作流蓝图分阶段完成，不阻塞新服务试点。**
+**已更新决定：10086 补 as-built 蓝图；当前实验版保险方案不再单独补成准备长期维护的
+as-built 设计基线，而是在阶段 D 中直接作为现状参考完成断代式重构。所有阶段仍须开发者明确
+下达执行指令；阶段 D 的设计指令已经收到。**
 
-先补 10086 可以检查大多数结构是否表达清楚；再补保险定价子流程和保险主流程，可以检查复杂
-交互与 Convergence 是否表达清楚。
+当前顺序是：阶段 C 已在未批准 10086 文档的情况下关闭；开发者以后可单独安排 10086 蓝图审核
+与升级，但它不再阻塞阶段 D。阶段 D 已先盘点
+`insurance-plan-recommendation/11`、`insurance-plan-pricing-convergence/11` 和全部 11 个 Node，
+再通过工作流蓝图明确哪些内容保留、修改、删除或新增，最后实现不兼容旧方案的新版本。原保险
+方案 as-built 补写阶段已经并入阶段 D，不再作为后续独立阶段。
 
 ### Q-08：工作流蓝图是否包含完整 Agent Prompt？
 
-推荐：**记录 Prompt 的职责、事实边界、禁止事项和最小示例；最终实现 Prompt 可以在代码中，
-但必须在设计—代码核对表中映射。**
+**已确认决定：工作流蓝图记录 Prompt 的职责、事实边界、禁止事项和最小示例；最终实现 Prompt
+可以保存在代码中，但必须在设计—代码核对表中映射。**
 
-把数百行最终 Prompt 全复制到工作流蓝图会形成双重真相；完全不写 Prompt 合同又无法审查 AI 是否
-会自由发挥。两者之间应保留“Prompt 设计合同”。
+不能把代码中的完整 Prompt 再复制到工作流蓝图，也不能在蓝图之外维护另一份详细 Prompt 设计。
+工作流蓝图中的“Prompt 设计合同”是设计规则的唯一正式定义处；代码保存最终实现文本，设计—代码
+核对表负责说明两者怎样对应，以避免“双重真相”。
 
-### Q-09：何时开发 Linter？
+### Q-09：是否需要开发自动检查工具？
 
-推荐：**至少完成一个新服务工作流蓝图和一个现有服务 as-built 工作流蓝图后。**
+**已确认决定：当前不需要开发。**
 
-这时才有足够样本判断哪些字段真正稳定。
+试行阶段只采用人工阅读、审核和设计—代码核对。附录 A 仅保留为以后可能讨论的备选思路；除非
+开发者以后重新作出明确决定，不能自动启动检查工具、代码导出对照或 CI 集成的开发。
 
 ### Q-10：现有输入和工作流蓝图使用中文还是英文？
 
-推荐：
+**已确认决定：**
 
-- 面向人的正文用中文；
+- 面向人的正文使用中文；
 - Step ID、Model、字段、Requirement ID、错误码使用稳定英文；
 - 原始术语必要时保留中英文对照。
 
-这符合当前代码风格，也便于开发者审阅。
-
 ### Q-11：是否允许实现 AI 直接修改已批准工作流蓝图？
 
-推荐：**不允许静默修改。**
+**已确认决定：不允许静默修改。**
 
-AI 可以提出 patch，但设计规则变更必须让状态回到 READY_FOR_REVIEW，并重新批准。纯链接、
-错别字或实现位置更新可以按预先约定的“不影响设计规则的修改流程”处理。
+AI 可以提出可见的修改建议或 patch。任何设计规则变更都必须形成新的 blueprint revision，使文档
+回到 `READY_FOR_REVIEW` 并由开发者重新批准；不能为了配合代码实现而在后台改写已批准蓝图。
 
 ### Q-12：是否需要单独的服务设计说明书？
 
-推荐：**第一阶段先在任务 docs/README.md 中写服务职责范围摘要；当一个服务出现多个 Capability、
-多个主体动作或复杂 TargetPolicy 时，再增加 SERVICE_DESIGN.md。**
+**已确认决定：从第一版开始直接创建 `SERVICE_DESIGN.md`；任务 `docs/README.md` 也始终包含
+服务职责范围摘要。**
 
-这样既不会把 Service 设计塞进工作流蓝图，也不会在简单服务中过早增加文档负担。
+`SERVICE_DESIGN.md` 正式定义完整的服务职责范围、Capability、主体与目标选择、ServiceInvocation
+协调等服务层设计。`docs/README.md` 是文档入口，只保留简短的服务职责范围摘要以及指向
+`SERVICE_DESIGN.md`、工作流蓝图、资料区和设计—代码核对表的链接。完整规则不在两处重复定义，
+从而避免“双重真相”。
 
-## 21. 建议默认采用的决策
+## 21. 已确认的决策汇总
 
-如果希望尽快开始试点，建议先直接采用以下默认值：
+以下内容是第 20 节回复和前文已经确认事项的汇总，不再是建议默认值：
 
-1. 本文确认后转成 0.9 试行规范；
-2. 一个 TaskDefinition 一份工作流蓝图；
-3. Markdown 是唯一手工维护的工作流蓝图文档；
-4. 拓扑表是 DAG 依赖关系的唯一正式定义处，Mermaid 是派生视图；
-5. 需求核对表必须记录当前要求、状态、确认情况和蓝图落点；已知依据为可选项；
-6. 需求变化只保存结论和影响范围，不强制保存完整对话；
-7. 每个任务包建立 docs/workflow_blueprints；只有确有资料时才建立 docs/source_materials；
-8. 存在资料时，原件与 normalized 派生资料分开；
-9. 所有 AI 新增设计和临时假设进入“AI 新增与待确认事项”；
-10. 高风险开放问题阻塞编码；
-11. 工作流蓝图批准后不再由开发者手工改写成长 Prompt；
-12. 实现完成必须有设计—代码核对表；
-13. 下一个新服务先试点，随后补 10086 as-built 工作流蓝图；
-14. 两个样本稳定后再写 Linter；
-15. 明确排除任务 docs 进入运行时 Wheel；
-16. 存在敏感资料时按权限分类，不默认提交 Git。
+1. 已发布 0.9 试行规范，当前不立即升级为 1.0 正式规范；
+2. 一个 `TaskDefinition` 对应一份工作流蓝图；
+3. 第一版只手工维护 Markdown，不同时手工维护 DAG YAML 或 JSON；
+4. 每份工作流蓝图自己的 `## 8. 正式拓扑表` 是 DAG 依赖关系的唯一正式定义处，Mermaid 只负责
+   可视化；
+5. 每个服务从第一版开始创建 `docs/SERVICE_DESIGN.md`，完整定义服务层设计；
+6. 每个任务 `docs/README.md` 始终包含服务职责范围摘要和文档导航，但不重复
+   `SERVICE_DESIGN.md` 的完整规则；
+7. 需求核对表必须记录当前要求、状态、确认情况和蓝图落点；已知依据为可选项；
+8. 需求变化只要求保存结论和影响范围，不强制保存已经丢失或未留档的完整对话；
+9. 每个任务包建立 `docs/workflow_blueprints`；只有确有资料时才建立 `docs/source_materials`；
+10. 存在资料时，原件与 normalized 派生资料分开；不希望提交的资料直接通过 `.gitignore`
+    排除；
+11. 不采用 public、internal、restricted、local_only 资料分类，也不新增代码层资料权限机制；
+12. 所有 AI 新增设计和临时假设进入“AI 新增与待确认事项”；
+13. 只让高风险开放问题阻塞编码，但所有开放问题都必须记录；
+14. 本方案不定义批准人角色；只有开发者明确确认的精确 blueprint revision 才能标记为
+    `APPROVED_FOR_IMPLEMENTATION`，AI 不能自行批准；
+15. 工作流蓝图只记录 Prompt 设计合同，不复制代码中的完整 Prompt；最终 Prompt 必须在
+    设计—代码核对表中映射，避免“双重真相”；
+16. 实现 AI 不得静默修改已批准工作流蓝图；设计规则变化必须形成新 revision 并重新批准；
+17. 实现完成必须生成并审核设计—代码核对表；
+18. 阶段 C 已完成，但 10086 文档仍未批准，审核与升级以后按独立指令执行且不阻塞阶段 D；阶段 D
+    的保险方案推荐服务设计 `0.5` 和三份 v13 蓝图 `1.0` 已批准，开发者随后另行授权编码，三个 v13
+    Workflow 和设计—代码核对表已完成，状态为 `IMPLEMENTED`；原保险方案 as-built 补写已并入
+    阶段 D，不再单独执行；
+19. 当前不开发自动检查工具，也不自动接入代码导出对照或 CI；
+20. 任务 `docs` 应明确排除在运行时 Wheel 之外。
 
 ## 22. 如何判断这套开发方式有没有起作用
 
@@ -1892,7 +2034,8 @@ AI 可以提出 patch，但设计规则变更必须让状态回到 READY_FOR_REV
 - AI 增加的每项业务设计规则是否都能在“AI 新增与待确认事项”中找到？
 - 阻塞问题是否会阻止代码生成，而不是被 AI 默认填平？
 - 实现 AI 是否直接读取批准工作流蓝图，而不是依赖开发者再次转述？
-- 代码中的 Step、依赖、Model、Interaction 和 Convergence 能否自动或人工与工作流蓝图对照？
+- 代码中的 Step、依赖、Model、Interaction 和 Convergence 能否通过设计—代码核对表与工作流
+  蓝图逐项对照？
 - 代码因实现困难改变设计时，是否会产生可见的工作流蓝图变更和重新审批？
 - 开发者提出新要求或修改旧要求后，受影响的工作流蓝图是否会回到待审状态？
 - 有原始资料且资料发生变化时，是否会检查它对当前需求和蓝图的影响？
@@ -1915,10 +2058,95 @@ AI 可以提出 patch，但设计规则变更必须让状态回到 READY_FOR_REV
 1. 根和目标模块 AGENTS.md；
 2. 工作流蓝图编写规范；
 3. Tool 调用可靠性开发指南；
-4. 当前 TaskDefinition 的工作流蓝图；
-5. 当前任务 SOURCE_INDEX（工作流蓝图声明该索引时）；
-6. 当前领域 README 和相关架构说明。
+4. 当前任务 `docs/README.md` 和 `SERVICE_DESIGN.md`；
+5. 当前 TaskDefinition 的工作流蓝图；
+6. 当前任务 SOURCE_INDEX（工作流蓝图声明该索引时）；
+7. 当前领域 README 和相关架构说明。
 
-工作流蓝图负责回答“这个具体 Workflow 应当是什么”；Tool 调用可靠性规范负责回答“模型可调用
-合同怎样安全实现”；Workflow Runtime 文档负责回答“当前框架能怎样表达和执行它”。三者职责
-不同，但实现前都需要阅读。
+`SERVICE_DESIGN.md` 负责回答“这个 Vertical Service 管什么、有哪些服务层能力和约束”；工作流
+蓝图负责回答“这个具体 Workflow 应当是什么”；Tool 调用可靠性规范负责回答“模型可调用合同
+怎样安全实现”；Workflow Runtime 文档负责回答“当前框架能怎样表达和执行它”。这些文档职责
+不同，但实现前都需要阅读；`docs/README.md` 只负责摘要和导航。
+
+## 附录 A：以后按需要考虑的自动检查
+
+> 本附录不是当前实施步骤，也不是已确定的开发任务。只有当团队已经通过人工方式使用了工作流
+> 蓝图，并确认某类重复检查长期存在、规则已经稳定、开发工具的收益大于维护成本时，才从本附录
+> 选择需要的内容。实现本附录中的任何工具，都不应新增或改变 Workflow Runtime。
+
+### A.1 什么时候才值得考虑自动检查
+
+同时出现下面大部分情况时，才值得进一步评估：
+
+- 已经存在多份结构稳定的工作流蓝图；
+- 开发者经常重复检查相同的格式或 DAG 结构问题；
+- 人工漏检已经造成可观察的蓝图—代码偏差；
+- 待检查的规则能够明确写成确定性条件，而不是需要业务判断的模糊问题；
+- 团队愿意长期维护工具，并在蓝图格式变化时同步更新工具。
+
+如果人工审核仍然清楚、可靠且成本可接受，就没有必要为了“看起来更自动化”而开发工具。
+
+### A.2 可选的轻量结构检查脚本（Linter）
+
+这里的 `Linter` 是“读取工作流蓝图并检查固定格式和引用关系的轻量脚本”。它不是理解业务需求
+的 AI，也不会替开发者判断业务设计是否正确。可以考虑检查：
+
+- Front Matter（文档开头的元数据区）是否包含规定的必填字段；
+- Node ID 和 Step ID 是否唯一；
+- 拓扑表中的依赖是否都指向真实存在的 Step；
+- 是否存在自依赖或 DAG 环路；
+- 每个拓扑 Node 是否都有对应的详细设计章节；
+- 每个 Node 是否标明当前需求、平台约束或已批准的 DEC（设计决定）；
+- 每条 MUST Requirement（必须满足的要求）是否都记录蓝图落点；
+- 文档标记为 APPROVED（已批准）时，是否仍存在阻塞问题；
+- Subworkflow 是否引用精确版本；
+- Subworkflow 调用边是否声明 handoff mode（输入交接方式）；使用 Mapper 时，是否登记 Mapper
+  名称和每个 child 字段的来源；
+- 写操作是否说明副作用和恢复方式；
+- APPROVED 文档是否包含批准人、批准时间和批准的 blueprint revision（蓝图修订号）。
+
+这类脚本只能发现结构缺失、引用错误和明显矛盾，不能证明需求理解、金额规则、人工审核方式或
+其它业务设计是正确的。
+
+### A.3 可选的代码事实导出和对照
+
+如果人工填写设计—代码核对表变得非常重复，可以利用现有 `TaskDefinition` 和
+`WorkflowCatalog` 对象，只读导出下列代码事实：
+
+- namespace/name/version（命名空间、名称和版本）；
+- Step ID（步骤标识）；
+- kind（步骤类型）；
+- depends_on（依赖的步骤）；
+- target/version（目标 Workflow 或 Skill 及其版本）；
+- agent_mode（Agent 参与方式）；
+- allow_skip（是否允许跳过）；
+- convergence presence（是否配置 Convergence）；
+- input/output JSON Schema 指纹（输入输出结构的稳定摘要）。
+
+然后把导出的事实与工作流蓝图中的正式拓扑表和合同索引进行对照。这里是“从现有代码中读取
+事实并比较”，不是“根据蓝图自动生成代码”，也不是增加新的 Workflow Runtime。与直接分析
+`workflow.py` 源码文本相比，读取已经建立的代码对象通常更可靠，但是否值得开发仍需单独评估。
+
+### A.4 Mermaid 图的可选辅助检查
+
+无论是否开发工具，拓扑表都是 DAG 依赖关系的唯一正式定义处，Mermaid 只是帮助人阅读的图。
+以后如果 Mermaid 图经常与拓扑表不一致，可以考虑：
+
+- 从拓扑表计算 DAG 边；
+- 检查 Mermaid 是否覆盖相同的 Step ID 和依赖边；
+- 或直接从拓扑表生成 Mermaid 图。
+
+不建议为了这个目的再让开发者手工维护一份独立 DAG YAML 或 JSON，否则会重新产生多份内容不一致
+的问题。
+
+### A.5 是否接入 CI 或 PR 流程
+
+只有辅助检查经过一段时间使用、误报率可接受且维护责任明确后，团队才决定是否把它接入 CI 或
+PR 流程。可能的用途包括：
+
+1. 提示工作流蓝图存在结构错误；
+2. 提示代码导出的拓扑或 Schema 与已批准工作流蓝图不一致；
+3. 提醒开发者补充或更新设计—代码核对表。
+
+这些工具只能帮助发现蓝图结构错误和蓝图—代码偏差，不承担业务判断、代码测试、业务验收或
+交付批准职责。接入前不得把尚未稳定的试行格式设成阻塞规则。

@@ -23,6 +23,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    case,
     or_,
     select,
     update,
@@ -44,6 +45,7 @@ from business_platform.services.models import (
     ServiceInvocation,
     ServiceInvocationStatus,
     ServiceRequestReceipt,
+    ServiceRequestReceiptClaimStatus,
     ServiceRoutingDecision,
 )
 from business_platform.services.repository import (
@@ -700,9 +702,18 @@ class SqlServiceRepository(ServiceRepository):
             )
             if current_row is None or current_row.revision != expected_revision:
                 raise ServiceConflictError("service invocation revision changed")
-            validate_invocation_identity_unchanged(
-                self._invocation(current_row), invocation
+            current = self._invocation(current_row)
+            # Invocation 租约是独立的短期执行归属。普通业务状态保存可能与心跳同时发生，
+            # 因此必须沿用数据库当前 token/expiry，不能让调用方较旧的 Pydantic 快照覆盖
+            # 刚刚续租的物化列。读取时 `_invocation()` 会再次用物化列覆盖 JSON，所以即使
+            # 心跳在本次读取后又推进，权威租约仍不会被 payload_json 中的旧值反向覆盖。
+            stored = invocation.model_copy(
+                update={
+                    "execution_token": current.execution_token,
+                    "execution_lease_expires_at": (current.execution_lease_expires_at),
+                }
             )
+            validate_invocation_identity_unchanged(current, stored)
             result = await session.execute(
                 update(ServiceInvocationRow)
                 .where(
@@ -711,18 +722,18 @@ class SqlServiceRepository(ServiceRepository):
                     ServiceInvocationRow.revision == expected_revision,
                 )
                 .values(
-                    subject_id=invocation.subject_id,
-                    status=invocation.status.value,
-                    execution_token=invocation.execution_token,
-                    execution_lease_expires_at=invocation.execution_lease_expires_at,
-                    payload_json=self._invocation_payload(invocation),
-                    revision=invocation.revision,
-                    updated_at=invocation.updated_at,
+                    subject_id=stored.subject_id,
+                    status=stored.status.value,
+                    # execution_token 与 execution_lease_expires_at 故意不在普通业务
+                    # UPDATE 中；只有专用租约方法可以改变这两个物化列。
+                    payload_json=self._invocation_payload(stored),
+                    revision=stored.revision,
+                    updated_at=stored.updated_at,
                 )
             )
             if result.rowcount != 1:
                 raise ServiceConflictError("service invocation revision changed")
-        return invocation.model_copy(deep=True)
+        return stored.model_copy(deep=True)
 
     async def acquire_invocation_lease(
         self,
@@ -785,6 +796,42 @@ class SqlServiceRepository(ServiceRepository):
             if result.rowcount != 1:
                 raise ServiceConflictError("service invocation lease changed")
         return updated
+
+    async def renew_invocation_lease(
+        self,
+        invocation_id: str,
+        *,
+        owner_id: str,
+        execution_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """原子延长未过期 Invocation 租约，不写业务 JSON、revision 或更新时间。"""
+
+        if _as_utc(lease_expires_at) <= _as_utc(now):
+            raise ValueError("service invocation lease must expire in the future")
+        async with self._sf() as session, session.begin():
+            result = await session.execute(
+                update(ServiceInvocationRow)
+                .where(
+                    ServiceInvocationRow.id == invocation_id,
+                    ServiceInvocationRow.owner_id == owner_id,
+                    ServiceInvocationRow.execution_token == execution_token,
+                    ServiceInvocationRow.execution_lease_expires_at.is_not(None),
+                    ServiceInvocationRow.execution_lease_expires_at > now,
+                )
+                .values(
+                    execution_lease_expires_at=case(
+                        (
+                            ServiceInvocationRow.execution_lease_expires_at
+                            < lease_expires_at,
+                            lease_expires_at,
+                        ),
+                        else_=ServiceInvocationRow.execution_lease_expires_at,
+                    )
+                )
+            )
+        return result.rowcount == 1
 
     async def release_invocation_lease(
         self,
@@ -1204,6 +1251,49 @@ class SqlServiceRepository(ServiceRepository):
             )
         return self._receipt(row) if row is not None else None
 
+    async def renew_request_receipt_lease(
+        self,
+        receipt_id: str,
+        *,
+        owner_id: str,
+        scope_id: str,
+        service_id: str,
+        lead_turn_key: str,
+        claim_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """原子延长当前 Receipt claim；终态、过期或已换 token 时返回 ``False``。"""
+
+        if _as_utc(lease_expires_at) <= _as_utc(now):
+            raise ValueError("service request receipt lease must expire in the future")
+        async with self._sf() as session, session.begin():
+            result = await session.execute(
+                update(ServiceRequestReceiptRow)
+                .where(
+                    ServiceRequestReceiptRow.id == receipt_id,
+                    ServiceRequestReceiptRow.owner_id == owner_id,
+                    ServiceRequestReceiptRow.scope_id == scope_id,
+                    ServiceRequestReceiptRow.service_id == service_id,
+                    ServiceRequestReceiptRow.lead_turn_key == lead_turn_key,
+                    ServiceRequestReceiptRow.claim_status
+                    == ServiceRequestReceiptClaimStatus.CLAIMED.value,
+                    ServiceRequestReceiptRow.claim_token == claim_token,
+                    ServiceRequestReceiptRow.lease_expires_at > now,
+                )
+                .values(
+                    lease_expires_at=case(
+                        (
+                            ServiceRequestReceiptRow.lease_expires_at
+                            < lease_expires_at,
+                            lease_expires_at,
+                        ),
+                        else_=ServiceRequestReceiptRow.lease_expires_at,
+                    )
+                )
+            )
+        return result.rowcount == 1
+
     async def save_request_receipt(
         self,
         receipt: ServiceRequestReceipt,
@@ -1223,35 +1313,75 @@ class SqlServiceRepository(ServiceRepository):
             )
             if current_row is None or current_row.revision != expected_revision:
                 raise ServiceConflictError("service request receipt revision changed")
-            validate_receipt_identity_unchanged(
-                self._receipt(current_row),
-                receipt,
+            current = self._receipt(current_row)
+            validate_receipt_identity_unchanged(current, receipt)
+            takeover = (
+                current.claim_status is ServiceRequestReceiptClaimStatus.CLAIMED
+                and receipt.claim_status is ServiceRequestReceiptClaimStatus.CLAIMED
+                and current.claim_token != receipt.claim_token
             )
+            if takeover and _as_utc(current.lease_expires_at) > _as_utc(
+                receipt.updated_at
+            ):
+                raise ServiceConflictError("service request receipt lease was renewed")
+            finalizing = (
+                receipt.claim_status is ServiceRequestReceiptClaimStatus.FINALIZED
+            )
+            if finalizing and current.claim_token != receipt.claim_token:
+                raise ServiceConflictError(
+                    "service request receipt claim token changed"
+                )
+            stored = (
+                receipt.model_copy(
+                    update={"lease_expires_at": current.lease_expires_at}
+                )
+                if finalizing
+                else receipt
+            )
+            conditions = [
+                ServiceRequestReceiptRow.id == stored.id,
+                ServiceRequestReceiptRow.owner_id == stored.owner_id,
+                ServiceRequestReceiptRow.revision == expected_revision,
+            ]
+            if takeover:
+                # 心跳不增加 revision，因此 takeover 的 SQL 围栏还必须直接检查物化租约。
+                # 如果原执行者在 Python 读取后完成续租，本次 UPDATE 会匹配零行，不能抢走
+                # 仍然有效的 claim。
+                conditions.extend(
+                    (
+                        ServiceRequestReceiptRow.claim_token == current.claim_token,
+                        ServiceRequestReceiptRow.lease_expires_at <= stored.updated_at,
+                    )
+                )
+            if finalizing:
+                # Receipt 心跳不修改 revision。最终提交必须再用 claim_token 围栏，防止
+                # 已经失租的旧请求凭相同 revision 保存晚到 Response。
+                conditions.append(
+                    ServiceRequestReceiptRow.claim_token == receipt.claim_token
+                )
             result = await session.execute(
                 update(ServiceRequestReceiptRow)
-                .where(
-                    ServiceRequestReceiptRow.id == receipt.id,
-                    ServiceRequestReceiptRow.owner_id == receipt.owner_id,
-                    ServiceRequestReceiptRow.revision == expected_revision,
-                )
+                .where(*conditions)
                 .values(
-                    claim_status=receipt.claim_status.value,
-                    claim_token=receipt.claim_token,
-                    lease_expires_at=receipt.lease_expires_at,
+                    claim_status=stored.claim_status.value,
+                    claim_token=stored.claim_token,
+                    lease_expires_at=stored.lease_expires_at,
                     response_kind=(
-                        receipt.response_kind.value
-                        if receipt.response_kind is not None
+                        stored.response_kind.value
+                        if stored.response_kind is not None
                         else None
                     ),
-                    response_fingerprint=receipt.response_fingerprint,
-                    payload_json=receipt.model_dump(mode="json"),
-                    revision=receipt.revision,
-                    updated_at=receipt.updated_at,
+                    response_fingerprint=stored.response_fingerprint,
+                    payload_json=stored.model_dump(mode="json"),
+                    revision=stored.revision,
+                    updated_at=stored.updated_at,
                 )
             )
             if result.rowcount != 1:
-                raise ServiceConflictError("service request receipt revision changed")
-        return receipt.model_copy(deep=True)
+                raise ServiceConflictError(
+                    "service request receipt revision or lease changed"
+                )
+        return stored.model_copy(deep=True)
 
     async def create_attempt(
         self,

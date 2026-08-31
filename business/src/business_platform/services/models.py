@@ -680,7 +680,10 @@ class ServiceCapabilityDefinition(BaseModel):
     exposure: CapabilityExposure = CapabilityExposure.AGENT_AND_INTERNAL
     side_effect: SideEffectLevel = SideEffectLevel.NONE
     concurrency: CapabilityConcurrencyMode = CapabilityConcurrencyMode.SERIALIZED
-    execution_timeout_seconds: float = Field(default=120.0, gt=0, le=1_800)
+    # 这是一次 Capability Handler 调用的总时限，不包含 ServiceAgent 选择能力、
+    # TargetPolicy、取得 Invocation 租约以及 Handler 返回后的结果复核。None 表示执行器
+    # 不设置这一层的总时限；具体 Capability 仍可显式配置正数或 None 覆盖默认行为。
+    execution_timeout_seconds: float | None = Field(default=300.0, gt=0, le=1_800)
     requires_confirmation: bool = False
     is_primary: bool = False
     requires_subject: bool = False

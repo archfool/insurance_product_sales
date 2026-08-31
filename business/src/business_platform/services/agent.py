@@ -19,7 +19,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
@@ -38,6 +38,8 @@ from business_platform.observability.json_logging import (
 )
 from business_platform.services.catalog import (
     ServiceCapabilityBinding,
+    ServiceCapabilityModelInputContext,
+    ServiceCapabilityModelInputConversion,
     ServiceCapabilityModelSchemaContext,
     audit_model_visible_schema,
     audit_model_schema_projection,
@@ -120,6 +122,9 @@ _REQUEST_INPUT_TOOL_NAME = "service_request_user_input"
 _RESOLVE_INTERACTION_TOOL_NAME = "service_resolve_interaction"
 _FINISH_TOOL_NAME = "service_finish"
 _NO_ACTION_TOOL_NAME = "service_no_action"
+# 未知 Tool 名属于模型自由输出，可能每轮变化，也可能异常冗长。停滞签名和没有可信 ID 的
+# 修正消息只使用这个固定标记；完整原名仍在 ``AIMessage`` 和拒绝日志中供人工排查。
+_UNKNOWN_TOOL_NAME_MARKER = "<unknown_tool>"
 
 
 class ServiceAgentProtocolError(RuntimeError):
@@ -128,6 +133,146 @@ class ServiceAgentProtocolError(RuntimeError):
     该异常只在本模块内部表示一次可修正的协议问题；``run()`` 不会把它原样抛给 LangGraph，
     而会在预算内修正或转换成结构化 ``ServiceAgentErrorOutcome``。
     """
+
+
+class _InvalidToolJsonFeedbackItem(BaseModel):
+    """一个损坏 Tool Call 中允许告诉模型的最小结构信息。
+
+    ``_invalid_tool_call_diagnostic()`` 为人工排障保留原始 arguments、随机 Tool Call ID、
+    adapter error 和完整 JSON 文档；这些信息很重要，但不能再次塞进修正 Prompt。这个类
+    刻意只开放 Tool 名、稳定语法类别、错误位置和根必填字段。它与完整诊断对象配合使用：
+    前者只进入模型消息，后者只进入日志。如果没有这层封闭结构，后来给诊断日志增加的任何
+    字段都可能再次污染模型上下文。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tool_name: str | None = None
+    syntax_code: str = Field(min_length=1)
+    line: int | None = Field(default=None, ge=1)
+    column: int | None = Field(default=None, ge=1)
+    position: int | None = Field(default=None, ge=0)
+    at_end: bool | None = None
+    required_root_fields: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_required_root_fields(self) -> _InvalidToolJsonFeedbackItem:
+        """根必填字段必须稳定排序，避免 Schema 字段顺序改变模型反馈。"""
+
+        if self.required_root_fields != tuple(sorted(self.required_root_fields)):
+            raise ValueError("required_root_fields must use canonical sorted order")
+        return self
+
+
+class _RepeatedProtocolRepairFeedback(BaseModel):
+    """同一协议错误第二次出现时允许附加给模型的升级说明。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    consecutive_count: int = Field(ge=2)
+    instruction: str = Field(min_length=1)
+
+
+class _ProtocolRepairFeedback(BaseModel):
+    """没有可信 Tool Call ID 时唯一允许进入 ``SystemMessage`` 的修正协议。
+
+    ``ServiceAgent`` 会把这个对象交给 ``_protocol_repair_message()``，模型继续从当前
+    ``bind_tools()`` 取得完整 Tool Schema。这个类同时覆盖损坏 JSON、零/多 Tool Call 和
+    缺失 Tool Call ID；这些分支都不能安全回放原始 ``AIMessage``，也不能伪造配对用的
+    ``ToolMessage``。这里不重复 Schema，不保留原始响应，只给出稳定摘要和修正动作。
+
+    若没有这个封闭 Model，任意 ``dict`` 都能进入 ``_protocol_repair_message()``，完整
+    diagnostics、用户业务值或随机 ID 以后仍可能重新污染 Prompt。``extra="forbid"`` 把
+    允许字段固定下来，使日志数据和模型数据的隔离不再依赖调用方自觉。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str = Field(min_length=1)
+    tool_names: tuple[str, ...] = ()
+    json_errors: tuple[_InvalidToolJsonFeedbackItem, ...] = ()
+    required_action: str = Field(min_length=1)
+    instruction: str = Field(min_length=1)
+    repeated_error: _RepeatedProtocolRepairFeedback | None = None
+
+    @model_validator(mode="after")
+    def validate_feedback_shape(self) -> _ProtocolRepairFeedback:
+        """保证集合顺序稳定，并要求损坏 JSON 反馈一定带结构化错误摘要。"""
+
+        if self.tool_names != tuple(sorted(self.tool_names)):
+            raise ValueError("tool_names must use canonical sorted order")
+        if self.code == "invalid_tool_calls" and not self.json_errors:
+            raise ValueError("invalid_tool_calls feedback requires json_errors")
+        json_error_keys = tuple(
+            (
+                item.tool_name or "",
+                item.syntax_code,
+                item.line if item.line is not None else -1,
+                item.column if item.column is not None else -1,
+                item.position if item.position is not None else -1,
+            )
+            for item in self.json_errors
+        )
+        if json_error_keys != tuple(sorted(json_error_keys)):
+            raise ValueError("json_errors must use canonical sorted order")
+        return self
+
+
+class _RepairErrorIdentity(BaseModel):
+    """停滞判断中一项错误允许保留的稳定身份。
+
+    ``tool_name`` 区分不同 Tool，``path`` 区分不同字段，``code`` 和
+    ``required_action`` 区分错误性质与修正方向。这个类故意没有原始值、异常正文、位置、
+    Tool Call ID 或 Attempt ID。若这些易变字段进入停滞身份，模型每次生成新的随机 ID
+    就会被误判为一种新错误，连续同错升级永远无法触发。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tool_name: str | None = None
+    path: str | None = None
+    code: str = Field(min_length=1)
+    required_action: str | None = Field(default=None, min_length=1)
+
+
+class _RepairSemanticSignature(BaseModel):
+    """一次修正错误用于停滞检测的完整稳定投影。
+
+    ``consume_repair()`` 只接受这个类型，不再接受任意诊断 payload。``tool_names``、
+    ``errors`` 和 ``stable_paths`` 必须预先排序，保证同一组错误即使返回顺序改变也会得到
+    相同 SHA-256。Runtime 已经生成的稳定 ``runtime_fingerprint`` 可以直接纳入；模型原始
+    响应和完整修正消息则只能留在日志或反馈通道。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: str = Field(min_length=1)
+    tool_names: tuple[str, ...] = ()
+    errors: tuple[_RepairErrorIdentity, ...] = ()
+    stable_paths: tuple[str, ...] = ()
+    required_action: str | None = Field(default=None, min_length=1)
+    runtime_fingerprint: str | None = Field(default=None, min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_canonical_order(self) -> _RepairSemanticSignature:
+        """拒绝未规范排序的集合，防止调用方不小心恢复顺序敏感的指纹。"""
+
+        if self.tool_names != tuple(sorted(self.tool_names)):
+            raise ValueError("tool_names must use canonical sorted order")
+        if self.stable_paths != tuple(sorted(self.stable_paths)):
+            raise ValueError("stable_paths must use canonical sorted order")
+        error_keys = tuple(
+            (
+                item.tool_name or "",
+                item.path or "",
+                item.code,
+                item.required_action or "",
+            )
+            for item in self.errors
+        )
+        if error_keys != tuple(sorted(error_keys)):
+            raise ValueError("errors must use canonical sorted order")
+        return self
 
 
 class ServiceNoActionReason(StrEnum):
@@ -227,10 +372,11 @@ def _tool_schema(
     *,
     business_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """从唯一 ``input_model`` 生成 Capability Tool Schema。
+    """从本 Capability 的模型输入合同生成 Tool Schema。
 
     嵌套 Model 的 ``$defs`` 必须提升到 Tool 参数根，否则 ``capability_input`` 内部的引用会找不到
-    定义。这里没有手写第二份业务 Schema，Runtime 仍会用原 Pydantic Model 再校验一次。
+    定义。没有转换器时，该合同就是权威 ``input_model``；配置转换器后则是专门的浅层
+    ``model_input_model``。无论哪种情况，Runtime 最后都会用权威 Pydantic Model 再校验。
     """
 
     definition = binding.definition
@@ -239,7 +385,7 @@ def _tool_schema(
     business_schema = deepcopy(
         business_schema
         if business_schema is not None
-        else definition.input_json_schema()
+        else binding.model_input_json_schema()
     )
     business_definitions = business_schema.pop("$defs", None)
     business_description = str(business_schema.get("description") or "").strip()
@@ -323,7 +469,7 @@ def _repair_tool_message(
     )
 
 
-def _protocol_repair_message(payload: Mapping[str, Any]) -> SystemMessage:
+def _protocol_repair_message(payload: _ProtocolRepairFeedback) -> SystemMessage:
     """在没有可信 Tool Call ID 时追加一条不破坏消息协议的修正指令。
 
     只有“一个合法 assistant Tool Call + 每个 Tool Call ID 都有对应 ToolMessage”才能作为
@@ -342,7 +488,7 @@ def _protocol_repair_message(payload: Mapping[str, Any]) -> SystemMessage:
                 "result": "REPAIR_REQUIRED",
                 "execution_started": False,
                 "retryable": True,
-                **dict(payload),
+                **payload.model_dump(mode="json", exclude_none=True),
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -599,6 +745,153 @@ def _invalid_tool_call_diagnostic(tool_call: Any) -> dict[str, Any]:
     return diagnostic
 
 
+def _invalid_tool_json_syntax_code(diagnostic: Mapping[str, Any]) -> str:
+    """把一次 JSON 解码失败归入稳定、有限的语法类别。
+
+    Python 的 ``JSONDecodeError`` 正文适合排障，却不适合直接作为停滞身份：不同 Python
+    版本可能调整措辞，正文也可能携带位置等易变信息。这里仅识别对模型修正有帮助的少量
+    类别，无法确定时统一返回 ``invalid_json``。这个函数只做分类，不修改原文，更不会尝试
+    补括号后执行，因此业务安全边界仍由 JSON 解析和 Pydantic 校验负责。
+    """
+
+    raw_tool_call = diagnostic.get("raw_tool_call")
+    if not isinstance(raw_tool_call, Mapping):
+        return "invalid_tool_call_structure"
+    if diagnostic.get("arguments_type") != "str":
+        return "arguments_not_json_text"
+    decode_error = diagnostic.get("json_decode_error")
+    if not isinstance(decode_error, Mapping):
+        return "provider_reported_invalid_tool_call"
+
+    message = str(decode_error.get("message") or "").strip()
+    if message.startswith("Unterminated string"):
+        return "unterminated_string"
+    if message.startswith("Invalid \\uXXXX escape"):
+        return "invalid_unicode_escape"
+    if message.startswith("Invalid \\escape"):
+        return "invalid_escape"
+    if message.startswith("Invalid control character"):
+        return "invalid_control_character"
+    if message.startswith("Extra data"):
+        return "extra_data"
+
+    position = decode_error.get("position")
+    arguments_length = diagnostic.get("arguments_length")
+    if (
+        isinstance(position, int)
+        and not isinstance(position, bool)
+        and isinstance(arguments_length, int)
+        and not isinstance(arguments_length, bool)
+        and position >= max(arguments_length - 1, 0)
+    ):
+        # 位于文档末尾的“缺少逗号”等提示通常意味着对象、数组或值尚未完整闭合。这里使用
+        # 保守的 ``unexpected_end_of_json``，不猜测究竟缺少哪个字符。
+        return "unexpected_end_of_json"
+    if message.startswith("Expecting property name enclosed in double quotes"):
+        return "expected_property_name"
+    if message.startswith("Expecting ':' delimiter"):
+        return "expected_colon"
+    if message.startswith("Expecting ',' delimiter"):
+        return "expected_comma"
+    if message.startswith("Expecting value"):
+        return "expected_value"
+    return "invalid_json"
+
+
+def _diagnostic_integer(value: Any, *, minimum: int) -> int | None:
+    """只接受诊断中真实的整数位置，避免把布尔值或自由文本带入模型反馈。"""
+
+    if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
+        return value
+    return None
+
+
+def _invalid_tool_json_repair_feedback(
+    diagnostics: Iterable[Mapping[str, Any]],
+    *,
+    tool_parameters_by_name: Mapping[str, Mapping[str, Any]],
+) -> _ProtocolRepairFeedback:
+    """从完整诊断单向投影出可以安全发送给模型的修正反馈。
+
+    ``diagnostics`` 仍由调用方完整写入 ``service_agent_invalid_tool_json`` 日志。本函数只
+    读取必要的结构字段，不复制 ``damaged_original_json``、``arguments``、随机 Tool Call
+    ID、adapter error 或 ``JSONDecodeError.document``。根必填字段来自本轮实际绑定的 Tool
+    Schema；模型随后继续通过 ``bind_tools()`` 读取完整合同，不需要在修正消息中复制它。
+    """
+
+    errors: list[_InvalidToolJsonFeedbackItem] = []
+    for diagnostic in diagnostics:
+        raw_tool_call = diagnostic.get("raw_tool_call")
+        raw_name = (
+            raw_tool_call.get("name") if isinstance(raw_tool_call, Mapping) else None
+        )
+        candidate_tool_name = str(raw_name).strip() if raw_name is not None else None
+        tool_name = (
+            candidate_tool_name
+            if candidate_tool_name in tool_parameters_by_name
+            else None
+        )
+
+        decode_error = diagnostic.get("json_decode_error")
+        decode_error = decode_error if isinstance(decode_error, Mapping) else {}
+        line = _diagnostic_integer(decode_error.get("line"), minimum=1)
+        column = _diagnostic_integer(decode_error.get("column"), minimum=1)
+        position = _diagnostic_integer(decode_error.get("position"), minimum=0)
+        arguments_length = _diagnostic_integer(
+            diagnostic.get("arguments_length"), minimum=0
+        )
+        at_end = (
+            position >= max(arguments_length - 1, 0)
+            if position is not None and arguments_length is not None
+            else None
+        )
+
+        tool_schema = (
+            tool_parameters_by_name.get(tool_name) if tool_name is not None else None
+        )
+        required = (
+            tool_schema.get("required") if isinstance(tool_schema, Mapping) else ()
+        )
+        required_root_fields = tuple(
+            sorted(str(field) for field in required if isinstance(field, str) and field)
+        )
+        errors.append(
+            _InvalidToolJsonFeedbackItem(
+                tool_name=tool_name,
+                syntax_code=_invalid_tool_json_syntax_code(diagnostic),
+                line=line,
+                column=column,
+                position=position,
+                at_end=at_end,
+                required_root_fields=required_root_fields,
+            )
+        )
+
+    # Provider 理论上只应返回一个 Tool Call，但 Runtime 不能依赖这一假设。确定性排序让同一
+    # 组错误不会因为 Provider 调整返回顺序而改变模型反馈或后续语义签名。
+    errors.sort(
+        key=lambda item: (
+            item.tool_name or "",
+            item.syntax_code,
+            item.line if item.line is not None else -1,
+            item.column if item.column is not None else -1,
+            item.position if item.position is not None else -1,
+        )
+    )
+    return _ProtocolRepairFeedback(
+        code="invalid_tool_calls",
+        tool_names=tuple(
+            sorted(item.tool_name or "" for item in errors if item.tool_name)
+        ),
+        json_errors=tuple(errors),
+        required_action="regenerate_complete_arguments",
+        instruction=(
+            "不要复制上一轮损坏的 arguments。请重新阅读当前绑定的 Tool Schema，从参数根"
+            "重新生成一个完整 JSON object，并且只返回一个完整的 Tool Call。"
+        ),
+    )
+
+
 def _provider_exception_diagnostic(exc: Exception) -> dict[str, Any]:
     """提取模型 Provider 异常中可用于定位请求失败的完整正文。
 
@@ -712,7 +1005,7 @@ def _safe_validation_payload(
 
 
 def _fingerprint(value: Any) -> str:
-    """为协议/输入/目标修正生成不含随机字段的稳定 SHA-256 指纹。"""
+    """对已经完成稳定语义投影的数据生成规范 SHA-256。"""
 
     encoded = json.dumps(
         value,
@@ -724,25 +1017,94 @@ def _fingerprint(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _validation_repair_signature(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """从完整诊断中提取不会随原始文字变化的字段错误身份。"""
+def _repair_semantic_signature(
+    *,
+    code: str,
+    tool_names: Iterable[str] = (),
+    errors: Iterable[_RepairErrorIdentity] = (),
+    stable_paths: Iterable[str] = (),
+    required_action: str | None = None,
+    runtime_fingerprint: str | None = None,
+) -> _RepairSemanticSignature:
+    """规范化构造 ``_RepairSemanticSignature``。
+
+    所有可重复集合都在这里排序；重复项不会去重，因为模型一次返回两个相同错误和返回三个
+    相同错误并不是完全相同的协议现场。调用方只能传入已经筛选出的稳定字段，不能把完整
+    payload 包进一个新字段绕过边界。
+    """
+
+    normalized_errors = tuple(
+        sorted(
+            errors,
+            key=lambda item: (
+                item.tool_name or "",
+                item.path or "",
+                item.code,
+                item.required_action or "",
+            ),
+        )
+    )
+    return _RepairSemanticSignature(
+        code=code,
+        tool_names=tuple(sorted(name for name in tool_names if name)),
+        errors=normalized_errors,
+        stable_paths=tuple(sorted(path for path in stable_paths if path)),
+        required_action=required_action,
+        runtime_fingerprint=runtime_fingerprint,
+    )
+
+
+def _invalid_tool_json_repair_signature(
+    feedback: _ProtocolRepairFeedback,
+) -> _RepairSemanticSignature:
+    """从安全 JSON 反馈生成停滞签名，错误位置不会进入签名。"""
+
+    return _repair_semantic_signature(
+        code=feedback.code,
+        tool_names=feedback.tool_names,
+        errors=(
+            _RepairErrorIdentity(
+                tool_name=item.tool_name,
+                code=item.syntax_code,
+                required_action=feedback.required_action,
+            )
+            for item in feedback.json_errors
+        ),
+        required_action=feedback.required_action,
+    )
+
+
+def _validation_repair_signature(
+    payload: Mapping[str, Any],
+    *,
+    tool_name: str | None,
+) -> _RepairSemanticSignature:
+    """从完整 Pydantic 诊断中提取不会随原始文字变化的字段错误身份。"""
 
     field_errors = payload.get("field_errors")
-    normalized = []
+    normalized: list[_RepairErrorIdentity] = []
     if isinstance(field_errors, list):
         normalized = [
-            {
-                "path": item.get("path"),
-                "code": item.get("code"),
-                "required_action": item.get("required_action"),
-            }
+            _RepairErrorIdentity(
+                tool_name=tool_name,
+                path=(str(item.get("path")) if item.get("path") is not None else None),
+                code=str(item.get("code") or "validation_error"),
+                required_action=(
+                    str(item.get("required_action"))
+                    if item.get("required_action")
+                    else None
+                ),
+            )
             for item in field_errors
             if isinstance(item, Mapping)
         ]
-    return {
-        "error_kind": payload.get("error_kind"),
-        "field_errors": normalized,
-    }
+    return _repair_semantic_signature(
+        code=str(
+            payload.get("error_kind") or payload.get("code") or "validation_error"
+        ),
+        tool_names=(tool_name or "",),
+        errors=normalized,
+    )
 
 
 def _compact_context(
@@ -1251,7 +1613,10 @@ class ServiceAgent:
         }
         projected_business_schemas: dict[str, dict[str, Any]] = {}
         for binding in available_capabilities:
-            full_schema = binding.definition.input_json_schema()
+            # 动态投影必须从模型实际填写的合同开始。若 Capability 已配置浅层转换器，却仍
+            # 从权威深层 ``input_model`` 投影，模型会看到一种结构，Runtime 又用另一种
+            # Model 解析，最终所有调用都会在转换前失败。
+            full_schema = binding.model_input_json_schema()
             projected_schema = full_schema
             projector = binding.model_input_schema_projector
             if projector is not None:
@@ -1533,8 +1898,23 @@ class ServiceAgent:
         def total_usage() -> ExecutionUsage:
             return sum_execution_usages(usages)
 
-        def consume_repair(kind: str, payload: Any) -> tuple[bool, str]:
-            fingerprint = _fingerprint({"kind": kind, "payload": payload})
+        def consume_repair(
+            kind: Literal["protocol", "input", "target"],
+            signature: _RepairSemanticSignature,
+        ) -> tuple[bool, str]:
+            """消耗一轮修正预算，并只用稳定语义判断是否连续同错。
+
+            ``signature`` 已经排除了随机 Tool Call ID、原始 arguments、客户具体值和异常
+            正文。完整诊断仍由各失败分支写日志，模型反馈仍由 ``repair_feedback()`` 生成；
+            三条数据通道在这里不能重新合并，否则连续同错计数会再次被随机现场扰动。
+            """
+
+            fingerprint = _fingerprint(
+                {
+                    "kind": kind,
+                    "signature": signature.model_dump(mode="json"),
+                }
+            )
             repair_counts[kind] += 1
             limit = {
                 "protocol": self._definition.agent.max_protocol_repair_rounds,
@@ -1597,6 +1977,25 @@ class ServiceAgent:
                 f"{original_instruction} {decisive_instruction}".strip()
             )
             return result
+
+        def protocol_repair_feedback(
+            feedback: _ProtocolRepairFeedback,
+        ) -> _ProtocolRepairFeedback:
+            """给安全协议反馈增加重复错误说明，并再次执行封闭字段校验。
+
+            ``repair_feedback()`` 还服务于带可信 Tool Call ID 的 ``ToolMessage``，因此继续
+            返回普通字典。没有可信 ID 的分支必须经过本函数重新校验为
+            ``_ProtocolRepairFeedback``，才能交给 ``_protocol_repair_message()``。即使以后
+            ``repair_feedback()`` 增加了日志专用字段，``extra="forbid"`` 也会阻止它进入
+            模型的 ``SystemMessage``。
+            """
+
+            return _ProtocolRepairFeedback.model_validate(
+                repair_feedback(
+                    "protocol",
+                    feedback.model_dump(mode="json", exclude_none=True),
+                )
+            )
 
         def log_tool_rejection(
             *,
@@ -1880,15 +2279,19 @@ class ServiceAgent:
             if ai_message.invalid_tool_calls:
                 tool_call_count += max(1, len(ai_message.invalid_tool_calls))
                 diagnostics = invalid_tool_call_diagnostics
-                payload = {
-                    "code": "invalid_tool_calls",
-                    "diagnostics": diagnostics,
-                    "instruction": (
-                        "不要复制损坏的 arguments。请根据当前绑定的 Tool Schema 从参数根"
-                        "开始重建，并且只返回一个 JSON 完整的 Tool Call。"
-                    ),
-                }
-                can_repair, fingerprint = consume_repair("protocol", payload)
+                # ``diagnostics`` 是完整排障现场，只允许进入下面的专用日志。模型修正消息和
+                # 停滞指纹分别从它单向投影成封闭 Model，不能继续共用一个 payload。这样既
+                # 保留原始坏 JSON，又不会让下一轮模型反复看到并照抄同一个错误结构。
+                safe_feedback = _invalid_tool_json_repair_feedback(
+                    diagnostics,
+                    tool_parameters_by_name=tool_parameters_by_name,
+                )
+                semantic_signature = _invalid_tool_json_repair_signature(safe_feedback)
+                can_repair, fingerprint = consume_repair(
+                    "protocol",
+                    semantic_signature,
+                )
+                model_repair_feedback = protocol_repair_feedback(safe_feedback)
                 # 该失败发生在业务 input_model 之前，Runtime 的 Pydantic 日志不会触发。
                 # 必须在这里保存模型原始响应和坏 arguments，才能把首次模型错误与下一轮
                 # Provider 请求串起来。当前日志按用户要求不脱敏、不截断。
@@ -1903,6 +2306,20 @@ class ServiceAgent:
                         round=round_number,
                         can_repair=can_repair,
                         fingerprint=fingerprint,
+                        semantic_signature=semantic_signature.model_dump(mode="json"),
+                        consecutive_same_error_count=(
+                            consecutive_repair_counts["protocol"]
+                        ),
+                        # 该字段记录 Runtime 准备给模型的安全反馈。若本轮已经耗尽预算，
+                        # ``feedback_sent`` 为 false，反馈只用于说明为何停止，不会再发给模型。
+                        model_repair_feedback=model_repair_feedback.model_dump(
+                            mode="json",
+                            exclude_none=True,
+                        ),
+                        feedback_sent=(
+                            can_repair
+                            and tool_call_count <= self._definition.agent.max_tool_calls
+                        ),
                         service_request=request.model_dump(mode="python"),
                         model_messages=[
                             message.model_dump(mode="python") for message in messages
@@ -1922,9 +2339,7 @@ class ServiceAgent:
                         last_result=last_result,
                         request_has_prior_execution=request_has_prior_execution,
                     )
-                messages.append(
-                    _protocol_repair_message(repair_feedback("protocol", payload))
-                )
+                messages.append(_protocol_repair_message(model_repair_feedback))
                 continue
 
             tool_calls = list(ai_message.tool_calls)
@@ -1935,25 +2350,35 @@ class ServiceAgent:
                     if not tool_calls
                     else "multiple_tool_calls"
                 )
-                payload = {
-                    "code": error_code,
-                    "rejected_tool_calls": tool_calls,
-                    "rejected_content": ai_message.content,
-                    "instruction": (
+                tool_names = tuple(
+                    sorted(
+                        (
+                            str(item.get("name") or "")
+                            if str(item.get("name") or "") in tool_parameters_by_name
+                            else _UNKNOWN_TOOL_NAME_MARKER
+                        )
+                        for item in tool_calls
+                    )
+                )
+                safe_feedback = _ProtocolRepairFeedback(
+                    code=error_code,
+                    tool_names=tool_names,
+                    required_action="select_exactly_one_tool",
+                    instruction=(
                         "本轮必须选择且只能选择一个已绑定 Tool。普通文字不是完成结论；"
                         "请重新生成一个 Capability Tool、service_request_user_input、"
                         "service_resolve_interaction、service_finish 或 service_no_action。"
                     ),
-                }
+                )
                 can_repair, fingerprint = consume_repair(
                     "protocol",
-                    {
-                        "code": error_code,
-                        "tool_names": [
-                            str(item.get("name") or "") for item in tool_calls
-                        ],
-                    },
+                    _repair_semantic_signature(
+                        code=safe_feedback.code,
+                        tool_names=safe_feedback.tool_names,
+                        required_action=safe_feedback.required_action,
+                    ),
                 )
+                model_repair_feedback = protocol_repair_feedback(safe_feedback)
                 log_tool_rejection(
                     event="service_agent_protocol_repair",
                     round_number=round_number,
@@ -1963,7 +2388,10 @@ class ServiceAgent:
                     raw_tool_call=tool_calls,
                     raw_arguments=None,
                     repair_payload={
-                        **repair_feedback("protocol", payload),
+                        **model_repair_feedback.model_dump(
+                            mode="json",
+                            exclude_none=True,
+                        ),
                         "prior_execution": request_has_prior_execution,
                         "tool_call_count": len(tool_calls),
                         "text_length": _message_text_length(ai_message),
@@ -1980,9 +2408,7 @@ class ServiceAgent:
                         last_result=last_result,
                         request_has_prior_execution=request_has_prior_execution,
                     )
-                messages.append(
-                    _protocol_repair_message(repair_feedback("protocol", payload))
-                )
+                messages.append(_protocol_repair_message(model_repair_feedback))
                 continue
 
             tool_call_count += 1
@@ -2013,20 +2439,27 @@ class ServiceAgent:
             tool_name = str(call.get("name") or "")
             tool_call_id = str(call.get("id") or "")
             if not tool_call_id:
-                payload = {
-                    "code": "missing_tool_call_id",
-                    "tool_name": tool_name,
-                    "rejected_tool_call": call,
-                    "instruction": (
+                safe_tool_name = (
+                    tool_name if tool_name in tool_parameters_by_name else None
+                )
+                safe_feedback = _ProtocolRepairFeedback(
+                    code="missing_tool_call_id",
+                    tool_names=(safe_tool_name,) if safe_tool_name is not None else (),
+                    required_action="regenerate_tool_call_with_id",
+                    instruction=(
                         "不要回放这个缺少 ID 的 Tool Call。请重新生成一个 Tool Call；"
                         "Provider 必须为它提供可供 ToolMessage 对账的唯一 id。"
                     ),
-                }
+                )
                 can_repair, _ = consume_repair(
                     "protocol",
-                    {"code": "missing_tool_call_id", "tool_name": tool_name},
+                    _repair_semantic_signature(
+                        code=safe_feedback.code,
+                        tool_names=safe_feedback.tool_names,
+                        required_action=safe_feedback.required_action,
+                    ),
                 )
-                model_repair_payload = repair_feedback("protocol", payload)
+                model_repair_feedback = protocol_repair_feedback(safe_feedback)
                 log_tool_rejection(
                     event="service_agent_missing_tool_call_id",
                     round_number=round_number,
@@ -2035,7 +2468,10 @@ class ServiceAgent:
                     tool_call_id=None,
                     raw_tool_call=call,
                     raw_arguments=call.get("args"),
-                    repair_payload=model_repair_payload,
+                    repair_payload=model_repair_feedback.model_dump(
+                        mode="json",
+                        exclude_none=True,
+                    ),
                 )
                 if not can_repair:
                     return self._protocol_failure(
@@ -2044,7 +2480,7 @@ class ServiceAgent:
                         last_result=last_result,
                         request_has_prior_execution=request_has_prior_execution,
                     )
-                messages.append(_protocol_repair_message(model_repair_payload))
+                messages.append(_protocol_repair_message(model_repair_feedback))
                 continue
 
             try:
@@ -2060,7 +2496,14 @@ class ServiceAgent:
                         "请不要复制本次值，按当前 Tool Schema 从根重建。"
                     ),
                 }
-                can_repair, _ = consume_repair("protocol", payload)
+                can_repair, _ = consume_repair(
+                    "protocol",
+                    _repair_semantic_signature(
+                        code="tool_arguments_not_json_object",
+                        tool_names=(tool_name,),
+                        required_action="regenerate_json_object",
+                    ),
+                )
                 model_repair_payload = repair_feedback("protocol", payload)
                 log_tool_rejection(
                     event="service_agent_tool_arguments_not_json_object",
@@ -2105,7 +2548,10 @@ class ServiceAgent:
                     )
                     can_repair, _ = consume_repair(
                         "protocol",
-                        _validation_repair_signature(payload),
+                        _validation_repair_signature(
+                            payload,
+                            tool_name=tool_name,
+                        ),
                     )
                     model_repair_payload = repair_feedback("protocol", payload)
                     log_tool_rejection(
@@ -2160,7 +2606,10 @@ class ServiceAgent:
                     )
                     can_repair, _ = consume_repair(
                         "protocol",
-                        _validation_repair_signature(payload),
+                        _validation_repair_signature(
+                            payload,
+                            tool_name=tool_name,
+                        ),
                     )
                     model_repair_payload = repair_feedback("protocol", payload)
                     log_tool_rejection(
@@ -2209,7 +2658,10 @@ class ServiceAgent:
                     }
                     can_repair, _ = consume_repair(
                         "protocol",
-                        _validation_repair_signature(payload),
+                        _validation_repair_signature(
+                            payload,
+                            tool_name=tool_name,
+                        ),
                     )
                     model_repair_payload = repair_feedback("protocol", payload)
                     log_tool_rejection(
@@ -2260,7 +2712,13 @@ class ServiceAgent:
                         tool_schema=tool_parameters_by_name[tool_name],
                         rejected_arguments=raw_arguments,
                     )
-                    can_repair, _ = consume_repair("protocol", payload)
+                    can_repair, _ = consume_repair(
+                        "protocol",
+                        _validation_repair_signature(
+                            payload,
+                            tool_name=tool_name,
+                        ),
+                    )
                     model_repair_payload = repair_feedback("protocol", payload)
                     log_tool_rejection(
                         event="service_agent_no_action_validation_rejected",
@@ -2301,7 +2759,14 @@ class ServiceAgent:
                             "引用最后一个真实成功结果。"
                         ),
                     }
-                    can_repair, _ = consume_repair("protocol", payload)
+                    can_repair, _ = consume_repair(
+                        "protocol",
+                        _repair_semantic_signature(
+                            code="no_action_after_execution",
+                            tool_names=(tool_name,),
+                            required_action="finish_or_continue_capability",
+                        ),
+                    )
                     model_repair_payload = repair_feedback("protocol", payload)
                     log_tool_rejection(
                         event="service_agent_no_action_after_execution_rejected",
@@ -2357,7 +2822,10 @@ class ServiceAgent:
                     )
                     can_repair, _ = consume_repair(
                         "input",
-                        _validation_repair_signature(payload),
+                        _validation_repair_signature(
+                            payload,
+                            tool_name=tool_name,
+                        ),
                     )
                     model_repair_payload = repair_feedback("input", payload)
                     log_tool_rejection(
@@ -2430,7 +2898,11 @@ class ServiceAgent:
                     kind = dispatch.repair_kind.value
                     can_repair, _ = consume_repair(
                         kind,
-                        {"runtime_fingerprint": dispatch.fingerprint},
+                        _repair_semantic_signature(
+                            code="runtime_repair_required",
+                            tool_names=(tool_name,),
+                            runtime_fingerprint=dispatch.fingerprint,
+                        ),
                     )
                     repair_dispatch = dispatch.model_dump(mode="json")
                     repair_dispatch["payload"] = repair_feedback(
@@ -2731,7 +3203,14 @@ class ServiceAgent:
                         " Schema 重建完整参数。"
                     ),
                 }
-                can_repair, _ = consume_repair("protocol", payload)
+                can_repair, _ = consume_repair(
+                    "protocol",
+                    _repair_semantic_signature(
+                        code="unknown_or_unavailable_tool",
+                        tool_names=(_UNKNOWN_TOOL_NAME_MARKER,),
+                        required_action="select_available_tool",
+                    ),
+                )
                 model_repair_payload = repair_feedback("protocol", payload)
                 log_tool_rejection(
                     event="service_agent_unknown_or_unavailable_tool_rejected",
@@ -2778,16 +3257,69 @@ class ServiceAgent:
                         )
                 envelope = _CapabilityToolEnvelope.model_validate(raw_arguments)
                 controlled_confirmation_id: str | None = None
-                try:
-                    normalized_for_confirmation = (
-                        binding.definition.input_model.model_validate(
-                            envelope.capability_input
-                        ).model_dump(mode="json")
-                    )
-                except ValidationError:
-                    # 完整业务错误必须继续交给 Runtime 创建 Attempt 并生成统一修正反馈；
-                    # 此处只做批准绑定探测，不能抢先改变既有错误分流。
-                    normalized_for_confirmation = None
+                normalized_for_confirmation: dict[str, Any] | None = None
+                if approved_confirmation_contexts:
+                    try:
+                        if binding.has_model_input_adapter:
+                            model_input_model = binding.model_input_model
+                            model_input_adapter = binding.model_input_adapter
+                            if model_input_model is None or model_input_adapter is None:
+                                raise RuntimeError(
+                                    "incomplete model input adapter binding"
+                                )
+                            validated_model_input = model_input_model.model_validate(
+                                envelope.capability_input
+                            )
+                            selected_snapshot = next(
+                                (
+                                    item
+                                    for item in invocations
+                                    if (
+                                        request.requested_invocation_id is not None
+                                        and item.id == request.requested_invocation_id
+                                    )
+                                    or (
+                                        request.requested_invocation_id is None
+                                        and focus is not None
+                                        and item.id == focus.invocation_id
+                                    )
+                                ),
+                                None,
+                            )
+                            conversion = model_input_adapter(
+                                ServiceCapabilityModelInputContext(
+                                    service_definition=self._definition,
+                                    definition=binding.definition,
+                                    request=request,
+                                    focus=focus,
+                                    invocations=invocations,
+                                    recent_runs=recent_runs,
+                                    pending_interactions=pending_interactions,
+                                    selected_invocation=selected_snapshot,
+                                    model_input=validated_model_input,
+                                )
+                            )
+                            if not isinstance(
+                                conversion,
+                                ServiceCapabilityModelInputConversion,
+                            ):
+                                raise TypeError(
+                                    "model input adapter must return "
+                                    "ServiceCapabilityModelInputConversion"
+                                )
+                            confirmation_arguments = conversion.capability_input
+                        else:
+                            confirmation_arguments = envelope.capability_input
+                        normalized_for_confirmation = (
+                            binding.definition.input_model.model_validate(
+                                confirmation_arguments
+                            ).model_dump(mode="json")
+                        )
+                    except Exception:
+                        # 完整业务错误必须继续交给 Runtime 创建 Attempt 并生成统一修正反馈；
+                        # 此处只做批准绑定探测，不能抢先改变既有错误分流。转换器仍会在
+                        # Runtime 的 Attempt 内再次执行，并在那里记录完整失败现场。
+                        normalized_for_confirmation = None
                 if normalized_for_confirmation is not None:
                     for approved in reversed(approved_confirmation_contexts):
                         context_data = approved["context_data"]
@@ -2823,7 +3355,10 @@ class ServiceAgent:
                 )
                 can_repair, _ = consume_repair(
                     "input",
-                    _validation_repair_signature(payload),
+                    _validation_repair_signature(
+                        payload,
+                        tool_name=tool_name,
+                    ),
                 )
                 model_repair_payload = repair_feedback("input", payload)
                 # 公共外壳校验发生在 Runtime 创建 Attempt 之前，必须由 ServiceAgent 自己
@@ -2877,7 +3412,15 @@ class ServiceAgent:
                         "Interaction 由 target_policy 根据最新持久化状态绑定。"
                     ),
                 }
-                can_repair, _ = consume_repair("input", payload)
+                can_repair, _ = consume_repair(
+                    "input",
+                    _repair_semantic_signature(
+                        code="capability_target_fields",
+                        tool_names=(tool_name,),
+                        stable_paths=sorted(forbidden_targets),
+                        required_action="delete",
+                    ),
+                )
                 model_repair_payload = repair_feedback("input", payload)
                 log_tool_rejection(
                     event="service_agent_controlled_target_fields_rejected",
@@ -2951,7 +3494,11 @@ class ServiceAgent:
                 repair_kind = dispatch.repair_kind.value
                 can_repair, fingerprint = consume_repair(
                     repair_kind,
-                    {"runtime_fingerprint": dispatch.fingerprint},
+                    _repair_semantic_signature(
+                        code="runtime_repair_required",
+                        tool_names=(tool_name,),
+                        runtime_fingerprint=dispatch.fingerprint,
+                    ),
                 )
                 model_repair_payload = repair_feedback(
                     repair_kind,

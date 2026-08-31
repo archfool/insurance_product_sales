@@ -28,6 +28,7 @@ from business_platform.services.models import (
     ServiceInvocation,
     ServiceInvocationStatus,
     ServiceRequestReceipt,
+    ServiceRequestReceiptClaimStatus,
     ServiceRoutingDecision,
 )
 
@@ -264,6 +265,24 @@ class ServiceRepository(ABC):
     ) -> ServiceInvocation: ...
 
     @abstractmethod
+    async def renew_invocation_lease(
+        self,
+        invocation_id: str,
+        *,
+        owner_id: str,
+        execution_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """延长仍由同一 ``execution_token`` 持有且尚未过期的 Invocation 租约。
+
+        续租只改变短期执行归属，不属于一次业务状态修改，因此不增加
+        ``ServiceInvocation.revision``，也不刷新 ``updated_at``。返回 ``False`` 表示
+        token 已变化、租约已经过期或记录不可用；调用方必须停止继续提交当前执行结果，
+        不能用晚到心跳重新激活旧执行者。
+        """
+
+    @abstractmethod
     async def release_invocation_lease(
         self,
         invocation_id: str,
@@ -368,6 +387,26 @@ class ServiceRepository(ABC):
         service_id: str,
         lead_turn_key: str,
     ) -> ServiceRequestReceipt | None: ...
+
+    @abstractmethod
+    async def renew_request_receipt_lease(
+        self,
+        receipt_id: str,
+        *,
+        owner_id: str,
+        scope_id: str,
+        service_id: str,
+        lead_turn_key: str,
+        claim_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """延长仍处于 ``CLAIMED``、token 未变化且尚未过期的 Receipt 租约。
+
+        Request Receipt 心跳与最终 Response 的 CAS 提交使用不同字段。续租不会增加
+        ``revision`` 或刷新 ``updated_at``，因此高频心跳不会让最终提交不断遇到过期
+        revision，也不会把心跳时间伪装成服务请求完成时间。
+        """
 
     @abstractmethod
     async def save_request_receipt(
@@ -514,9 +553,18 @@ class InMemoryServiceRepository(ServiceRepository):
                 or current.revision != expected_revision
             ):
                 raise ServiceConflictError("service invocation revision changed")
-            validate_invocation_identity_unchanged(current, invocation)
-            self._invocations[invocation.id] = self._copy(invocation)
-            return self._copy(invocation)
+            # execution_token 和 execution_lease_expires_at 只能由 acquire/renew/release
+            # 三个租约方法修改。普通业务状态保存可能与心跳并发；如果这里信任调用方较旧的
+            # Invocation 快照，就会把刚刚续到未来的租约覆盖回旧到期时间，甚至提前清空。
+            stored = invocation.model_copy(
+                update={
+                    "execution_token": current.execution_token,
+                    "execution_lease_expires_at": (current.execution_lease_expires_at),
+                }
+            )
+            validate_invocation_identity_unchanged(current, stored)
+            self._invocations[invocation.id] = self._copy(stored)
+            return self._copy(stored)
 
     async def acquire_invocation_lease(
         self,
@@ -551,6 +599,45 @@ class InMemoryServiceRepository(ServiceRepository):
             )
             self._invocations[invocation_id] = self._copy(updated)
             return self._copy(updated)
+
+    async def renew_invocation_lease(
+        self,
+        invocation_id: str,
+        *,
+        owner_id: str,
+        execution_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """在同一进程锁内续租，不改变业务 revision 与更新时间。"""
+
+        heartbeat_at = _as_utc(now)
+        requested_expiry = _as_utc(lease_expires_at)
+        if requested_expiry <= heartbeat_at:
+            raise ValueError("service invocation lease must expire in the future")
+        async with self._lock:
+            current = self._invocations.get(invocation_id)
+            current_expiry = (
+                _as_utc(current.execution_lease_expires_at)
+                if current is not None
+                and current.execution_lease_expires_at is not None
+                else None
+            )
+            if (
+                current is None
+                or current.owner_id != owner_id
+                or current.execution_token != execution_token
+                or current_expiry is None
+                or current_expiry <= heartbeat_at
+            ):
+                return False
+            if requested_expiry > current_expiry:
+                self._invocations[invocation_id] = self._copy(
+                    current.model_copy(
+                        update={"execution_lease_expires_at": lease_expires_at}
+                    )
+                )
+            return True
 
     async def release_invocation_lease(
         self,
@@ -749,6 +836,45 @@ class InMemoryServiceRepository(ServiceRepository):
             current = self._receipts.get(key)
             return self._copy(current) if current is not None else None
 
+    async def renew_request_receipt_lease(
+        self,
+        receipt_id: str,
+        *,
+        owner_id: str,
+        scope_id: str,
+        service_id: str,
+        lead_turn_key: str,
+        claim_token: str,
+        lease_expires_at: datetime,
+        now: datetime,
+    ) -> bool:
+        """在一把进程锁内核对 Receipt claim 并延长到期时间。"""
+
+        heartbeat_at = _as_utc(now)
+        requested_expiry = _as_utc(lease_expires_at)
+        if requested_expiry <= heartbeat_at:
+            raise ValueError("service request receipt lease must expire in the future")
+        async with self._lock:
+            key = (owner_id, scope_id, service_id, lead_turn_key)
+            current = self._receipts.get(key)
+            current_expiry = (
+                _as_utc(current.lease_expires_at) if current is not None else None
+            )
+            if (
+                current is None
+                or current.id != receipt_id
+                or current.claim_status is not ServiceRequestReceiptClaimStatus.CLAIMED
+                or current.claim_token != claim_token
+                or current_expiry is None
+                or current_expiry <= heartbeat_at
+            ):
+                return False
+            if requested_expiry > current_expiry:
+                self._receipts[key] = self._copy(
+                    current.model_copy(update={"lease_expires_at": lease_expires_at})
+                )
+            return True
+
     async def save_request_receipt(
         self,
         receipt: ServiceRequestReceipt,
@@ -770,8 +896,36 @@ class InMemoryServiceRepository(ServiceRepository):
             if current is None or current.revision != expected_revision:
                 raise ServiceConflictError("service request receipt revision changed")
             validate_receipt_identity_unchanged(current, receipt)
-            self._receipts[key] = self._copy(receipt)
-            return self._copy(receipt)
+            takeover = (
+                current.claim_status is ServiceRequestReceiptClaimStatus.CLAIMED
+                and receipt.claim_status is ServiceRequestReceiptClaimStatus.CLAIMED
+                and current.claim_token != receipt.claim_token
+            )
+            if takeover and _as_utc(current.lease_expires_at) > _as_utc(
+                receipt.updated_at
+            ):
+                # 调用方可能在读取“已过期”快照后，恰好与原执行者的心跳竞争。只有锁内
+                # 当前租约在 takeover 决定时间仍已过期，才能换 token；否则会抢走仍存活
+                # 的请求执行权。
+                raise ServiceConflictError("service request receipt lease was renewed")
+            if (
+                receipt.claim_status is ServiceRequestReceiptClaimStatus.FINALIZED
+                and current.claim_token != receipt.claim_token
+            ):
+                # 只有仍持有当前 claim token 的请求处理过程可以冻结最终 Response。旧执行者
+                # 即使保留相同 revision，也不能在另一个执行者接管后用晚到结果覆盖它。
+                raise ServiceConflictError(
+                    "service request receipt claim token changed"
+                )
+            stored = (
+                receipt.model_copy(
+                    update={"lease_expires_at": current.lease_expires_at}
+                )
+                if receipt.claim_status is ServiceRequestReceiptClaimStatus.FINALIZED
+                else receipt
+            )
+            self._receipts[key] = self._copy(stored)
+            return self._copy(stored)
 
     async def create_attempt(
         self,

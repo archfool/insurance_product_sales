@@ -22,6 +22,14 @@ in full. Its checklist is part of design and code review, not optional backgroun
 The standards index is
 **[business/docs/development-standards/README.md](business/docs/development-standards/README.md)**.
 
+The workflow-blueprint process is currently a **0.9 opt-in trial**. When the user explicitly
+asks to run a workflow-blueprint stage, create or update a business `SERVICE_DESIGN.md`,
+Workflow Blueprint, or design-code checklist, or implement a Workflow from an approved
+Blueprint, read the **[工作流蓝图编写规范](business/docs/development-standards/WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md)**
+in full before acting. The trial does not authorize agents to backfill existing services,
+start the next rollout stage, build Blueprint automation, or change Workflow Runtime without
+an explicit user request. It keeps one Blueprint per `TaskDefinition`.
+
 ## What is DeerFlow
 
 DeerFlow is a LangGraph-based AI super-agent system with a full-stack architecture. The
@@ -100,6 +108,11 @@ when false, keep the authoritative `IterationRecord` / `LoopExecution` feedback 
 redact the current Node's evaluation text from Handler task snapshots; Workflow-level false
 must create the next `WORKFLOW_RUN` without `workflow_feedback`.
 
+Every non-Human primary Evaluator must also declare a locally bound Human
+`escalation_evaluator`; this remains required even when the current rule normally returns
+`ACCEPT`, because the runtime supports dynamic `NEEDS_HUMAN` outcomes and evaluator-error
+escalation.
+
 Business services that associate `SubjectMemoryModule` instances must build one
 `SubjectMemoryCatalog` at startup and pass it to
 `WorkflowTaskService(memory_catalog=...)`. The workflow layer persists the resulting
@@ -147,6 +160,12 @@ Capability、其它垂直服务和方案归档都必须经过它的 `CustomerPro
 所属的真实 Primary Run；不能依靠 Prompt 阻止 `respond + start_new_invocation=true`。
 Workflow Lifecycle 能力可设置 `model_selects_target=False`，从模型 Tool Schema 中彻底移除
 实例和 Run 字段，并用 `ServiceCapabilityTargetCandidate` 返回可执行候选。
+
+`ServiceRequestReceipt` 与 `ServiceInvocation` 使用独立租约配置，当前默认都为 180 秒，并
+按各自租约时长的三分之一独立续租。续租必须原子核对身份、token、状态和未过期条件，只更新
+物化租约列，不增加业务 revision 或 `updated_at`。Receipt 接管和最终提交必须继续检查物化
+租约/token；失租后一律停止提交晚到成功结果，保留 Attempt/Workflow 现场进行对账，不自动
+重放 Handler 或外部操作。
 
 每项 Capability 必须显式配置 `CapabilityCompletionPolicy`。Workflow Primary 和所有写操作
 使用 `RETURN_IMMEDIATELY`；明确允许组合的读取能力才使用
@@ -222,32 +241,46 @@ Business tools decorated with `@tool(parse_docstring=True)` use Google-style `Ar
 sections. Keep JSON examples outside `Args:` so LangChain does not parse JSON keys as
 function parameter names during module import.
 
-Insurance plan recommendation V9 retains V3's single `balanced` tier and V4's
-profile-review conflict recovery. It treats
-`CustomerProfile.coverage_needs.*.target_amount` as a comparison baseline, not an
-immutable allocation total. The LLM Draft contains only judgments it must make; Python
-Handlers derive adjusted dimension totals, allocation scope, names, existing coverage,
-gaps, ordering, and premium totals. Missing dimensions, member coverage, adjustment
-factors, explanations, product coverage, claims explanations, and budget deviations are
-persisted as `validation_warnings` for Review instead of terminating the task. Only
-unparseable data, negative amounts, unsafe unknown/ambiguous references, protected
-profile writes, and profile concurrency conflicts remain hard failures. Product insurer
-remains strictly `中国平安`. Do not reintroduce exact line-level existing-coverage
-allocation, mandatory per-member totals, exact product/claim coverage, or maximum-budget
-business failures. V2's single Tool Call for three complete tiers exceeded the provider
-output limit; do not restore multiple complete tiers without chunked generation and
-deterministic assembly. The stage-4 premium Review must deterministically render every
-normalized Ping An product, insured member, linked allocation responsibility, insured
-amount, premium, and term from `PremiumPlanOption.products`; do not replace that list
-with only a product count or infer dimension coverage from stage 3 alone.
+Insurance plan recommendation V14 is a breaking replacement composed of three definitions:
+the 9-node `insurance-plan-recommendation`, the 6-node
+`insurance-plan-objective-design`, and the 5-node
+`insurance-plan-subjective-adjustment`. The main Workflow freezes the formal profile and
+one API-loaded existing-policy snapshot, reconciles their differences, completes and
+confirms task-local customer context, invokes both children through deterministic MAPPER
+handoffs, and assembles `FinalInsurancePlanDeliverable`. It never archives or writes the
+task-local profile back to `CustomerProfile`. `customer_type` and `focus_topic` are optional
+fields of the formal profile document, but V14 uses task snapshots unless another service
+later performs an explicitly requested write.
 
-V9 retains the allocation plus premium calculation extraction in the
-`insurance-plan-pricing-convergence` subworkflow. Its strong input contract contains the
-archived profile, confirmed budget, and confirmed existing-coverage snapshots; its sole
-formal result is `CoveragePricingResult`. Allocation uses Node Convergence and premium
-review uses Workflow Convergence, so a premium revision creates a fresh workflow run
-instead of rewinding step IDs. Do not merge those nodes back into the main DAG or restore
-`ReviewPolicy`/physical rewind behavior.
+V14 `load-existing-policy-snapshot` is a `DISABLED`/`READ` Skill with `EmptySkillInput`.
+It uses the startup-injected `ExistingPolicySnapshotSource` to POST the task's exact
+`customer_id + as_of` to the URL in the root `config.yaml` business section. The Adapter
+must validate root and nested customer identity, exact `as_of`, and policyholder/insured
+member IDs against the same frozen formal profile used by M1. It returns
+`source_snapshot + normalized_snapshot`; both live only in `TaskRepository`, and
+`source_snapshot` is not raw HTTP bytes. Do not retry automatically, treat failure as an
+empty policy list, or fall back to AI/Mock generation. API failures must become stable
+typed Workflow failures; API recovery requires a new task. The common HTTP client owns
+transport, total timeout, response-size, status and JSON parsing only; insurance mapping
+stays in the domain Adapter.
+
+The objective child produces one complete candidate per Workflow Run. Its product snapshot
+is generated once per root task, contains only China Ping An products in the temporary V14
+data-source implementation, and is reused unchanged by later objective Runs. Python
+Handlers own IDs, fingerprints, trusted references, totals, annualized existing premiums,
+the budget calculation, and validation warnings; LLM Drafts own only business judgments.
+G06 evaluates `existing future annual premium + new annual premium` against
+`annual_budget.maximum_amount * 1.10`; the objective Workflow may create at most three
+complete Runs. Do not restore the removed `insurance-plan-pricing-convergence`, multiple
+complete tiers in one Tool Call, or V11 payload compatibility.
+
+The subjective child keeps confirmed customer facts, topic, budget, and source snapshots
+immutable while allowing all plan fields to change. It combines G10 evidence-bounded claim
+checks with G07 structure advice, recalculates the adjusted plan deterministically, and may
+create at most five complete Runs. Only severe conflicts provable from frozen typed facts,
+product fields, or deterministic rules block a candidate; other uncertainty remains Review
+advice or a validation warning. Stage-2 customer-context Review is separately limited to
+three Candidates. All plan and context snapshots live only in `TaskRepository`.
 
 Capabilities that start a subject-bound Workflow must resolve the subject before creating
 the `TaskInstance`. `TaskDefinition.requires_subject=True` makes that creation-time contract
@@ -259,14 +292,12 @@ unions may resolve a subject from `start` input while returning `None` for follo
 provided TargetPolicy returns the existing Invocation/Run subject. A pre-Capability
 `service_request_user_input` must not inherit an unrelated focused Invocation.
 
-During `review-profile-draft`, profile edits must stay inside the Workflow Review and
-may change only fields the user explicitly named; do not route that request to the
-standalone customer-profile service or derive other profile targets. The domain-level
-`PlanReviewCustomerProfileWritePolicy` blocks every independent write path for the same
-owner/customer while such a Review is active, rather than relying on one DeerFlow Tool.
-`archive-profile` uses the scoped `WORKFLOW_REVIEW_COMMIT` purpose and keeps optimistic
-locking: concurrent versions are top-level three-way merged and shown for explicit
-confirmation, never silently overwritten or failed merely because the version changed.
+During V14 `review-customer-context`, edits remain inside the Workflow Review and may change
+only fields the insurance salesperson explicitly named. Do not route that request to the
+standalone customer-profile service, derive additional profile changes, or restore the old
+`PlanReviewCustomerProfileWritePolicy` / `archive-profile` path. Stage-4 Review requests
+that try to change confirmed customer facts, topic, or budget are rejected before Workflow
+execution; a genuinely changed context requires a new plan task.
 
 ## Commands: Root vs. Module
 
@@ -312,6 +343,8 @@ Rule of thumb: **root `make` = the full application**; **`backend/Makefile` and 
 - Frontend work → **[frontend/AGENTS.md](frontend/AGENTS.md)**
 - Business Tool / Agent protocol work →
   **[business/docs/development-standards/TOOL_CALL_RELIABILITY_GUIDE.md](business/docs/development-standards/TOOL_CALL_RELIABILITY_GUIDE.md)**
+- Business Workflow Blueprint trial work →
+  **[business/docs/development-standards/WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md](business/docs/development-standards/WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md)**
 - Setup & install → **[Install.md](Install.md)**, **[CONTRIBUTING.md](CONTRIBUTING.md)**
 - Project overview & usage → **[README.md](README.md)** (translations: `README_zh.md`,
   `README_ja.md`, `README_fr.md`, `README_ru.md`)

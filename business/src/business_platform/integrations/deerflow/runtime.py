@@ -17,11 +17,7 @@ from collections.abc import Callable, Iterable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from business_platform.subject_memory import (
-    MemoryWritePolicy,
-    SubjectMemoryModule,
-    SubjectMemoryRepository,
-)
+from business_platform.configuration import BusinessPlatformConfig
 from business_platform.integrations.deerflow.runtime_support import (
     ServiceHandle,
     WorkflowPersistenceBundle,
@@ -30,15 +26,23 @@ from business_platform.integrations.deerflow.runtime_support import (
     create_deerflow_workflow_model,
 )
 from business_platform.services import ServiceCatalog, VerticalServiceRuntime
+from business_platform.subject_memory import (
+    MemoryWritePolicy,
+    SubjectMemoryModule,
+    SubjectMemoryRepository,
+)
 from business_platform.verticals.insurance.customer_profile_service import (
     build_customer_profile_service_registration,
+)
+from business_platform.verticals.insurance.plan_recommendation import (
+    HttpExistingPolicySnapshotSource,
+)
+from business_platform.verticals.insurance.plan_service import (
+    build_insurance_plan_service_registration,
 )
 from business_platform.verticals.insurance.profile import (
     CUSTOMER_PROFILE_MEMORY_TYPE,
     CustomerProfileMemoryModule,
-)
-from business_platform.verticals.insurance.plan_service import (
-    build_insurance_plan_service_registration,
 )
 from business_platform.verticals.insurance.service import InsuranceService
 from business_platform.verticals.tutorial.service import TutorialService
@@ -92,6 +96,7 @@ def _insurance_service_registrations(service: InsuranceService) -> list:
 def initialize_insurance_service(
     session_factory: async_sessionmaker[AsyncSession] | None,
     *,
+    business_config: BusinessPlatformConfig,
     memory_module_factories: Iterable[
         MemoryModuleFactory
     ] = DEFAULT_INSURANCE_MEMORY_MODULE_FACTORIES,
@@ -109,6 +114,11 @@ def initialize_insurance_service(
     ``SubjectMemoryRepository``，但各自保留独立 Schema 和领域写入规则。若没有这个
     参数，宿主只能修改 ``InsuranceService`` 才能增减记忆模块。
 
+    ``business_config`` 已由 DeerFlow 接入层从项目根 ``config.yaml`` 读取并完成强类型校验。
+    本函数据此创建 ``HttpExistingPolicySnapshotSource``，再作为必需依赖注入
+    ``InsuranceService``。配置缺失会在创建 Catalog 前失败，不能等第一个任务走到 M2 时才
+    发现 URL 不存在。
+
     每次调用都会以新创建的仓储替换当前进程缓存的服务。正常情况下它只应由一次
     Gateway 启动调用；热重载和测试可在 ``reset_insurance_service`` 后安全重建。
     """
@@ -123,12 +133,16 @@ def initialize_insurance_service(
     memory_modules = tuple(
         factory(persistence.memory_repository) for factory in memory_module_factories
     )
+    existing_policy_source = HttpExistingPolicySnapshotSource(
+        business_config.insurance.plan_recommendation.existing_policy_api
+    )
     service = InsuranceService(
         task_repository=persistence.task_repository,
         task_focus_repository=persistence.task_focus_repository,
         effect_ledger=persistence.effect_ledger,
         memory_modules=memory_modules,
         workflow_model_factory=create_deerflow_workflow_model,
+        existing_policy_source=existing_policy_source,
     )
     # 只有客户档案模块实际装配时，保险方案主 Workflow 才会注册；服务层必须采用相同
     # 能力边界，不能在零模块部署中暴露一个运行后才发现 TaskDefinition 缺失的 Tool。

@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.13",
+    "httpx>=0.28,<1.0",
     "langchain-core>=1.2.0",
     "pydantic>=2.12.5",
     "sqlalchemy[asyncio]>=2.0,<3.0",

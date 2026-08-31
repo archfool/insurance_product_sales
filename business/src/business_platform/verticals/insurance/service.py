@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, date, datetime
 from typing import Any
 
 from business_platform.subject_memory import (
@@ -37,21 +38,17 @@ from business_platform.verticals.insurance.coverage_review import (
     build_draft_parameters,
 )
 from business_platform.verticals.insurance.customer_profile_service import (
-    ActiveCustomerProfileReview,
     CustomerProfileService,
-    CustomerProfileWriteBlockedError,
     CustomerProfileWriteContext,
-    CustomerProfileWriteOperation,
-    CustomerProfileWritePolicy,
     CustomerProfileWritePurpose,
 )
-from business_platform.verticals.insurance.models import CoverageNeeds, CustomerProfile
+from business_platform.verticals.insurance.models import CustomerProfile
 from business_platform.verticals.insurance.plan_recommendation import (
-    AnnualPremiumBudget,
-    PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID,
     PLAN_RECOMMENDATION_TASK_NAME,
-    PLAN_RECOMMENDATION_TASK_VERSION,
     build_plan_recommendation_task_registrations,
+)
+from business_platform.verticals.insurance.plan_recommendation.existing_policy_api import (
+    ExistingPolicySnapshotSource,
 )
 from business_platform.verticals.insurance.profile import (
     CUSTOMER_PROFILE_MEMORY_TYPE,
@@ -59,7 +56,6 @@ from business_platform.verticals.insurance.profile import (
 )
 from business_platform.workflows import (
     ExternalEffectLedger,
-    InteractionKind,
     TaskFocusRepository,
     TaskInstance,
     TaskRepository,
@@ -68,98 +64,6 @@ from business_platform.workflows import (
     WorkflowModelFactory,
     WorkflowTaskService,
 )
-
-
-class PlanReviewCustomerProfileWritePolicy(CustomerProfileWritePolicy):
-    """保护方案档案 Review 与正式客户档案之间的写入边界。
-
-    ``review-profile-draft`` 中的修改只是任务草稿。只要同一 owner、同一客户还有这类
-    Review 等待回答，普通客户档案服务、HTTP 和权威同步都不能直接改正式文档，否则
-    用户最终接受草稿时会遇到版本冲突，甚至误以为刚才审核的就是最新档案。
-
-    唯一例外是 ``archive-profile`` 在 Review 已接受后使用
-    ``WORKFLOW_REVIEW_COMMIT`` 归档。该例外必须携带真实 ``task_id``，并再次核对任务
-    类型、版本和主体。把规则放在领域服务而不是 DeerFlow Tool 中，可以保证非 Tool
-    写入也不能绕过它。
-    """
-
-    def __init__(self, task_repository: TaskRepository) -> None:
-        self._tasks = task_repository
-
-    async def authorize(
-        self,
-        *,
-        operation: CustomerProfileWriteOperation,
-        customer_id: str,
-        context: CustomerProfileWriteContext,
-    ) -> None:
-        if context.purpose is CustomerProfileWritePurpose.WORKFLOW_REVIEW_COMMIT:
-            if operation is not CustomerProfileWriteOperation.UPDATE:
-                raise ValueError(
-                    "workflow profile review commit may only update a complete profile"
-                )
-            if context.task_id is None:
-                raise ValueError("workflow profile review commit requires task_id")
-            task = await self._tasks.get(
-                context.task_id,
-                owner_id=context.owner_id,
-                task_domain=INSURANCE_TASK_DOMAIN,
-            )
-            if (
-                task is None
-                or task.task_name != PLAN_RECOMMENDATION_TASK_NAME
-                or task.definition_version != PLAN_RECOMMENDATION_TASK_VERSION
-                or task.subject_id != customer_id
-            ):
-                raise ValueError(
-                    "workflow profile review commit does not match the current plan task"
-                )
-            return
-
-        # 建立、修订或放弃 Draft 都不会改变正式档案，也不会使方案草稿基线失效，因此
-        # 即使存在活动 Review 仍可执行。真正 ``COMMIT_DRAFT`` 会产生正式版本，必须与
-        # 普通 CREATE/UPDATE/DELETE 一样受保护。
-        if operation in {
-            CustomerProfileWriteOperation.CREATE_DRAFT,
-            CustomerProfileWriteOperation.REVISE_DRAFT,
-            CustomerProfileWriteOperation.DISCARD_DRAFT,
-        }:
-            return
-
-        tasks = await self._tasks.list(
-            owner_id=context.owner_id,
-            task_domain=INSURANCE_TASK_DOMAIN,
-            subject_id=customer_id,
-        )
-        reviews: list[ActiveCustomerProfileReview] = []
-        for task in tasks:
-            if (
-                task.task_name != PLAN_RECOMMENDATION_TASK_NAME
-                or task.definition_version != PLAN_RECOMMENDATION_TASK_VERSION
-            ):
-                continue
-            for interaction in task.pending_interactions:
-                if (
-                    interaction.kind is not InteractionKind.REVIEW
-                    or interaction.step_id != PLAN_RECOMMENDATION_PROFILE_REVIEW_STEP_ID
-                    or interaction.review_request is None
-                ):
-                    continue
-                reviews.append(
-                    ActiveCustomerProfileReview(
-                        task_id=task.id,
-                        interaction_id=interaction.id,
-                        candidate_revision=(
-                            interaction.review_request.candidate_revision
-                        ),
-                    )
-                )
-        if reviews:
-            reviews.sort(key=lambda item: (item.task_id, item.interaction_id))
-            raise CustomerProfileWriteBlockedError(
-                customer_id=customer_id,
-                reviews=tuple(reviews),
-            )
 
 
 class InsuranceService:
@@ -183,6 +87,7 @@ class InsuranceService:
         effect_ledger: ExternalEffectLedger | None = None,
         memory_modules: Iterable[SubjectMemoryModule] = (),
         workflow_model_factory: WorkflowModelFactory,
+        existing_policy_source: ExistingPolicySnapshotSource,
         data_adapter: CustomerDataAdapter | None = None,
     ) -> None:
         """装配保险领域服务依赖，并冻结本次进程可见的记忆模块目录。
@@ -221,6 +126,10 @@ class InsuranceService:
                 定义中的 ``model_name`` 创建模型；测试或其它宿主可以传入确定性模型替身。该
                 工厂让每个任务定义拥有独立 Agent、Prompt 与 Tool scope，同时避免
                 业务包反向依赖 DeerFlow 的具体模型配置。
+            existing_policy_source:
+                ``load-existing-policy-snapshot`` 使用的唯一存量保单来源。Gateway 会注入
+                按 ``config.yaml`` 装配的 ``HttpExistingPolicySnapshotSource``。这个参数
+                没有默认值；缺少来源时不能回退到 AI、Mock Provider 或空保单。
             data_adapter:
                 外部客户/保险数据源的领域适配器。在已关联客户档案模块时，服务会在
                 生成保障检视快照前调用它的 ``fetch_profile``，由适配器负责外部鉴权、
@@ -240,27 +149,23 @@ class InsuranceService:
                 "customer profile memory type must use CustomerProfileMemoryModule"
             )
         self._customer_profiles = (
-            CustomerProfileService(
-                profile_module,
-                write_policy=PlanReviewCustomerProfileWritePolicy(task_repository),
-            )
+            CustomerProfileService(profile_module)
             if isinstance(profile_module, CustomerProfileMemoryModule)
             else None
         )
         registrations = [build_coverage_review_task_registration()]
         if self._customer_profiles is not None:
-            # 方案推荐必须直接读写真实客户档案，因此只有本次启动确实关联了
+            # 方案推荐必须读取正式客户档案，因此只有本次启动确实关联了
             # CustomerProfileMemoryModule 时才注册其 Workflow。零模块部署仍可运行
             # 保障检视，但启动方案推荐会通过 customer_profiles 明确报告模块不可用；
             # 绝不能为了让定义看似存在而临时创建内存 Repository 或使用 mock_data。
-            # V9 延续“保额分配→保费试算”的独立 Workflow Convergence 子 Workflow，
-            # 并要求主任务和 child 在创建时已经继承同一主体。
-            # 两份 TaskRegistration 必须同时加入同一个 WorkflowCatalog：主定义需要解析
-            # 子定义，子定义又必须拥有自己隔离的 Skill/Evaluator Registry。这里使用
-            # extend 而不是保留旧的单注册包装，避免新代码看似只注册主 DAG、实际在
-            # Catalog 装配时才发现子 Workflow 缺失。
+            # v15 把五个业务阶段拆成一份主 Workflow 和两份 child Workflow。三份
+            # TaskRegistration 必须一起加入同一个 WorkflowCatalog，否则主流程走到
+            # Subworkflow Step 时才会发现目标定义不存在。客户档案通过根任务冻结的
+            # TaskMemoryContext 读取，Workflow 不持有 CustomerProfileService，更不会
+            # 把本次补全结果写回正式档案。
             registrations.extend(
-                build_plan_recommendation_task_registrations(self._customer_profiles)
+                build_plan_recommendation_task_registrations(existing_policy_source)
             )
         engine = WorkflowCatalog(
             registrations,
@@ -287,12 +192,12 @@ class InsuranceService:
         *,
         owner_id: str,
         customer_id: str,
+        initial_request_text: str,
         thread_id: str | None = None,
-        coverage_needs: CoverageNeeds | None = None,
-        premium_budget: AnnualPremiumBudget | None = None,
+        as_of: date | None = None,
         on_task_created: Callable[[TaskInstance], Awaitable[None]] | None = None,
     ) -> TaskInstance:
-        """为已存在正式客户档案的主体启动保险方案，并立即推进到档案 Review。
+        """为已存在正式客户档案的主体启动 v15 保险方案，并推进到稳定状态。
 
         ``customer_id`` 是创建期身份，不能留空后再由 Workflow 节点补写。本方法处在
         创建 ``TaskInstance`` 之前，会再次按 ``owner_id + customer_id`` 读取正式档案，
@@ -301,9 +206,10 @@ class InsuranceService:
         如果检查失败，本方法在没有创建 Workflow Task 的情况下抛错，绝不换用旧焦点或
         另一个客户继续。
 
-        ``coverage_needs`` 只在档案字段为空时作为阶段 1 草稿补充；``premium_budget``
-        则允许调用方在启动时一并提供阶段 2 输入。两者均会先经过
-        ``PlanRecommendationTaskInput`` 校验，不会由本服务直接写表。
+        ``initial_request_text`` 必须使用本轮可信 ``ServiceRequest.user_request``，不能
+        让模型在 ``StartPlanCommand`` 中重复改写用户原话。``as_of`` 默认取应用服务真正
+        创建任务时的服务器日期，确保保单剩余缴费年限、年度保费和方案结论都使用同一
+        日期基线。阶段二的补充资料只能通过后续 Workflow Input 回答进入任务快照。
         """
 
         profiles = self.customer_profiles
@@ -323,11 +229,14 @@ class InsuranceService:
                 "customer profile identity does not match insurance plan subject"
             )
 
-        input_data: dict[str, Any] = {"customer_id": normalized_customer_id}
-        if coverage_needs is not None:
-            input_data["coverage_needs"] = coverage_needs.model_dump(mode="json")
-        if premium_budget is not None:
-            input_data["premium_budget"] = premium_budget.model_dump(mode="json")
+        normalized_request = initial_request_text.strip()
+        if not normalized_request:
+            raise ValueError("insurance plan initial_request_text must not be empty")
+        input_data: dict[str, Any] = {
+            "customer_id": normalized_customer_id,
+            "initial_request_text": normalized_request,
+            "as_of": (as_of or datetime.now(UTC).astimezone().date()).isoformat(),
+        }
 
         task = await self.tasks.start_task(
             workflow_namespace=INSURANCE_WORKFLOW_NAMESPACE,
@@ -348,8 +257,9 @@ class InsuranceService:
         """返回当前服务关联的 ``CustomerProfileService``。
 
         客户档案是可选模块。未关联时仍通过 ``memory_catalog.require`` 产生统一的
-        ``MemoryModuleNotRegisteredError``；已关联时，所有业务调用都得到带写入策略的
-        应用服务，而不是可以绕过活动 Review 保护的底层 Module。
+        ``MemoryModuleNotRegisteredError``；已关联时，所有业务调用都经过统一的
+        ``CustomerProfileService`` 应用边界，而不是直接操作底层 Module。v15 方案推荐
+        不再注入旧版档案 Review 专用写策略，因为本流程不会把任务快照写回正式档案。
         """
 
         if self._customer_profiles is None:

@@ -21,7 +21,11 @@
 
 | 规范 | 什么时候必须阅读 | 状态 |
 | --- | --- | --- |
-| [Tool 调用可靠性开发指南](TOOL_CALL_RELIABILITY_GUIDE.md) | 新增或修改模型可调用的 Tool、Capability、输入输出 Model、Tool description、Agent Prompt、参数校验、失败修正、Tool 结果、Interaction 续接或诊断日志时 | 2.8，已生效；已覆盖活动 Tool 静态检视、Workflow 输入隔离、Dispatch 和 Subworkflow 确定性 Input Mapper 规则，后续随动态验证继续更新 |
+| [Tool 调用可靠性开发指南](TOOL_CALL_RELIABILITY_GUIDE.md) | 新增或修改模型可调用的 Tool、Capability、输入输出 Model、Tool description、Agent Prompt、参数校验、失败修正、Tool 结果、Interaction 续接或诊断日志时 | 2.9，已生效；已覆盖活动 Tool 静态检视、Workflow 输入隔离、Dispatch、Subworkflow 确定性 Input Mapper，以及 Service Request Receipt/Invocation 长执行续租规则，后续随动态验证继续更新 |
+| [工作流蓝图编写规范](WORKFLOW_BLUEPRINT_AUTHORING_GUIDE.md) | 开发者明确要求执行工作流蓝图试点阶段，新建或修改 `SERVICE_DESIGN.md`、工作流蓝图、设计—代码核对表，或依据已批准蓝图实现 Workflow 时 | 0.9，试行；阶段 C 已完成但 10086 文档仍未批准；阶段 D 已完成代码和设计—代码核对，状态为 `IMPLEMENTED`；不开发自动检查工具 |
+
+工作流蓝图规范当前是条件性试行入口，不会仅因文件位于 `development-standards/` 就自动要求为
+所有已有 Workflow 补文档。具体服务进入试点仍需开发者明确指令。
 
 ## 规范用语
 

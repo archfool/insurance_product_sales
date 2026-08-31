@@ -105,6 +105,7 @@ async def main():
             "is_plan_mode": True,
             # Uncomment to use a specific model
             "model_name": "deepseek-v4-flash",
+            # "model_name": "deepseek-v4-pro",
         }
     }
 

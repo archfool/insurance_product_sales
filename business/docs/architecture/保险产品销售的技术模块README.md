@@ -319,8 +319,8 @@ irreversible
 | `input_model` | Pydantic `BaseModel` 输入契约；同时生成 LLM Tool JSON Schema，并在服务端执行运行时校验与规范化 |
 | `output_model` | Pydantic `BaseModel` 正式输出契约；Handler 返回后、Candidate 提交前执行校验 |
 | `side_effect` | 副作用等级 |
-| `agent_timeout_seconds` | LLM 参数准备和全部 Tool 协议修正共享的总时限 |
-| `handler_timeout_seconds` | 参数通过校验以后，实际 Handler 独立使用的时限 |
+| `agent_timeout_seconds` | LLM 参数准备和全部 Tool 协议修正共享的总时限；默认 180 秒 |
+| `handler_timeout_seconds` | 参数通过校验以后，实际 Handler 独立使用的时限；默认 120 秒 |
 
 注意：`SkillDefinition` 不再保留没有执行器消费的 `allowed_tools` 和 `max_attempts`。Handler
 内部工具授权与技术重试都涉及副作用、幂等、退避、审计和恢复，不能只放一个“看起来已经

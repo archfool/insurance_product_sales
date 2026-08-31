@@ -86,10 +86,11 @@ class PipelineNode:
 
     ``target`` 可以是 ``SkillRef``、``SubworkflowCallDefinition`` 或
     ``DispatchDefinition``。
-    ``description``、``allow_skip``、``agent_mode`` 和 ``convergence`` 会被
+    ``description``、``allow_skip``、``allow_request_input``、``agent_mode`` 和
+    ``convergence`` 会被
     ``_workflow_step`` 原样编译为 ``WorkflowStep`` 的同名字段；它们分别声明节点
-    说明、显式跳过权限、当前 Skill 是否需要 LLM Agent，以及是否对当前 Node 的
-    Candidate 进行质量循环。
+    说明、显式跳过权限、WorkflowAgent 是否可以主动补问、当前 Skill 是否需要 LLM Agent，
+    以及是否对当前 Node 的 Candidate 进行质量循环。
 
     ``PipelineNode`` 只存在于 Pipeline DSL 的构建期：``_append_stage`` 先为它解析
     ``after`` 和串行关系，再由 ``_workflow_step`` 将它编译为一个 ``WorkflowStep``。
@@ -105,6 +106,10 @@ class PipelineNode:
     # 是否允许 REQUIRED Agent 通过唯一 Tool 显式返回 SKIP。Dispatch/Subworkflow 和
     # DISABLED Skill 都不支持该选项。
     allow_skip: bool = False
+    # 是否允许 REQUIRED Agent 在 Handler 前主动返回 REQUEST_INPUT。设为 False 时，
+    # WorkflowAgent 的 Tool Schema 只保留当前节点真正允许的其它动作；Handler 自己返回
+    # SkillNeedsInput 的确定性业务逻辑不受影响。
+    allow_request_input: bool = True
     # 只有普通 Skill 可以填写；None 会在编译 Skill 时明确归一为 REQUIRED。
     agent_mode: StepAgentMode | None = None
     # 可选 Node Convergence。Skill、Subworkflow 与 Dispatch 都可以使用；运行时只重做
@@ -123,9 +128,20 @@ class PipelineNode:
             raise WorkflowPipelineError(
                 "only skill pipeline nodes may declare agent_mode"
             )
+        if not self.allow_request_input and not isinstance(self.target, SkillRef):
+            raise WorkflowPipelineError(
+                "only skill pipeline nodes may restrict agent request_input"
+            )
         if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
             raise WorkflowPipelineError(
                 "direct pipeline nodes may not allow agent skip"
+            )
+        if (
+            self.agent_mode is StepAgentMode.DISABLED
+            and not self.allow_request_input
+        ):
+            raise WorkflowPipelineError(
+                "direct pipeline nodes may not configure agent request_input"
             )
 
 
@@ -258,6 +274,7 @@ def node(
     *,
     description: str = "",  # 当前节点任务说明；编译为 WorkflowStep.description，进入执行请求的 active_step 上下文，不进入 Tool schema。
     allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可设为 True；模型必须通过唯一 Tool 显式返回 SKIP。
+    allow_request_input: bool = True,  # 仅 REQUIRED 普通 Skill 使用；False 会从模型 Tool Schema 移除 request_input。
     agent_mode: StepAgentMode
     | None = None,  # 只适用于普通 Skill；None 编译为 Skill 的 REQUIRED，非 Skill 保持不适用。
     convergence: ConvergencePolicy
@@ -268,9 +285,11 @@ def node(
     该节点可传给 ``parallel`` 或 ``serial``；``step`` 和 ``fan_out`` 也会在内部用
     本函数创建同类对象。``description`` 会沿 ``PipelineNode`` → ``WorkflowStep``
     保留；执行时它帮助 LLM 理解当前节点的业务目的，并供 UI/审计展示，但当前节点的
-    唯一 Tool 仍由 ``target`` 固定。``allow_skip``、``agent_mode`` 和
-    ``convergence`` 必须由 Workflow 作者主动声明，不能从 ``description`` 的
-    自然语言推断。``_coerce_target`` 将字符串快捷写法标准化，随后
+    唯一 Tool 仍由 ``target`` 固定。``allow_skip``、``allow_request_input``、
+    ``agent_mode`` 和 ``convergence`` 必须由 Workflow 作者主动声明，不能从
+    ``description`` 的自然语言推断。缺少 ``allow_request_input`` 的机械边界时，纯审核
+    节点即使在说明中写了“不要提问”，模型仍能合法选择 request_input。
+    ``_coerce_target`` 将字符串快捷写法标准化，随后
     ``_append_stage`` 和 ``_workflow_step`` 分别负责接图和编译。
     """
 
@@ -279,6 +298,7 @@ def node(
         target=_coerce_target(target),
         description=description,
         allow_skip=allow_skip,
+        allow_request_input=allow_request_input,
         agent_mode=agent_mode,
         convergence=convergence,
     )
@@ -354,6 +374,7 @@ class WorkflowPipeline:
         after: str | Iterable[str] | None = None,  # 该步骤依赖的既有步骤或阶段名称。
         description: str = "",  # 当前步骤任务说明；编译为 WorkflowStep.description，执行时进入 active_step 上下文，不影响 Tool 绑定或 Skill 选择。
         allow_skip: bool = False,  # 仅 REQUIRED 普通 Skill 可开启；通过 Tool 显式返回 SKIP。
+        allow_request_input: bool = True,  # 仅 REQUIRED 普通 Skill 使用；False 会禁止 WorkflowAgent 在 Handler 前补问。
         agent_mode: StepAgentMode
         | None = None,  # 只适用于普通 Skill；None 会编译为 REQUIRED。
         convergence: ConvergencePolicy
@@ -365,10 +386,10 @@ class WorkflowPipeline:
         校验 ID 并编译步骤。``description`` 将进入该节点的 ``active_step`` 上下文，
         以帮助 LLM 构造当前固定 Tool 的参数或请求输入；它不会替代
         ``SkillDefinition.description``，也不会扩展 Tool scope。``allow_skip``、
-        ``agent_mode`` 与 ``convergence`` 都属于版本化 DAG 契约：前者授权
-        REQUIRED Agent 显式跳过，中间字段决定当前 Skill 是否调用 LLM，最后一个字段
-        固定当前 Node 的 Evaluator、预算和耗尽处理。``subworkflow`` 和 ``dispatch`` 是它的专用
-        快捷封装，``build`` 会收集这里加入的步骤。
+        ``allow_request_input``、``agent_mode`` 与 ``convergence`` 都属于 DAG 契约：
+        前两个字段分别授权 REQUIRED Agent 显式跳过或补问，中间字段决定当前 Skill 是否
+        调用 LLM，最后一个字段固定当前 Node 的 Evaluator、预算和耗尽处理。
+        ``subworkflow`` 和 ``dispatch`` 是它的专用快捷封装，``build`` 会收集这里加入的步骤。
         """
 
         return self._append_stage(
@@ -379,6 +400,7 @@ class WorkflowPipeline:
                     target,
                     description=description,
                     allow_skip=allow_skip,
+                    allow_request_input=allow_request_input,
                     agent_mode=agent_mode,
                     convergence=convergence,
                 ),
@@ -712,6 +734,7 @@ class WorkflowPipeline:
                 depends_on=depends_on,
                 description=pipeline_node.description,
                 allow_skip=pipeline_node.allow_skip,
+                allow_request_input=pipeline_node.allow_request_input,
                 agent_mode=pipeline_node.agent_mode or StepAgentMode.REQUIRED,
                 convergence=pipeline_node.convergence,
             )

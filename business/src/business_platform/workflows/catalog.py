@@ -20,6 +20,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
+from pydantic import BaseModel
+
 from business_platform.workflows.agent import (
     WorkflowAgent,
     WorkflowAgentRegistry,
@@ -56,6 +58,8 @@ from business_platform.workflows.registry import (
     SkillRegistry,
     SubworkflowInputMapper,
     SubworkflowInputMapperRegistry,
+    WorkflowModelContextProjector,
+    WorkflowModelContextProjectorRegistry,
 )
 from business_platform.workflows.repository import TaskFocusRepository, TaskRepository
 
@@ -86,6 +90,22 @@ class SkillBinding:
 
     definition: SkillDefinition
     handler: SkillHandler
+    # 这两个字段共同声明“模型看见什么”。``model_context_model`` 是可审计的封闭结果
+    # 合同，``model_context_projector`` 则从公共只读 source 确定性生成该结果。它们不会
+    # 改变 Handler 的完整输入；没有绑定的旧 Skill 暂时沿用原始模型输入，便于按业务
+    # Workflow 分批迁移。开始迁移的 Skill 必须同时提供两者，绝不允许只写 projector
+    # 却没有 Schema，或只有 Schema 却在运行时临时拼字典。
+    model_context_model: type[BaseModel] | None = None
+    model_context_projector: WorkflowModelContextProjector | None = None
+
+    def __post_init__(self) -> None:
+        has_model = self.model_context_model is not None
+        has_projector = self.model_context_projector is not None
+        if has_model != has_projector:
+            raise ValueError(
+                "skill model context projection requires both model and projector: "
+                f"{self.definition.key}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,16 +238,28 @@ class TaskRegistration:
             )
 
 
-def bind_skill(definition: SkillDefinition, handler: SkillHandler) -> SkillBinding:
+def bind_skill(
+    definition: SkillDefinition,
+    handler: SkillHandler,
+    *,
+    model_context_model: type[BaseModel] | None = None,
+    model_context_projector: WorkflowModelContextProjector | None = None,
+) -> SkillBinding:
     """创建一个可放入 ``task_registration`` 的局部 Skill 绑定。
 
     它只负责将携带 ``input_model`` 的版本化契约和 Python Handler 配成一对。LLM Tool
     JSON Schema 的生成、Pydantic 运行时校验与可信上下文注入均由后续
-    ``WorkflowAgent`` 和 ``WorkflowEngine`` 负责；这里不接受额外 Schema 参数，因此
-    不会产生与 ``SkillDefinition.input_model`` 冲突的第二份输入定义。
+    ``WorkflowAgent`` 和 ``WorkflowEngine`` 负责。可选 ``model_context_model`` 只描述
+    模型读取的 ``node_context``，不是 Tool 入参 Schema，也不能替代
+    ``SkillDefinition.input_model``；两份合同分工明确，不会形成两套可执行参数定义。
     """
 
-    return SkillBinding(definition=definition, handler=handler)
+    return SkillBinding(
+        definition=definition,
+        handler=handler,
+        model_context_model=model_context_model,
+        model_context_projector=model_context_projector,
+    )
 
 
 def bind_dispatch(name: str, rule: DispatchRule) -> DispatchBinding:
@@ -380,8 +412,16 @@ class WorkflowCatalog:
         evaluator_registries = EvaluatorRegistryCollection()
         for registration in self._registrations:
             skills = SkillRegistry()
+            model_context_projectors = WorkflowModelContextProjectorRegistry()
             for binding in registration.skills:
                 skills.register(binding.definition, binding.handler)
+                if binding.model_context_model is not None:
+                    assert binding.model_context_projector is not None
+                    model_context_projectors.register(
+                        binding.definition,
+                        model_context_model=binding.model_context_model,
+                        projector=binding.model_context_projector,
+                    )
             dispatches = DispatchRuleRegistry()
             for binding in registration.dispatches:
                 dispatches.register(binding.name, binding.rule)
@@ -393,6 +433,7 @@ class WorkflowCatalog:
                 skills=skills,
                 dispatches=dispatches,
                 subworkflow_mappers=subworkflow_mappers,
+                model_context_projectors=model_context_projectors,
             )
             agents.register(
                 WorkflowAgent(
@@ -508,6 +549,21 @@ class WorkflowCatalog:
                             ),
                         )
                     )
+                    if binding.model_context_model is not None:
+                        # projector 的结果会直接成为模型可见 ``node_context``，所以必须
+                        # 与 Tool 入参/返回一样在启动期拒绝 Any、开放对象和裸 dict。
+                        # 完整 Task 快照仍用于 Handler 和审计，不受这项检查影响。
+                        invalid_model_contract_schemas.extend(
+                            _audit_model_visible_schema(
+                                binding.model_context_model.model_json_schema(),
+                                contract=(
+                                    f"{definition.workflow_namespace}:"
+                                    f"{definition.name}@{definition.version} -> "
+                                    f"{binding.definition.name}@"
+                                    f"{binding.definition.version} model context"
+                                ),
+                            )
+                        )
                     if binding.definition.output_model is not None:
                         invalid_model_contract_schemas.extend(
                             _audit_model_visible_schema(

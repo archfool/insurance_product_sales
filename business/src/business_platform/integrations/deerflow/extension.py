@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from business_platform.integrations.deerflow.configuration import (
+    load_business_platform_config,
+)
 from business_platform.integrations.deerflow.router import router
 from business_platform.integrations.deerflow.runtime import (
     initialize_insurance_service,
@@ -85,6 +88,9 @@ class BusinessGatewayExtension:
         schema 已就绪，避免任一服务在表尚未创建时处理请求。
         """
 
+        # 业务配置在任何数据库迁移和服务句柄安装之前一次性完成校验。配置错误属于
+        # 启动问题，不应让 Gateway 先改数据库，再在 M2 第一次发请求时才暴露。
+        business_config = load_business_platform_config()
         if session_factory is not None:
             # 延迟导入使未启用 DeerFlow/Gateway 集成的调用路径仍可只使用可移植的
             # 领域包，而无需加载持久化启动逻辑。
@@ -93,7 +99,10 @@ class BusinessGatewayExtension:
             )
 
             await bootstrap_business_schema(self._engine_for(session_factory))
-        insurance_service = initialize_insurance_service(session_factory)
+        insurance_service = initialize_insurance_service(
+            session_factory,
+            business_config=business_config,
+        )
         try:
             # `initialize_insurance_service()` 已经按本次 Gateway 模式创建并安装一份
             # `WorkflowPersistenceBundle`。教学服务必须复用它，不能再次根据同一个

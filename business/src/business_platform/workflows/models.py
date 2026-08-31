@@ -832,7 +832,8 @@ class StepAgentAction(StrEnum):
     此枚举跳转到任意步骤。它只负责判断当前步骤的业务信息是否充分：信息充分时准备
     参数并执行当前唯一允许的 Skill；信息不足时生成 ``InputRequest`` 并停止本轮；
     只有定义明确设置 ``WorkflowStep.allow_skip=True`` 时，模型才能通过当前唯一 Tool
-    显式提交 ``SKIP``。若没有该受限枚举，LLM 的自由文本会直接影响状态机分支，
+    显式提交 ``SKIP``；只有 ``WorkflowStep.allow_request_input=True`` 时，模型才能
+    提交 ``REQUEST_INPUT``。若没有这些受控权限，LLM 的自由文本会直接影响状态机分支，
     既不可审计，也无法在恢复任务时稳定重放。
     """
 
@@ -1146,11 +1147,11 @@ class SkillDefinition(BaseModel):
     # 适用于 `StepAgentMode.REQUIRED`；直接节点不调用模型，也不会虚耗这段时间。它必须
     # 与 `handler_timeout_seconds` 分开，否则慢模型会提前吃掉 Handler 的执行时限，
     # Handler 尚未开始时又会被误报成 Skill 执行超时。
-    agent_timeout_seconds: float = Field(default=60.0, gt=0)
+    agent_timeout_seconds: float = Field(default=180.0, gt=0)
     # 参数准备完成后，服务端校验和实际 Python Handler 阶段可使用的独立预算。
     # `StepAgentMode.DISABLED` 只使用这个字段。同步 Handler 即使在线程池中被 asyncio
     # 超时取消也可能继续运行，因此外部 I/O 仍应声明更短的自身时限并保持幂等。
-    handler_timeout_seconds: float = Field(default=60.0, gt=0)
+    handler_timeout_seconds: float = Field(default=120.0, gt=0)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -2020,6 +2021,12 @@ class WorkflowStep(BaseModel):
     # 是否允许 REQUIRED Agent 通过当前唯一 Tool 显式返回 SKIP。默认 False 让每个
     # 步骤保持必需；零 Tool Call 不再承担业务语义，只会被视为模型协议错误。
     allow_skip: bool = False
+    # 是否允许 REQUIRED Agent 在调用 Handler 前主动返回 REQUEST_INPUT。默认 True 保留
+    # 普通资料收集节点的能力；纯审核、计算或装配节点应显式设为 False，使 Tool Schema
+    # 从源头移除补问分支。如果没有这个 Step 级权限，模型可能因为看到非关键空字段而在
+    # 错误节点扩大资料收集范围，随后生成多个无法由领域 Service 安全续接的 Interaction。
+    # 该字段只约束 WorkflowAgent 的决定，不禁止 Handler 确定性返回 SkillNeedsInput。
+    allow_request_input: bool = True
     # 控制普通 Skill 是否在 Handler 前经过 WorkflowAgent。DISABLED 节点没有
     # StepAgentDecision，也不会创建 Agent 消息，但仍保留完整工作流执行边界。
     agent_mode: StepAgentMode | None
@@ -2055,12 +2062,28 @@ class WorkflowStep(BaseModel):
             # SKIP 只属于普通 Skill 的显式 Agent 决定。Dispatch 和 Subworkflow 决定
             # DAG 分支或 child 生命周期，若允许它们消失，会让拓扑语义不可预测。
             raise ValueError("only skill workflow steps may allow skip")
+        if not self.allow_request_input and self.kind is not WorkflowStepKind.SKILL:
+            # Dispatch 和 Subworkflow 分别有自己的选择、handoff 和 REQUEST_INPUT 合同；
+            # 复用普通 Skill 的开关会让定义作者误以为这里已经限制了其它协议分支。
+            raise ValueError(
+                "only skill workflow steps may restrict agent request_input"
+            )
         if self.kind is not WorkflowStepKind.SKILL and self.agent_mode is not None:
             raise ValueError("only skill workflow steps may declare agent_mode")
         if self.agent_mode is StepAgentMode.DISABLED and self.allow_skip:
             # DISABLED 节点没有 StepAgentDecision，不能伪造一个 SKIP 决定。确定性的
             # 条件分支应由 Dispatch 或独立节点表达，而不是复用 LLM 专属的 allow_skip。
             raise ValueError("direct workflow steps may not allow agent skip")
+        if (
+            self.agent_mode is StepAgentMode.DISABLED
+            and not self.allow_request_input
+        ):
+            # DISABLED 节点根本不会创建 StepAgentDecision；允许它配置该开关只会制造一个
+            # 看似生效、实际无人读取的字段。Handler 是否返回 SkillNeedsInput 仍由自身逻辑
+            # 决定，不属于 allow_request_input 的控制范围。
+            raise ValueError(
+                "direct workflow steps may not configure agent request_input"
+            )
         return self
 
 
@@ -2807,6 +2830,53 @@ class SkillExecutionContext(BaseModel):
     # 字段深拷贝，会沿 ``async_sessionmaker`` 进入 DBAPI module 并触发 pickle 错误。
     # 缺省为 ``None`` 表示宿主没有为本次执行提供外部 effect 能力。
     effect_ledger: Any | None = Field(default=None, exclude=True, repr=False)
+
+
+class WorkflowModelContextProjectionSource(BaseModel):
+    """节点模型输入投影器可以读取的、没有执行能力的权威快照。
+
+    ``WorkflowModelContextProjectionSource`` 只服务于 REQUIRED Skill 的模型输入整理。
+    ``WorkflowAgent`` 会从完整 ``SkillExecutionContext`` 中复制出这里列出的数据，再交给
+    当前 Skill 绑定的确定性 projector。projector 可以选择字段、建立短引用和生成汇总，
+    但拿不到 ``effect_ledger``、Handler、Repository、模型客户端或其它可执行对象。
+
+    这层公共合同很重要：如果领域 projector 直接接收 ``SkillExecutionContext``，它就能
+    无意中依赖租约、执行能力或模型准备结果，模型输入整理会和运行时控制混在一起；如果
+    没有 projector，完整 ``input_data``、``dependency_outputs`` 和上一轮 Candidate 又会在
+    每个节点重复进入 Prompt。投影结果只改变模型看见什么，Handler 后续仍接收原始完整
+    ``SkillExecutionContext``，权威 Task 快照和审计数据不会被删减。
+
+    ``frozen=True`` 禁止替换字段，内部字典也由 ``WorkflowAgent`` 深拷贝后创建。Python
+    无法递归冻结任意业务对象，因此 projector 仍必须把它当作只读数据；返回值必须是该
+    Skill 声明的封闭 Pydantic Model。projector 一旦失败，运行时会在调用模型前停止，
+    不能回退发送完整输入，否则最需要控制 Prompt 的故障路径反而会泄漏大上下文。
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        arbitrary_types_allowed=True,
+    )
+
+    # 以下身份字段只用于选择正确的业务投影逻辑和生成稳定证据，不允许 projector 改写
+    # Task，也不会作为可执行的 owner/lease 凭据使用。
+    workflow_namespace: str = Field(min_length=1)
+    task_name: str = Field(min_length=1)
+    definition_version: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    root_task_id: str | None = None
+    step: WorkflowStep
+    # ``input_data``、``dependency_outputs`` 与 ``current_step_output`` 都来自本次调度的
+    # 深拷贝。它们是 projector 的权威来源，但不是最终模型可见结构。
+    input_data: dict[str, Any]
+    dependency_outputs: dict[str, dict[str, Any]]
+    dependency_statuses: dict[str, StepStatus]
+    current_step_output: dict[str, Any] = Field(default_factory=dict)
+    iteration_feedback: IterationFeedback | None = None
+    iteration_number: int = Field(default=1, ge=1)
+    # 只有 ``WorkflowAgentDefinition.include_memory_context=True`` 时才会提供记忆；关闭时
+    # 即使 Handler 能读取根任务记忆，projector 也只能看到 None，避免绕过模型可见性开关。
+    memory_context: TaskMemoryContext | None = None
 
 
 class DispatchRuleContext(BaseModel):

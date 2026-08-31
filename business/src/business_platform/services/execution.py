@@ -65,7 +65,12 @@ class _BoundedCapabilityExecutor(ServiceCapabilityExecutor):
         handler: CapabilityHandler,
         context: ServiceCapabilityContext,
     ) -> ServiceCapabilityExecutionResult:
-        """在独立时间预算中调用同步或异步能力实现。"""
+        """按 Capability 自己的总时限调用同步或异步能力实现。
+
+        ``execution_timeout_seconds=None`` 表示这一层不启动倒计时。具体 Workflow Node
+        仍然受自己的 Agent、Handler 和外部 I/O 时限约束，不能把这里的“无限”理解成
+        整条调用链所有超时都被关闭。
+        """
 
         async def invoke() -> ServiceCapabilityExecutionResult:
             if inspect.iscoroutinefunction(handler):
@@ -82,13 +87,22 @@ class _BoundedCapabilityExecutor(ServiceCapabilityExecutor):
                 )
             return result
 
+        timeout_seconds = context.definition.execution_timeout_seconds
+        execution_timeout = asyncio.timeout(timeout_seconds)
         try:
-            async with asyncio.timeout(context.definition.execution_timeout_seconds):
+            async with execution_timeout:
                 return await invoke()
         except TimeoutError as exc:
+            # Handler 自己也可能抛出 TimeoutError，例如外部 API 的读取时限到期。只有
+            # 本执行器创建的倒计时确实到期时，才能改写成 Capability 总时限错误；否则
+            # 必须保留原异常，让上层按真实失败来源记录和处理。
+            if not execution_timeout.expired():
+                raise
+            # ``asyncio.timeout(None)`` 不会到期，因此这里一定是显式有限时限。
+            assert timeout_seconds is not None
             raise ServiceCapabilityExecutionError(
                 f"service capability execution timed out after "
-                f"{context.definition.execution_timeout_seconds:g} seconds"
+                f"{timeout_seconds:g} seconds"
             ) from exc
 
     @staticmethod

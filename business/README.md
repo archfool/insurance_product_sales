@@ -66,6 +66,9 @@ Tool 已携带完整 input Schema，因此 request payload 不再复制 Schema�
 在一个 `WorkflowStep` 或整个 `TaskDefinition`；Rule、AI、Human、External 和 Composite
 Evaluator 共用 ACCEPT/ITERATE/NEEDS_HUMAN/FAIL 协议。Human Review 使用当前
 `candidate_revision` 防止旧回答误投，Confirmation 固定在 Candidate 接受后执行。
+非 Human 主 Evaluator 必须显式配置可解析的 Human `escalation_evaluator`，即使当前规则
+通常会直接接受 Candidate；这样动态 `NEEDS_HUMAN` 和 Evaluator 异常不会在运行中才发现
+缺少人工入口。
 整个 Workflow 循环由 Supervisor 为每轮创建独立 `WORKFLOW_RUN`，根预算统一限制嵌套
 Loop 的总 iteration 和可选模型用量。`pass_feedback_to_producer` 默认让下一轮
 Handler/Agent 收到未接受原因和修改意见；关闭时反馈仍完整持久化，只是不投影给下一轮
@@ -128,6 +131,13 @@ DeerFlow 业务 Adapter 不再生成额外等待 `AIMessage`，也不再用 `Com
 下一轮只读取紧邻上一用户轮次、属于同一服务的 Artifact，再由服务端实时复核 Interaction
 仍为 `PENDING`。同一 Lead Run 的持久化 `ServiceRequestReceipt` 会重放第一次稳定结果，
 避免 Lead 偶尔重复 Tool Call 时再次创建任务、回答 Interaction 或写入外部状态。
+
+`ServiceRequestReceipt` 与 `ServiceInvocation` 使用两份独立租约：前者保护一次 Lead 请求的
+处理权，后者保护一个服务实例的串行执行权。`VerticalServiceRuntime` 分别通过
+`request_receipt_lease_seconds` 和 `invocation_lease_seconds` 配置，当前默认都为 180 秒，
+并按各自时长的三分之一（默认 60 秒）定期续租。续租只延长仍未过期、token 仍匹配的租约，
+不增加业务 revision，也不刷新业务 `updated_at`；任一次续租无法确认时，当前执行停止提交
+成功结果，并按已有 Attempt/Workflow 现场保守对账，不能自动重放 Handler 或外部操作。
 
 每个 Capability Tool Call 另有短期 `ServiceCapabilityAttempt`，记录输入校验、目标判断、
 Handler、Workflow 提交和结果校验阶段。长期 `ServiceCapabilityRun` 不再因一次模型参数错误

@@ -18,7 +18,9 @@ import hashlib
 import inspect
 import json
 import logging
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +32,8 @@ from business_platform.services.catalog import (
     ServiceCapabilityBinding,
     ServiceCapabilityConfirmationContext,
     ServiceCapabilityContext,
+    ServiceCapabilityModelInputContext,
+    ServiceCapabilityModelInputConversion,
     ServiceCapabilitySubjectContext,
     ServiceCapabilityTargetContext,
     ServiceCatalog,
@@ -61,6 +65,7 @@ from business_platform.services.models import (
     ServiceCapabilityRun,
     ServiceCapabilityTarget,
     ServiceCapabilityToolCall,
+    ServiceConfirmationInteractionResponse,
     ServiceCoordinationAction,
     ServiceCoordinationPlan,
     ServiceCoordinationRecord,
@@ -75,7 +80,6 @@ from business_platform.services.models import (
     ServiceFieldRepairAction,
     ServiceFocus,
     ServiceIncompleteResponse,
-    ServiceConfirmationInteractionResponse,
     ServiceInputInteractionResponse,
     ServiceInteraction,
     ServiceInteractionContinuation,
@@ -83,19 +87,19 @@ from business_platform.services.models import (
     ServiceInteractionOption,
     ServiceInteractionRequiredResponse,
     ServiceInteractionResponse,
-    ServiceSelectionInteractionResponse,
     ServiceInteractionStatus,
     ServiceInvocation,
     ServiceInvocationStatus,
     ServiceNoActionResponse,
+    ServiceRepairKind,
     ServiceRequest,
     ServiceRequestReceipt,
     ServiceRequestReceiptClaimStatus,
-    ServiceRepairKind,
     ServiceResponse,
     ServiceRoutingDecision,
     ServiceRoutingRuleAction,
     ServiceRoutingSource,
+    ServiceSelectionInteractionResponse,
     ServiceSideEffectState,
     TargetInputDecision,
     TargetNoActionDecision,
@@ -156,6 +160,204 @@ class CapabilityConfirmationStateError(ServiceStateError):
         self.diagnostic = diagnostic
 
 
+class ServiceLeaseLostError(ServiceStateError):
+    """定期续租无法证明当前执行仍然持有 Request Receipt 或 Invocation。
+
+    这个异常不是普通 Repository 超时，也不是模型参数错误。它表示运行时已经失去继续提交
+    当前结果所需的执行归属证明。调用方必须采用保守处理：Handler 前停止执行；Handler
+    开始后保留 Attempt 和真实 Workflow 现场进行对账，不能自动重放业务操作。
+    """
+
+    def __init__(
+        self,
+        *,
+        reason_code: str,
+        public_message: str,
+        diagnostic: dict[str, Any],
+    ) -> None:
+        super().__init__(public_message)
+        self.reason_code = reason_code
+        self.public_message = public_message
+        self.diagnostic = diagnostic
+
+
+class _ServiceLeaseHeartbeat:
+    """在一个服务执行过程存活期间定期延长一份持久化租约。
+
+    ``renew`` 只负责一次原子续租，返回 ``False`` 表示 token、状态或未过期条件已经不再
+    匹配。本类负责定时、完整失败日志和失租信号。没有这个统一边界，Request Receipt 与
+    Invocation 很容易各写一套稍有差异的循环：一套可能在过期后复活旧 token，另一套可能
+    吞掉数据库异常后继续提交成功结果。
+
+    心跳不会直接修改业务对象，也不会自动重试 Repository。一次续租无法确认就采用
+    fail-closed 语义；初始租约仍保留约三分之二的缓冲时间，供当前协程停止并执行保守对账。
+    """
+
+    def __init__(
+        self,
+        *,
+        lease_kind: str,
+        lease_seconds: float,
+        interval_seconds: float,
+        failure_event: str,
+        reason_code: str,
+        public_message: str,
+        renew: Callable[[datetime, datetime], Awaitable[bool]],
+        diagnostic: dict[str, Any],
+    ) -> None:
+        self._lease_kind = lease_kind
+        self._lease_seconds = lease_seconds
+        self._interval_seconds = interval_seconds
+        self._failure_event = failure_event
+        self._reason_code = reason_code
+        self._public_message = public_message
+        self._renew = renew
+        self._diagnostic = diagnostic
+        self._stop = asyncio.Event()
+        self._lost = asyncio.Event()
+        self._failure: Exception | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._confirmed_stopped = False
+
+    def start(self) -> None:
+        """启动唯一心跳任务；同一个 Guard 不能重复启动。"""
+
+        if self._task is not None:
+            raise RuntimeError("service lease heartbeat has already started")
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(),
+                    timeout=self._interval_seconds,
+                )
+                return
+            except TimeoutError:
+                pass
+
+            if not await self._renew_once():
+                return
+
+    async def _renew_once(self) -> bool:
+        """执行一次续租，并把所有无法确认的结果统一转换成失租信号。"""
+
+        heartbeat_at = utc_now()
+        requested_expiry = heartbeat_at + timedelta(seconds=self._lease_seconds)
+        try:
+            renewed = await self._renew(heartbeat_at, requested_expiry)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 任一 Repository 失败都必须统一触发失租
+            failure = exc
+        else:
+            if renewed:
+                return True
+            failure = ServiceConflictError(
+                f"{self._lease_kind} lease no longer belongs to this executor"
+            )
+
+        self._failure = failure
+        logger.error(
+            json_log(
+                self._failure_event,
+                reason_code=self._reason_code,
+                lease_kind=self._lease_kind,
+                lease_seconds=self._lease_seconds,
+                heartbeat_interval_seconds=self._interval_seconds,
+                heartbeat_at=heartbeat_at,
+                requested_lease_expires_at=requested_expiry,
+                diagnostic=self._diagnostic,
+                exception=exception_diagnostic(failure),
+            )
+        )
+        self._lost.set()
+        return False
+
+    def raise_if_lost(self) -> None:
+        """在执行和提交边界拒绝继续使用已经无法确认的租约。"""
+
+        if not self._lost.is_set():
+            return
+        error = ServiceLeaseLostError(
+            reason_code=self._reason_code,
+            public_message=self._public_message,
+            diagnostic={
+                **self._diagnostic,
+                "lease_kind": self._lease_kind,
+                "lease_seconds": self._lease_seconds,
+                "heartbeat_interval_seconds": self._interval_seconds,
+            },
+        )
+        if self._failure is not None:
+            raise error from self._failure
+        raise error
+
+    async def wait_for_operation(self, operation: Awaitable[Any]) -> Any:
+        """同时等待业务执行和失租信号；失租优先，晚到业务结果必须丢弃。"""
+
+        operation_task = asyncio.ensure_future(operation)
+        if self._lost.is_set():
+            # 调用方传入的通常是刚创建、尚未开始执行的协程。如果在它进入等待器前心跳已经
+            # 失租，必须先把 Task 取消并收干净，再抛出失租异常；直接在 ensure_future()
+            # 之前抛错会留下“coroutine was never awaited”，也可能让自定义 Awaitable 悬挂。
+            operation_task.cancel()
+            with suppress(Exception, asyncio.CancelledError):
+                await operation_task
+            self.raise_if_lost()
+        lost_task = asyncio.create_task(self._lost.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (operation_task, lost_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            # 两个任务可能在同一个事件循环批次中同时完成。只要失租信号已经出现，就采用
+            # 保守结论，不能因为业务结果也恰好返回而把它当作仍受租约保护的成功结果。
+            if lost_task in done or self._lost.is_set():
+                if not operation_task.done():
+                    operation_task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await operation_task
+                self.raise_if_lost()
+            return await operation_task
+        finally:
+            if not operation_task.done():
+                operation_task.cancel()
+            if not lost_task.done():
+                lost_task.cancel()
+            with suppress(Exception, asyncio.CancelledError):
+                await operation_task
+            with suppress(asyncio.CancelledError):
+                await lost_task
+
+    async def stop(self) -> None:
+        """停止心跳并等待正在进行的续租结束，避免它越过最终提交或释放边界。"""
+
+        self._stop.set()
+        if self._task is not None:
+            with suppress(asyncio.CancelledError):
+                await self._task
+
+    async def confirm_and_stop(self) -> None:
+        """停止后台循环，并用最后一次原子续租确认终态提交仍拥有充足租约。
+
+        业务操作可能恰好在下一次定时心跳之前结束，也可能因为事件循环曾被阻塞而靠近初始
+        到期时间。仅停止心跳无法证明后面的 Receipt finalize 或 Attempt 终态提交仍处于
+        租约内。本方法先等待后台循环结束，再主动续租一次；成功后调用方拥有一个完整的新
+        租约窗口，可以安全完成紧接着的短事务。
+        """
+
+        if self._confirmed_stopped:
+            self.raise_if_lost()
+            return
+        await self.stop()
+        self.raise_if_lost()
+        await self._renew_once()
+        self.raise_if_lost()
+        self._confirmed_stopped = True
+
+
 def _validated_copy(value: Any, **updates: Any) -> Any:
     """通过完整 Pydantic 校验创建更新快照，避免 ``model_copy`` 跳过 Validator。"""
 
@@ -175,11 +377,70 @@ def _stable_fingerprint(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _callable_identity(value: Callable[..., Any] | None) -> str | None:
+    """返回日志使用的稳定 Python 可调用对象名称，不序列化闭包或实例状态。"""
+
+    if value is None:
+        return None
+    module = getattr(value, "__module__", None)
+    qualname = getattr(value, "__qualname__", None)
+    if isinstance(module, str) and isinstance(qualname, str):
+        return f"{module}.{qualname}"
+    return type(value).__qualname__
+
+
+def _actual_validation_location(
+    rejected_arguments: dict[str, Any],
+    raw_location: tuple[Any, ...],
+    *,
+    error_type: str | None = None,
+) -> tuple[str | int, ...]:
+    """删除 Pydantic 判别联合标签，只保留真实 JSON 字段位置。
+
+    Pydantic 的 ``loc`` 可能包含 ``respond``、``input`` 等用于说明联合分支的虚拟标签，
+    这些名称并不真实存在于模型或权威 JSON 中。路径映射、修正提示和停滞指纹都必须使用
+    实际数据位置，否则转换层会把一个不存在的标签当成业务字段。
+    """
+
+    current: Any = rejected_arguments
+    result: list[str | int] = []
+    for index, raw_part in enumerate(raw_location):
+        part = raw_part if isinstance(raw_part, (str, int)) else str(raw_part)
+        is_last = index == len(raw_location) - 1
+        if isinstance(current, dict) and isinstance(part, str):
+            if part in current:
+                result.append(part)
+                current = current[part]
+            elif is_last and error_type == "missing":
+                # 缺失字段自然不在输入对象里，只有这一类错误可以把末段当成真实字段。
+                # Model Validator 和判别联合产生的函数名、分支名也可能位于 ``loc`` 末尾，
+                # 若一律保留，会向模型返回一个 Schema 中根本不存在的伪路径。
+                result.append(part)
+            # 非末段且不在数据里的片段通常是联合标签。
+            continue
+        if (
+            isinstance(current, list)
+            and isinstance(part, int)
+            and 0 <= part < len(current)
+        ):
+            result.append(part)
+            current = current[part]
+            continue
+        if is_last and error_type == "missing":
+            result.append(part)
+    return tuple(result)
+
+
 def _normalized_validation_fields(
     error: ValidationError,
     *,
     input_schema: dict[str, Any],
     rejected_arguments: dict[str, Any],
+    validation_arguments: dict[str, Any] | None = None,
+    location_mapper: Callable[
+        [tuple[str | int, ...]], tuple[str | int, ...] | None
+    ]
+    | None = None,
 ) -> tuple[ServiceFieldError, ...]:
     """把 Pydantic 错误转换成便于程序消费的稳定字段说明。
 
@@ -356,45 +617,32 @@ def _normalized_validation_fields(
         "请按照当前 Tool Schema 核对字段类型、嵌套结构和业务约束后重新生成。",
     )
 
-    def actual_data_location(raw_location: tuple[Any, ...]) -> tuple[str | int, ...]:
-        """删除 Pydantic 判别联合插入的模型分支标签，只保留真实 JSON 字段。"""
-
-        current: Any = rejected_arguments
-        result: list[str | int] = []
-        for index, raw_part in enumerate(raw_location):
-            part = raw_part if isinstance(raw_part, (str, int)) else str(raw_part)
-            is_last = index == len(raw_location) - 1
-            if isinstance(current, dict) and isinstance(part, str):
-                if part in current:
-                    result.append(part)
-                    current = current[part]
-                elif is_last:
-                    # 缺失字段或额外字段都可能不在当前映射里；末段仍是真实目标字段。
-                    result.append(part)
-                # 非末段且不在数据里的片段通常是 ``respond``、``input`` 等联合标签。
-                continue
-            if (
-                isinstance(current, list)
-                and isinstance(part, int)
-                and 0 <= part < len(current)
-            ):
-                result.append(part)
-                current = current[part]
-                continue
-            if is_last:
-                result.append(part)
-        return tuple(result)
-
     expected_shape = capability_expected_shape(input_schema)
+    validation_source = (
+        validation_arguments
+        if validation_arguments is not None
+        else rejected_arguments
+    )
 
     fields: list[ServiceFieldError] = []
     seen: set[tuple[str, str, str]] = set()
     for item in error.errors(include_url=False, include_input=False)[:100]:
         raw_location = tuple(item.get("loc", ()))
-        location_parts = actual_data_location(raw_location)
+        pydantic_type = str(item.get("type") or "validation_error")
+        location_parts = _actual_validation_location(
+            validation_source,
+            raw_location,
+            error_type=pydantic_type,
+        )
+        if location_mapper is not None:
+            mapped_location = location_mapper(location_parts)
+            if mapped_location is None:
+                # 调用方应在进入可修正分支前确认每条权威错误都有模型路径。这里继续跳过
+                # 无法映射项，防止把内部深层路径错误展示成模型可以修改的字段。
+                continue
+            location_parts = mapped_location
         absolute_parts = (CAPABILITY_INPUT_FIELD, *location_parts)
         path = json_path(absolute_parts)
-        pydantic_type = str(item.get("type") or "validation_error")
         code, action, message, base_suggestion = guidance_by_type.get(
             pydantic_type,
             default_guidance,
@@ -470,14 +718,25 @@ class VerticalServiceRuntime:
         repository: ServiceRepository,
         model_factory: ServiceModelFactory,
         executors: ServiceCapabilityExecutorRegistry | None = None,
+        request_receipt_lease_seconds: float = 180.0,
         invocation_lease_seconds: float = 180.0,
     ) -> None:
+        if request_receipt_lease_seconds <= 0 or request_receipt_lease_seconds > 1_800:
+            raise ValueError("request_receipt_lease_seconds must be between 0 and 1800")
         if invocation_lease_seconds <= 0 or invocation_lease_seconds > 1_800:
             raise ValueError("invocation_lease_seconds must be between 0 and 1800")
         self._catalog = catalog
         self._repository = repository
         self._executors = executors or ServiceCapabilityExecutorRegistry()
-        self._lease_seconds = invocation_lease_seconds
+        # Request Receipt 与 Invocation 保护的是两种不同范围，不能继续共用一个模糊值。
+        # 心跳周期固定取各自租约时长的三分之一：默认 180 秒租约每 60 秒续租一次；一次
+        # 续租无法确认后通常仍有约 120 秒缓冲，让当前执行停止并进入保守对账。
+        self._request_receipt_lease_seconds = request_receipt_lease_seconds
+        self._request_receipt_heartbeat_interval_seconds = (
+            request_receipt_lease_seconds / 3
+        )
+        self._invocation_lease_seconds = invocation_lease_seconds
+        self._invocation_heartbeat_interval_seconds = invocation_lease_seconds / 3
         self._agents = {
             registration.definition.service_id: ServiceAgent(
                 definition=registration.definition,
@@ -494,6 +753,88 @@ class VerticalServiceRuntime:
         """返回运行时使用的 Repository，供只读管理接口查询服务状态。"""
 
         return self._repository
+
+    def _request_receipt_heartbeat(
+        self,
+        receipt: ServiceRequestReceipt,
+    ) -> _ServiceLeaseHeartbeat:
+        """为当前 Lead 请求 claim 建立只绑定其 ``claim_token`` 的定期续租器。"""
+
+        async def renew(
+            heartbeat_at: datetime,
+            requested_expiry: datetime,
+        ) -> bool:
+            return await self._repository.renew_request_receipt_lease(
+                receipt.id,
+                owner_id=receipt.owner_id,
+                scope_id=receipt.scope_id,
+                service_id=receipt.service_id,
+                lead_turn_key=receipt.lead_turn_key,
+                claim_token=receipt.claim_token,
+                lease_expires_at=requested_expiry,
+                now=heartbeat_at,
+            )
+
+        return _ServiceLeaseHeartbeat(
+            lease_kind="request_receipt",
+            lease_seconds=self._request_receipt_lease_seconds,
+            interval_seconds=self._request_receipt_heartbeat_interval_seconds,
+            failure_event="service_request_receipt_lease_renewal_failed",
+            reason_code="request_receipt_lease_lost",
+            public_message=(
+                "服务请求处理权已经无法确认；系统已停止提交本次成功结果，也不会自动重放。"
+            ),
+            renew=renew,
+            diagnostic={
+                "receipt_id": receipt.id,
+                "request_id": receipt.request_id,
+                "owner_id": receipt.owner_id,
+                "scope_id": receipt.scope_id,
+                "service_id": receipt.service_id,
+                "lead_turn_key": receipt.lead_turn_key,
+                "claim_token": receipt.claim_token,
+            },
+        )
+
+    def _invocation_heartbeat(
+        self,
+        *,
+        invocation: ServiceInvocation,
+        execution_token: str,
+    ) -> _ServiceLeaseHeartbeat:
+        """为一个串行 Capability 建立只绑定当前 ``execution_token`` 的定期续租器。"""
+
+        async def renew(
+            heartbeat_at: datetime,
+            requested_expiry: datetime,
+        ) -> bool:
+            return await self._repository.renew_invocation_lease(
+                invocation.id,
+                owner_id=invocation.owner_id,
+                execution_token=execution_token,
+                lease_expires_at=requested_expiry,
+                now=heartbeat_at,
+            )
+
+        return _ServiceLeaseHeartbeat(
+            lease_kind="invocation",
+            lease_seconds=self._invocation_lease_seconds,
+            interval_seconds=self._invocation_heartbeat_interval_seconds,
+            failure_event="service_invocation_lease_renewal_failed",
+            reason_code="invocation_lease_lost",
+            public_message=(
+                "服务实例执行权已经无法确认；系统已停止提交本次成功结果，也不会自动重放。"
+            ),
+            renew=renew,
+            diagnostic={
+                "invocation_id": invocation.id,
+                "owner_id": invocation.owner_id,
+                "scope_id": invocation.scope_id,
+                "service_id": invocation.service_id,
+                "subject_id": invocation.subject_id,
+                "execution_token": execution_token,
+            },
+        )
 
     def definition(self, service_id: str) -> VerticalServiceDefinition:
         """返回当前活动服务定义。"""
@@ -732,7 +1073,8 @@ class VerticalServiceRuntime:
                 lead_turn_key=request.lead_turn_key,
                 request_fingerprint=request_fingerprint,
                 claim_token=str(uuid4()),
-                lease_expires_at=now + timedelta(seconds=self._lease_seconds),
+                lease_expires_at=now
+                + timedelta(seconds=self._request_receipt_lease_seconds),
             )
         )
 
@@ -823,7 +1165,8 @@ class VerticalServiceRuntime:
             takeover = _validated_copy(
                 receipt,
                 claim_token=str(uuid4()),
-                lease_expires_at=now + timedelta(seconds=self._lease_seconds),
+                lease_expires_at=now
+                + timedelta(seconds=self._request_receipt_lease_seconds),
                 revision=receipt.revision + 1,
                 updated_at=now,
             )
@@ -875,8 +1218,15 @@ class VerticalServiceRuntime:
             # 使后续 Attempt 与这一份防重记录仍可精确对账。
             request = _validated_copy(request, request_id=receipt.request_id)
 
+        receipt_heartbeat = self._request_receipt_heartbeat(receipt)
+        receipt_heartbeat.start()
         try:
-            response = await self._handle_once(request)
+            response = await receipt_heartbeat.wait_for_operation(
+                self._handle_once(request)
+            )
+            # `_handle_once()` 与一次续租可能同时结束。先停止并等待在途心跳，再接受成功
+            # Response；否则续租稍后失败时，当前协程已经越过失租围栏开始 finalize。
+            await receipt_heartbeat.confirm_and_stop()
         except Exception as exc:
             attempts = await self._repository.list_attempts(
                 owner_id=request.owner_id,
@@ -884,17 +1234,36 @@ class VerticalServiceRuntime:
                 limit=100,
             )
             execution_started = any(item.execution_started for item in attempts)
+            lease_lost = isinstance(exc, ServiceLeaseLostError) and (
+                exc.reason_code == "request_receipt_lease_lost"
+            )
             error = ServiceErrorEnvelope(
-                error_kind=ServiceErrorKind.INTERNAL_ERROR,
-                phase=ServiceExecutionPhase.SERVICE_AGENT_PROTOCOL,
+                error_kind=(
+                    ServiceErrorKind.SERVICE_STATE_COMMIT
+                    if lease_lost
+                    else ServiceErrorKind.INTERNAL_ERROR
+                ),
+                phase=(
+                    ServiceExecutionPhase.REQUEST_CLAIM
+                    if lease_lost
+                    else ServiceExecutionPhase.SERVICE_AGENT_PROTOCOL
+                ),
                 message=(
-                    "服务内部发生未归类错误；已有执行痕迹，系统不会自动重放。"
-                    if execution_started
-                    else "服务内部发生未归类错误，本轮没有形成成功结论。"
+                    exc.public_message
+                    if lease_lost
+                    else (
+                        "服务内部发生未归类错误；已有执行痕迹，系统不会自动重放。"
+                        if execution_started
+                        else "服务内部发生未归类错误，本轮没有形成成功结论。"
+                    )
                 ),
                 execution_started=execution_started,
                 retryable=False,
-                reason_code="vertical_service_unhandled_error",
+                reason_code=(
+                    exc.reason_code
+                    if lease_lost
+                    else "vertical_service_unhandled_error"
+                ),
             )
             logger.error(
                 json_log(
@@ -902,6 +1271,7 @@ class VerticalServiceRuntime:
                     error_id=error.error_id,
                     receipt_id=receipt.id,
                     service_id=request.service_id,
+                    lease_diagnostic=(exc.diagnostic if lease_lost else None),
                     exception=exception_diagnostic(exc),
                 )
             )
@@ -919,6 +1289,10 @@ class VerticalServiceRuntime:
                     error=error,
                 )
             )
+        finally:
+            # 先等待正在进行的心跳结束，再提交 Receipt 终态。否则心跳可能在 FINALIZED
+            # 之后写回 CLAIMED 租约，或与最终 Response 的 claim_token 围栏交错。
+            await receipt_heartbeat.stop()
         return await self._finalize_receipt_safely(
             receipt=receipt,
             response=response,
@@ -1953,10 +2327,208 @@ class VerticalServiceRuntime:
                 )
             )
 
-        # Runtime 才是业务 input_model 的最终执行边界。ServiceAgent 只检查公共 Tool 外壳，
-        # 因此嵌套字段错误会留下 REJECTED Attempt，并获得独立的输入修正预算。
+        # Runtime 才是模型输入和权威 input_model 的最终执行边界。ServiceAgent 只检查公共
+        # Tool 外壳，因此浅层模型字段错误、转换结果错误和原有权威字段错误都会先留下
+        # REJECTED Attempt，再决定是否允许模型修正。内部调用和确定性 Rule 已经提交权威
+        # Capability 输入，不经过仅供 LLM 使用的转换器。
+        model_arguments = json.loads(
+            json.dumps(call.arguments, ensure_ascii=False, default=str)
+        )
+        authoritative_arguments = call.arguments
+        conversion: ServiceCapabilityModelInputConversion | None = None
+        validation_contract = "authoritative_input"
+        adapter_identity = _callable_identity(binding.model_input_adapter)
+        conversion_state_diagnostic: dict[str, Any] | None = None
+
+        async def reject_conversion_failure(
+            exc: Exception,
+            *,
+            reason_code: str,
+            diagnostic: dict[str, Any],
+        ) -> CapabilityErrorDispatch:
+            """把转换器或可信状态装配错误确定性结束在 Handler 之前。
+
+            这类错误不是模型改写字段可以解决的问题。如果错误来自 Runtime 注入的 ID、
+            Action 或固定回答类型，却仍返回 ``REPAIR_REQUIRED``，模型会反复生成同一份
+            业务值直到预算耗尽，同时掩盖真正的服务端实现缺陷。
+            """
+
+            nonlocal attempt
+            error = ServiceErrorEnvelope(
+                error_kind=ServiceErrorKind.INTERNAL_ERROR,
+                phase=ServiceExecutionPhase.INPUT_VALIDATION,
+                message="模型输入转换发生内部错误，未执行业务操作。",
+                execution_started=False,
+                retryable=False,
+                attempt_id=attempt.id,
+                reason_code=reason_code,
+            )
+            attempt = await self._save_attempt_updates(
+                attempt,
+                status=ServiceCapabilityAttemptStatus.REJECTED,
+                phase=ServiceExecutionPhase.INPUT_VALIDATION,
+                retryable=False,
+                error_kind=error.error_kind,
+                error_code=reason_code,
+                error_summary=error.message,
+                completed_at=utc_now(),
+            )
+            logger.error(
+                json_log(
+                    "service_capability_model_input_conversion_failed",
+                    request_id=request.request_id,
+                    service_id=registration.definition.service_id,
+                    capability_id=binding.definition.capability_id,
+                    attempt_id=attempt.id,
+                    tool_call_id=attempt_tool_call_id,
+                    adapter=adapter_identity,
+                    model_input=model_arguments,
+                    capability_tool_call=call.model_dump(mode="json"),
+                    model_input_schema=(
+                        binding.model_input_json_schema()
+                        if binding.has_model_input_adapter
+                        else None
+                    ),
+                    authoritative_input_schema=(
+                        binding.definition.input_json_schema()
+                    ),
+                    service_request=request.model_dump(mode="json"),
+                    selected_invocation=(
+                        selected_invocation.model_dump(mode="json")
+                        if selected_invocation is not None
+                        else None
+                    ),
+                    conversion_state=conversion_state_diagnostic,
+                    diagnostic=diagnostic,
+                    exception=exception_diagnostic(exc),
+                    execution_started=False,
+                )
+            )
+            return CapabilityErrorDispatch(
+                response=ServiceErrorResponse(
+                    service_id=request.service_id,
+                    invocation_id=(
+                        selected_invocation.id
+                        if selected_invocation is not None
+                        else None
+                    ),
+                    message=error.message,
+                    error=error,
+                )
+            )
+
         try:
-            normalized_arguments = binding.definition.normalize_input(call.arguments)
+            use_model_input_adapter = (
+                source is ServiceRoutingSource.AI
+                and for_agent
+                and binding.has_model_input_adapter
+            )
+            if use_model_input_adapter:
+                model_input_model = binding.model_input_model
+                model_input_adapter = binding.model_input_adapter
+                if model_input_model is None or model_input_adapter is None:
+                    # ``ServiceCapabilityBinding.__post_init__()`` 已拒绝不成对绑定；这里仍保留
+                    # 运行时围栏，防止以后通过不安全反序列化或对象替换绕过装配校验。
+                    return await reject_conversion_failure(
+                        RuntimeError("model input binding is incomplete"),
+                        reason_code="model_input_binding_incomplete",
+                        diagnostic={"binding_key": binding.definition.key},
+                    )
+
+                validation_contract = "model_input"
+                validated_model_input = model_input_model.model_validate(call.arguments)
+
+                try:
+                    (
+                        current_focus,
+                        current_invocations,
+                        current_runs,
+                        current_pending_interactions,
+                        _,
+                    ) = await self._load_state(
+                        registration=registration,
+                        request=request,
+                    )
+                    # 转换器只能读取这份由 Runtime 统一加载的快照。失败日志必须保留同一
+                    # 现场，否则只能看到“找不到 Interaction”，却无法确认当时实际有哪些
+                    # Run 和待答项。ServiceAgent 的完整模型消息通过相同 request_id 和
+                    # tool_call_id 记录在选择日志中；这里不复制另一份可能很大的消息历史。
+                    conversion_state_diagnostic = {
+                        "focus": (
+                            current_focus.model_dump(mode="json")
+                            if current_focus is not None
+                            else None
+                        ),
+                        "invocations": [
+                            item.model_dump(mode="json")
+                            for item in current_invocations
+                        ],
+                        "recent_runs": [
+                            item.model_dump(mode="json") for item in current_runs
+                        ],
+                        "pending_interactions": [
+                            item.model_dump(mode="json")
+                            for item in current_pending_interactions
+                        ],
+                    }
+                    current_selected = (
+                        next(
+                            (
+                                item
+                                for item in current_invocations
+                                if selected_invocation is not None
+                                and item.id == selected_invocation.id
+                            ),
+                            None,
+                        )
+                        if selected_invocation is not None
+                        else None
+                    )
+                    candidate_conversion = model_input_adapter(
+                        ServiceCapabilityModelInputContext(
+                            service_definition=registration.definition,
+                            definition=binding.definition,
+                            request=request,
+                            focus=current_focus,
+                            invocations=current_invocations,
+                            recent_runs=current_runs,
+                            pending_interactions=current_pending_interactions,
+                            selected_invocation=current_selected,
+                            model_input=validated_model_input,
+                        )
+                    )
+                    if inspect.isawaitable(candidate_conversion):
+                        raise TypeError(
+                            "model input adapter must be synchronous and side-effect free"
+                        )
+                    if not isinstance(
+                        candidate_conversion,
+                        ServiceCapabilityModelInputConversion,
+                    ):
+                        raise TypeError(
+                            "model input adapter must return "
+                            "ServiceCapabilityModelInputConversion"
+                        )
+                    conversion = candidate_conversion
+                    authoritative_arguments = conversion.capability_input
+                except Exception as exc:
+                    return await reject_conversion_failure(
+                        exc,
+                        reason_code="model_input_conversion_failed",
+                        diagnostic={
+                            "model_input_model": (
+                                f"{model_input_model.__module__}."
+                                f"{model_input_model.__qualname__}"
+                            ),
+                            "adapter": adapter_identity,
+                        },
+                    )
+
+                validation_contract = "authoritative_after_model_input_conversion"
+
+            normalized_arguments = binding.definition.normalize_input(
+                authoritative_arguments
+            )
         except ValidationError as exc:
             # ``ctx`` 可能含有 ValueError 等不能直接编码成 JSON 的对象。这里用 ``default=str``
             # 只解决日志/ToolMessage 的序列化问题，不删除任何字段，也不隐藏原始输入。
@@ -1967,19 +2539,91 @@ class VerticalServiceRuntime:
                     default=str,
                 )
             )
-            input_model = binding.definition.input_model
-            input_schema = binding.definition.input_json_schema()
-            rejected_arguments = json.loads(
+            authoritative_rejected_arguments = json.loads(
                 json.dumps(
-                    call.arguments,
+                    authoritative_arguments,
                     ensure_ascii=False,
                     default=str,
                 )
             )
+            location_mapper: Callable[
+                [tuple[str | int, ...]], tuple[str | int, ...] | None
+            ] | None = None
+            validation_arguments: dict[str, Any] | None = None
+            validation_source_model = binding.definition.input_model
+            if validation_contract == "model_input":
+                input_model = binding.model_input_model
+                if input_model is None:
+                    return await reject_conversion_failure(
+                        RuntimeError("model input model disappeared during validation"),
+                        reason_code="model_input_binding_incomplete",
+                        diagnostic={"validation_contract": validation_contract},
+                    )
+                input_schema = binding.model_input_json_schema()
+                rejected_arguments = model_arguments
+                validation_source_model = input_model
+            elif conversion is not None:
+                # 权威 Model 的每条错误都必须能回到模型真实见过的路径；Runtime 注入字段
+                # 或无法映射的内部路径不能伪装成模型参数错误。
+                authoritative_locations = tuple(
+                    _actual_validation_location(
+                        authoritative_rejected_arguments,
+                        tuple(item.get("loc", ())),
+                        error_type=str(item.get("type") or "validation_error"),
+                    )
+                    for item in exc.errors(
+                        include_url=False,
+                        include_input=False,
+                    )
+                )
+                unrepairable_locations = tuple(
+                    location
+                    for location in authoritative_locations
+                    if conversion.is_runtime_controlled(location)
+                    or conversion.model_path_for(location) is None
+                )
+                if unrepairable_locations:
+                    return await reject_conversion_failure(
+                        exc,
+                        reason_code="converted_authoritative_input_invalid",
+                        diagnostic={
+                            "validation_contract": validation_contract,
+                            "authoritative_input": authoritative_rejected_arguments,
+                            "runtime_controlled_paths": (
+                                conversion.runtime_controlled_paths
+                            ),
+                            "unrepairable_locations": unrepairable_locations,
+                            "path_mappings": [
+                                {
+                                    "model_prefix": item.model_prefix,
+                                    "capability_prefix": item.capability_prefix,
+                                }
+                                for item in conversion.path_mappings
+                            ],
+                            "pydantic_errors": pydantic_errors,
+                        },
+                    )
+                input_model = binding.model_input_model
+                if input_model is None:
+                    return await reject_conversion_failure(
+                        RuntimeError("model input model disappeared after conversion"),
+                        reason_code="model_input_binding_incomplete",
+                        diagnostic={"validation_contract": validation_contract},
+                    )
+                input_schema = binding.model_input_json_schema()
+                rejected_arguments = model_arguments
+                validation_arguments = authoritative_rejected_arguments
+                location_mapper = conversion.model_path_for
+            else:
+                input_model = binding.definition.input_model
+                input_schema = binding.definition.input_json_schema()
+                rejected_arguments = authoritative_rejected_arguments
             field_errors = _normalized_validation_fields(
                 exc,
                 input_schema=input_schema,
                 rejected_arguments=rejected_arguments,
+                validation_arguments=validation_arguments,
+                location_mapper=location_mapper,
             )
             normalized_field_errors = [
                 item.model_dump(mode="json") for item in field_errors
@@ -1990,14 +2634,18 @@ class VerticalServiceRuntime:
                 phase=ServiceExecutionPhase.INPUT_VALIDATION,
                 retryable=True,
                 error_kind=ServiceErrorKind.CAPABILITY_INPUT_VALIDATION,
-                error_code="capability_input_validation",
-                error_summary="Capability 输入字段未通过当前业务模型校验。",
+                error_code=(
+                    "capability_model_input_validation"
+                    if validation_contract == "model_input"
+                    else "capability_input_validation"
+                ),
+                error_summary="Capability 输入字段未通过当前输入合同校验。",
                 field_paths=tuple(item.path for item in field_errors),
                 completed_at=utc_now(),
             )
-            # 这是业务参数第一次被完整 ``input_model`` 校验的位置，也是最适合完整记录问题的
+            # 这是模型输入或权威输入第一次被完整校验的位置，也是最适合完整记录问题的
             # 位置。用户已经明确要求以定位问题为最高优先级，因此这里主动记录用户原话、
-            # 完整请求、模型生成的 Tool Call、输入 Schema、Pydantic 原始错误正文和堆栈。
+            # 模型输入、转换后的权威输入、输入 Schema、Pydantic 原始错误正文和堆栈。
             # 这些内容可能包含客户健康、收入、保单等敏感业务数据，生产环境必须据此限制
             # ``debug.log`` 的读取权限、保存时长和外发范围；代码本身不再做脱敏或裁剪。
             full_diagnostic = {
@@ -2012,7 +2660,37 @@ class VerticalServiceRuntime:
                 "target_repair_round": target_repair_round,
                 "called_for_service_agent": for_agent,
                 "model_usage": model_usage.model_dump(mode="json"),
-                "input_model": f"{input_model.__module__}.{input_model.__qualname__}",
+                "validation_contract": validation_contract,
+                "model_input": model_arguments,
+                "model_input_adapter": adapter_identity,
+                "authoritative_input": authoritative_rejected_arguments,
+                "conversion": (
+                    {
+                        "path_mappings": [
+                            {
+                                "model_prefix": item.model_prefix,
+                                "capability_prefix": item.capability_prefix,
+                            }
+                            for item in conversion.path_mappings
+                        ],
+                        "runtime_controlled_paths": (
+                            conversion.runtime_controlled_paths
+                        ),
+                    }
+                    if conversion is not None
+                    else None
+                ),
+                "validation_input_model": (
+                    f"{validation_source_model.__module__}."
+                    f"{validation_source_model.__qualname__}"
+                ),
+                "input_model": (
+                    f"{validation_source_model.__module__}."
+                    f"{validation_source_model.__qualname__}"
+                ),
+                "model_feedback_input_model": (
+                    f"{input_model.__module__}.{input_model.__qualname__}"
+                ),
                 "input_schema": input_schema,
                 "pydantic_exception_type": type(exc).__name__,
                 "pydantic_exception_repr": repr(exc),
@@ -2041,17 +2719,23 @@ class VerticalServiceRuntime:
                 "execution_started": False,
                 "retryable": True,
                 "attempt_id": attempt.id,
+                "validation_contract": validation_contract,
                 "validation_error_count": exc.error_count(),
                 "reported_field_error_count": len(field_errors),
                 "field_errors": normalized_field_errors,
                 # 下面三项只在 ServiceAgent 内部修正回路中使用。完整返回后，下一轮模型既能
                 # 查看项目归一化建议，也能看到 Pydantic 对具体原值给出的真实错误。
                 "rejected_arguments": rejected_arguments,
+                # 下一轮模型只应继续填写浅层模型合同。转换后的深层权威对象完整保存在
+                # ``full_diagnostic``，不能再作为一份可复制的旧答案塞进修正 ToolMessage。
+                # 原始 Pydantic 明细仍按诊断完整性要求保留；实际修改位置以已经映射回模型
+                # Schema 的 ``field_errors`` 为准。
                 "pydantic_error_text": str(exc),
                 "pydantic_errors": pydantic_errors,
                 "instruction": (
                     "请重新调用同一个 Capability Tool，并提交包含 capability_input 和 "
-                    "selection_reason 的完整参数。逐项执行 field_errors.required_action；"
+                    "selection_reason 的完整参数。只修改模型侧 capability_input 中"
+                    " field_errors 指向的字段，并逐项执行 required_action；"
                     "使用绝对 path 或 json_pointer 定位字段，保留 preserve_paths，只使用 "
                     "allowed_fields_at_parent，并依据 expected_shape 重建。不要只提交局部补丁，"
                     "也不要猜测 Invocation、Run 或 Interaction ID。"
@@ -2076,6 +2760,33 @@ class VerticalServiceRuntime:
                 repair_kind=ServiceRepairKind.INPUT,
                 payload=payload,
                 fingerprint=_stable_fingerprint(semantic_repair_signature),
+            )
+
+        if conversion is not None:
+            # 该日志同时保存模型输入与成功通过权威 Model 的规范化结果，便于排查转换器是否
+            # 注入了错误 ID 或改变了业务值。它不会替代 Attempt；后续 TargetPolicy、租约和
+            # Handler 仍按原执行链继续。
+            logger.info(
+                json_log(
+                    "service_capability_model_input_converted",
+                    request_id=request.request_id,
+                    service_id=registration.definition.service_id,
+                    capability_id=binding.definition.capability_id,
+                    attempt_id=attempt.id,
+                    tool_call_id=attempt_tool_call_id,
+                    adapter=adapter_identity,
+                    model_input=model_arguments,
+                    authoritative_input=normalized_arguments,
+                    path_mappings=[
+                        {
+                            "model_prefix": item.model_prefix,
+                            "capability_prefix": item.capability_prefix,
+                        }
+                        for item in conversion.path_mappings
+                    ],
+                    runtime_controlled_paths=conversion.runtime_controlled_paths,
+                    execution_started=False,
+                )
             )
 
         call = ServiceCapabilityToolCall(
@@ -2397,6 +3108,7 @@ class VerticalServiceRuntime:
         invocation: ServiceInvocation | None = None
         run: ServiceCapabilityRun | None = None
         execution_token: str | None = None
+        invocation_heartbeat: _ServiceLeaseHeartbeat | None = None
         lease_acquired = False
         execution_started = False
         current_phase = ServiceExecutionPhase.AUTHORIZATION
@@ -2656,10 +3368,16 @@ class VerticalServiceRuntime:
                     invocation.id,
                     owner_id=request.owner_id,
                     execution_token=execution_token,
-                    lease_expires_at=now + timedelta(seconds=self._lease_seconds),
+                    lease_expires_at=now
+                    + timedelta(seconds=self._invocation_lease_seconds),
                     now=now,
                 )
                 lease_acquired = True
+                invocation_heartbeat = self._invocation_heartbeat(
+                    invocation=invocation,
+                    execution_token=execution_token,
+                )
+                invocation_heartbeat.start()
                 if invocation.subject_id != effective_subject_id:
                     return await fail_before_execution(
                         phase=ServiceExecutionPhase.LEASE_ACQUISITION,
@@ -3054,6 +3772,12 @@ class VerticalServiceRuntime:
                     )
                 )
 
+            if invocation_heartbeat is not None:
+                # TargetPolicy 二次复核、Run 解析和历史对账可能包含多次 Repository 读取。
+                # 在消费一次性 Confirmation 和进入 Handler 前必须确认心跳没有失租，避免
+                # 已经换人的旧执行者继续消耗授权或写入业务状态。
+                invocation_heartbeat.raise_if_lost()
+
             if confirmation is not None:
                 await self._consume_confirmation(confirmation, run_id=run.id)
 
@@ -3148,7 +3872,15 @@ class VerticalServiceRuntime:
                 report_execution=report_execution,
             )
             executor = self._executors.get(binding.definition.executor_kind)
-            result = await executor.execute(binding=binding, context=context)
+            if invocation_heartbeat is not None:
+                # Handler/Workflow 是本段最可能超过初始租约的慢操作。心跳失效时立即取消
+                # 当前异步等待并丢弃晚到成功结果；同步 Handler 线程无法被 Python 强杀，
+                # 其外部副作用仍由既有幂等边界负责，服务层只保证不再提交成功投影。
+                result = await invocation_heartbeat.wait_for_operation(
+                    executor.execute(binding=binding, context=context)
+                )
+            else:
+                result = await executor.execute(binding=binding, context=context)
 
             current_phase = ServiceExecutionPhase.RESULT_VALIDATION
             attempt = await self._save_attempt_updates(
@@ -3250,6 +3982,8 @@ class VerticalServiceRuntime:
                     "parallel read capability cannot complete service invocation"
                 )
 
+            if invocation_heartbeat is not None:
+                invocation_heartbeat.raise_if_lost()
             current_phase = ServiceExecutionPhase.SERVICE_STATE_COMMIT
             attempt = await self._save_attempt_updates(attempt, phase=current_phase)
             if parallel_read:
@@ -3308,6 +4042,10 @@ class VerticalServiceRuntime:
                 )
             if not request.internal_call:
                 await self._focus_invocation(invocation)
+            if invocation_heartbeat is not None:
+                # Run、Invocation 和焦点提交完成后再检查一次。若心跳与提交恰好同时失败，
+                # 本轮按“状态可能已改变”对账，不能把部分提交包装成稳定成功。
+                invocation_heartbeat.raise_if_lost()
 
             committed_state = ServiceSideEffectState.NOT_STARTED
             if binding.definition.side_effect in {
@@ -3334,6 +4072,8 @@ class VerticalServiceRuntime:
                     reason_code="capability_reported_failed_status",
                     workflow_failure=result.workflow_failure,
                 )
+                if invocation_heartbeat is not None:
+                    await invocation_heartbeat.confirm_and_stop()
                 attempt = await self._save_attempt_updates(
                     attempt,
                     status=ServiceCapabilityAttemptStatus.FAILED,
@@ -3390,12 +4130,16 @@ class VerticalServiceRuntime:
                 invocation=invocation,
                 result=result,
             )
+            if invocation_heartbeat is not None:
+                invocation_heartbeat.raise_if_lost()
             if follow_up_state is not None:
                 interaction, invocation = follow_up_state
                 # 当前 Capability 已经真实完成并把草稿写入 Repository，所以 Attempt 是
                 # SUCCEEDED；等待的是另一个明确 Capability 的人工批准，不能把当前 Run
                 # 伪装成 WAITING 或把它记成失败。下一轮只会通过 Interaction Continuation
                 # 找到后续提交动作。
+                if invocation_heartbeat is not None:
+                    await invocation_heartbeat.confirm_and_stop()
                 attempt = await self._save_attempt_updates(
                     attempt,
                     status=ServiceCapabilityAttemptStatus.SUCCEEDED,
@@ -3446,6 +4190,8 @@ class VerticalServiceRuntime:
             )
             # 先完成最终 Response 的强类型校验，再把 Attempt 冻结为终态。否则如果最终
             # Response 自身违反契约，异常分支将无法把已经终态化的 Attempt 归约为 FAILED。
+            if invocation_heartbeat is not None:
+                await invocation_heartbeat.confirm_and_stop()
             attempt = await self._save_attempt_updates(
                 attempt,
                 status=ServiceCapabilityAttemptStatus.SUCCEEDED,
@@ -3467,6 +4213,12 @@ class VerticalServiceRuntime:
                 confirmation_state_error = (
                     exc if isinstance(exc, CapabilityConfirmationStateError) else None
                 )
+                lease_lost_error = (
+                    exc
+                    if isinstance(exc, ServiceLeaseLostError)
+                    and exc.reason_code == "invocation_lease_lost"
+                    else None
+                )
                 if subject_mismatch:
                     reason_code = (
                         TargetReasonCode.CAPABILITY_SUBJECT_INVOCATION_MISMATCH.value
@@ -3477,6 +4229,9 @@ class VerticalServiceRuntime:
                 elif confirmation_state_error is not None:
                     reason_code = confirmation_state_error.reason_code
                     public_message = confirmation_state_error.public_message
+                elif lease_lost_error is not None:
+                    reason_code = lease_lost_error.reason_code
+                    public_message = lease_lost_error.public_message
                 else:
                     reason_code = "pre_execution_state_rejected"
                     public_message = (
@@ -3516,19 +4271,38 @@ class VerticalServiceRuntime:
                             if confirmation_state_error is not None
                             else None
                         ),
+                        "lease_state_diagnostic": (
+                            lease_lost_error.diagnostic
+                            if lease_lost_error is not None
+                            else None
+                        ),
                         "exception": exception_diagnostic(exc),
                     },
                 )
 
+            lease_lost_error = (
+                exc
+                if isinstance(exc, ServiceLeaseLostError)
+                and exc.reason_code == "invocation_lease_lost"
+                else None
+            )
             error_kind = self._error_kind_for_phase(current_phase)
             error = ServiceErrorEnvelope(
                 error_kind=error_kind,
                 phase=current_phase,
-                message="业务能力已经开始，但本次请求没有形成可安全重放的成功结论。",
+                message=(
+                    lease_lost_error.public_message
+                    if lease_lost_error is not None
+                    else "业务能力已经开始，但本次请求没有形成可安全重放的成功结论。"
+                ),
                 execution_started=True,
                 retryable=False,
                 attempt_id=attempt.id,
-                reason_code="execution_failed_after_handler_started",
+                reason_code=(
+                    lease_lost_error.reason_code
+                    if lease_lost_error is not None
+                    else "execution_failed_after_handler_started"
+                ),
             )
             # 进入 Handler 后发生的异常不能只记录异常类名。尤其是 Pydantic 已经接受
             # Capability arguments、但领域模块又拒绝系统维护字段时，只看 ``ValueError``
@@ -3554,6 +4328,11 @@ class VerticalServiceRuntime:
                     ),
                     execution_result=(
                         result.model_dump(mode="python") if result is not None else None
+                    ),
+                    lease_state_diagnostic=(
+                        lease_lost_error.diagnostic
+                        if lease_lost_error is not None
+                        else None
                     ),
                 )
             )
@@ -3841,6 +4620,10 @@ class VerticalServiceRuntime:
                 )
             )
         finally:
+            if invocation_heartbeat is not None:
+                # 必须先等待正在进行的续租结束，再释放 token。否则晚到心跳可能在 release
+                # 之后重新延长一份已经结束的租约，或与下一个执行者的 acquire 交错。
+                await invocation_heartbeat.stop()
             if (
                 execution_token is not None
                 and lease_acquired

@@ -92,6 +92,30 @@ class WorkflowAgentProtocolError(ValueError):
         self.usage = usage
 
 
+class WorkflowModelContextProjectionError(RuntimeError):
+    """节点模型输入的确定性 projector 在模型调用前失败。
+
+    该异常和 ``WorkflowAgentProtocolError`` 的处理方式不同。后者表示模型已经返回了
+    不符合 Tool 协议的内容，可以在 Handler 尚未开始时进行有限修正；本异常表示连本轮
+    模型应看到的封闭 ``node_context`` 都没有安全生成，因此没有任何内容可以交给模型
+    修复。调用方必须让当前 Workflow Step 进入统一失败路径，不能发送完整
+    ``input_data`` 作为回退，也不能调用 Handler。
+
+    ``reason_code`` 使用稳定值区分 projector 执行异常、异步实现、错误返回类型和结果
+    Model 校验失败。完整源快照、projector 身份、结果或异常由专用诊断日志保存；任务
+    错误只需要保留本异常的有界说明，避免把客户大对象重复写进每一层失败快照。
+    """
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        normalized_code = reason_code.strip()
+        if not normalized_code:
+            raise ValueError(
+                "workflow model context projection reason_code must not be empty"
+            )
+        super().__init__(message)
+        self.reason_code = normalized_code
+
+
 class SkillOutputProtocolError(ValueError):
     """Handler 返回的 Candidate 没有满足 ``SkillDefinition.output_model``。
 
