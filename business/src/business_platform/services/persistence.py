@@ -9,6 +9,12 @@ JSON 负责完整恢复，物化列负责访问控制、筛选、唯一约束和
 服务层表不复制 ``TaskInstance``。Workflow 能力只在 ``workflow_task_id`` 中保存关联，
 真实 DAG 状态仍由 ``SqlTaskRepository`` 管理。若在本表再次保存整张 Workflow 快照，
 两份状态会在进程中断或并发推进后出现不同 revision，无法判断哪一份才是权威数据。
+
+SQLite 的 ``DateTime(timezone=True)`` 不会像 PostgreSQL 那样保留 ``tzinfo``。因此，本模块
+从物化列恢复 Pydantic Model 时，必须先把所有时间统一成带 UTC 时区的 ``datetime``。
+JSON 快照虽然仍保留 ``Z`` 后缀，但物化列会覆盖其中的查询字段；如果直接使用 SQLite
+返回的无时区值，同一时刻会在不可变身份校验中被误判为 ``created_at`` 发生了变化，
+随后 Run、Attempt 和 Receipt 都无法完成正常状态迁移。
 """
 
 from __future__ import annotations
@@ -60,9 +66,31 @@ from business_platform.services.repository import (
 
 
 def _as_utc(value: datetime) -> datetime:
-    """兼容 SQLite 返回的无时区时间，并统一按 UTC 比较执行租约。"""
+    """把 SQL 物化列中的必填时间恢复成统一的 UTC 时间。
 
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    SQLite 不能保存 ``DateTime(timezone=True)`` 的时区信息，所以它回读出的时间通常没有
+    ``tzinfo``。本项目写入这些列时使用的都是 UTC；这里直接补上 ``UTC``，表示“原值本来
+    就是 UTC”，不能按运行机器的本地时区再次换算。PostgreSQL 等后端返回的时间已经带
+    时区，此时使用 ``astimezone(UTC)`` 保留同一时刻并统一表示方式。
+
+    这个函数同时服务于 Row→Model 恢复和租约比较。如果省略读取边界的归一化，
+    ``ServiceRepository`` 会把 SQLite 丢失时区造成的差异误判成身份字段被修改。
+    """
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _optional_as_utc(value: datetime | None) -> datetime | None:
+    """恢复可空 SQL 时间；``None`` 保持未设置，其余值交给 ``_as_utc()``。
+
+    ``execution_lease_expires_at`` 和 ``resolved_at`` 在对应状态尚未发生时合法为空。
+    单独保留这个 helper，可以让每个 Row→Model 映射明确表达数据库列是否可空，避免各处
+    重复条件判断，或者误把“尚未发生”转换成一个伪造时间。
+    """
+
+    return None if value is None else _as_utc(value)
 
 
 class ServiceInvocationRow(Base):
@@ -349,6 +377,12 @@ class SqlServiceRepository(ServiceRepository):
     可变对象的更新条件同时包含 ID、owner 和 revision。创建期身份先由 Python 读取并
     校验，随后仍由 SQL CAS 抵抗读取后的并发竞争。焦点使用原子 upsert，路由决定只
     INSERT；这些语义与内存实现保持一致。
+
+    本类还负责把“完整 JSON 快照”和“用于查询及 CAS 的物化列”重新合成为同一个业务
+    Model。物化列是身份、状态和租约的数据库权威值，因此不能简单退回 JSON 值；但所有
+    物化时间必须先经 ``_as_utc()`` 或 ``_optional_as_utc()`` 恢复运行时合同。若没有这个
+    边界，SQLite 的存储细节会泄漏到 ``ServiceRepository``，合法更新可能被拒绝，
+    ``ServiceRequestReceipt`` 也无法最终化。
     """
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -382,10 +416,14 @@ class SqlServiceRepository(ServiceRepository):
                 "call_mode": row.call_mode,
                 "status": row.status,
                 "execution_token": row.execution_token,
-                "execution_lease_expires_at": row.execution_lease_expires_at,
+                # 下面三个值来自物化时间列，而不是 JSON 快照。先恢复 UTC，
+                # 再交给 Model 和租约校验，避免 SQLite 的无时区值泄漏到业务层。
+                "execution_lease_expires_at": _optional_as_utc(
+                    row.execution_lease_expires_at
+                ),
                 "revision": row.revision,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
+                "created_at": _as_utc(row.created_at),
+                "updated_at": _as_utc(row.updated_at),
             }
         )
         return ServiceInvocation.model_validate(payload)
@@ -436,8 +474,8 @@ class SqlServiceRepository(ServiceRepository):
                 "workflow_task_id": row.workflow_task_id,
                 "idempotency_key": row.idempotency_key,
                 "revision": row.revision,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
+                "created_at": _as_utc(row.created_at),
+                "updated_at": _as_utc(row.updated_at),
             }
         )
         return ServiceCapabilityRun.model_validate(payload)
@@ -477,8 +515,8 @@ class SqlServiceRepository(ServiceRepository):
                 "kind": row.kind,
                 "status": row.status,
                 "revision": row.revision,
-                "created_at": row.created_at,
-                "resolved_at": row.resolved_at,
+                "created_at": _as_utc(row.created_at),
+                "resolved_at": _optional_as_utc(row.resolved_at),
             }
         )
         return ServiceInteraction.model_validate(payload)
@@ -518,7 +556,7 @@ class SqlServiceRepository(ServiceRepository):
                 "target_state_fingerprint": row.target_state_fingerprint,
                 "target_candidate_ids": tuple(row.target_candidate_ids_json),
                 "target_repair_round": row.target_repair_round,
-                "created_at": row.created_at,
+                "created_at": _as_utc(row.created_at),
             }
         )
         return ServiceRoutingDecision.model_validate(payload)
@@ -537,12 +575,12 @@ class SqlServiceRepository(ServiceRepository):
                 "request_fingerprint": row.request_fingerprint,
                 "claim_status": row.claim_status,
                 "claim_token": row.claim_token,
-                "lease_expires_at": row.lease_expires_at,
+                "lease_expires_at": _as_utc(row.lease_expires_at),
                 "response_kind": row.response_kind,
                 "response_fingerprint": row.response_fingerprint,
                 "revision": row.revision,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
+                "created_at": _as_utc(row.created_at),
+                "updated_at": _as_utc(row.updated_at),
             }
         )
         return ServiceRequestReceipt.model_validate(payload)
@@ -592,8 +630,8 @@ class SqlServiceRepository(ServiceRepository):
                 "phase": row.phase,
                 "side_effect_state": row.side_effect_state,
                 "revision": row.revision,
-                "created_at": row.created_at,
-                "updated_at": row.updated_at,
+                "created_at": _as_utc(row.created_at),
+                "updated_at": _as_utc(row.updated_at),
             }
         )
         return ServiceCapabilityAttempt.model_validate(payload)
@@ -1002,7 +1040,7 @@ class SqlServiceRepository(ServiceRepository):
                 service_id=row.service_id,
                 invocation_id=row.invocation_id,
                 history=tuple(row.history_json),
-                updated_at=row.updated_at,
+                updated_at=_as_utc(row.updated_at),
             )
 
     async def set_focus(self, focus: ServiceFocus) -> ServiceFocus:

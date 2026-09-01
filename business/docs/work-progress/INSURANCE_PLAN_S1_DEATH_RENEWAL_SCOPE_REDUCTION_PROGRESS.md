@@ -25,8 +25,8 @@
 | 版本策略 | 断代升级，不保留旧三情景输入输出兼容分支 |
 | 测试边界 | 不添加、修改或运行测试 |
 | 平台代码边界 | 不修改 DeerFlow、LangChain、LangGraph |
-| 已完成 | 需求确认、规范阅读、脏工作区检查、源码和故障日志调查、方案冻结、生产代码修改、活动文档同步、静态一致性检查、最终交接记录 |
-| 当前步骤 | 无；步骤 1～7 已完成 |
+| 已完成 | 需求确认、规范阅读、脏工作区检查、源码和故障日志调查、方案冻结、生产代码修改、活动文档同步、`objective` 未定义问题修复、静态一致性检查、最终交接记录 |
+| 当前步骤 | 无；步骤 1～7 已完成；已追加一个运行日志发现的单行缺陷修复 |
 | 尚未完成 | 无必需工作；如果后续要扩展健康证据规则，应新建需求或单独修订蓝图，不要恢复 `disease` 情景 |
 
 ## 3. 用户目的和已确认要求
@@ -324,6 +324,7 @@ ClaimScenarioAnalysis
 | 2026-08-31 | Model 合同 | 完成 `models.py` 的两情景 Draft/Result 收窄、`DeathScenarioCheckDraft` 默认策略和 `ordered_checks()` 调整 |
 | 2026-08-31 | 上下文、规则和 Prompt | 完成 `model_context.py`、`rules.py`、`workflow.py` 的两情景同步，以及 death 健康资料边界和 renewal 条款边界的保留 |
 | 2026-08-31 | 活动文档 | 完成活动 V15 蓝图 revision `1.2`、目录 README 和旧交接文档的当前合同说明同步；保持 TaskDefinition 版本 `15` |
+| 2026-08-31 | 日志缺陷修复 | 将 `_adjusted_editable_plan()` 中未定义的 `objective.assumptions` 改为当前 `plan` 的 `_plan_assumption_drafts(plan.assumptions)`；代码只改动 1 行，未运行测试 |
 
 ## 12. 最终交接信息
 
@@ -360,6 +361,9 @@ ClaimScenarioAnalysis
 7. `business/docs/work-progress/INSURANCE_PLAN_NODE_MODEL_INPUT_PROJECTION_AND_G10_SIMPLIFICATION_HANDOFF.md`
    - 文件开头增加当前合同已由本文断代收窄的说明，保留旧三情景章节作为历史过程。
 8. 本文档本身记录了方案、步骤、验收标准、静态检查和接手顺序。
+9. 针对 [debug.log:18360](/Users/yucuigao/src/insurance_product_sales/backend/debug.log:18360) 暴露的
+   `NameError: name 'objective' is not defined`，已在 `_adjusted_editable_plan()` 中改为使用当前
+   `plan.assumptions` 并转换为 `PlanAssumptionDraft`；这次代码修复只涉及 1 行。
 
 ### 12.2 验证边界
 
@@ -375,6 +379,7 @@ ClaimScenarioAnalysis
   或 Service 版本号。
 - 没有执行真实模型调用、Workflow 回归、数据库迁移或 API 验证；这些都不属于本次用户授权
   的测试范围。
+- 本次针对日志缺陷的修复也没有添加、修改或运行测试；只做了目标文件的静态差异检查。
 
 ### 12.3 剩余风险和接手建议
 

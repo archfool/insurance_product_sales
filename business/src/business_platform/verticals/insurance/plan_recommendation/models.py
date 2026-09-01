@@ -756,28 +756,61 @@ class ProductOfferSnapshot(ClosedPlanModel):
 
 
 class CoverageAllocationDraft(ClosedPlanModel):
-    allocation_key: str = Field(min_length=1, max_length=200)
+    """O4 提交的一条成员-保障维度级保额分配。
+
+    `CoverageAllocationDraft` 表示某个被保险人在某个保障维度上的统一目标和计划新增金额，
+    不是某个产品专属的一行金额账本。因此，同一份 `ObjectivePlanDraft` 中同一
+    `member_id + coverage_dimension` 只应保留一条 allocation；多个
+    `product_selection` 需要该维度时共同引用它。`_resolve_objective_product_selections`
+    会用这条唯一关系把产品 option 转成正式的 `allocation_id`。如果没有这个统一边界，
+    不同产品对同一保障维度的需求会被错误拆成多条，最终导致产品无法确定引用目标。
+    """
+
+    allocation_key: str = Field(
+        min_length=1,
+        max_length=200,
+        description=(
+            "该条 coverage_allocation 在当前 Draft 中的稳定业务键；同一份 Draft 中只能"
+            "出现一次。如果要修正已有分配，必须替换原记录，不能追加相同 allocation_key。"
+        ),
+    )
     member_id: str = Field(
         min_length=1,
         description=(
-            "保额分配所属的被保险人；必须与对应 product_selection 的 insured_member_id"
-            " 完全一致。"
+            "保额分配所属的被保险人；如果这条 allocation 被 product_selection 承担，"
+            "必须与对应 product_selection 的 insured_member_id 完全一致。没有产品承接"
+            "的 allocation 可以保留，用来表示尚未覆盖的需求或参考位置；同一成员和同一"
+            "保障维度在同一份 Draft 中只保留一条，多个产品需要时共同引用它。"
         ),
     )
     coverage_dimension: CoverageDimension = Field(
         description=(
             "该被保险人的保障维度；选择产品时必须与所选 product_option 的"
-            " coverage_dimensions 逐项完全一致。"
+            " coverage_dimensions 逐项完全一致。同一 insured_member_id 和该维度只能"
+            "有一条 coverage_allocation，不能按产品重复建立。"
         )
     )
     target_amount: Decimal = Field(ge=0)
-    planned_new_amount: Decimal = Field(ge=0)
+    planned_new_amount: Decimal = Field(
+        ge=0,
+        description=(
+            "本次计划新增的保障金额；即使大于 0 但暂时没有产品承接，也可以保留，"
+            "系统会在 validation_warnings 中提示未覆盖，不会自动伪造产品。"
+        ),
+    )
     responsibility: str = Field(min_length=1, max_length=500)
     rationale: str = Field(min_length=1, max_length=2_000)
 
 
 class ObjectivePlanProductSelectionDraft(ClosedPlanModel):
-    """O4 只提交服务端生成的产品分配选项，不自行拼接产品与保障维度。"""
+    """O4 只提交服务端生成的产品分配选项，不自行拼接产品与保障维度。
+
+    `ObjectivePlanProductSelectionDraft` 只表达“选择哪个产品 option”和该产品的投保参数；
+    它不直接填写 `allocation_keys`。Handler 会根据 option 的
+    `coverage_dimensions` 查找同一被保险人的唯一 allocation，所以多个产品可以自然地
+    得到同一个 `allocation_id`。这样产品选择和成员保障目标各自只有一个来源，后续
+    `PlanProductLine`、保费计算和 Review 都使用 Handler 生成的正式关系。
+    """
 
     product_option_id: str = Field(
         min_length=1,
@@ -785,7 +818,8 @@ class ObjectivePlanProductSelectionDraft(ClosedPlanModel):
             "只能选择 node_context.product_allocation_options 中的 option_id；"
             "该 ID 已绑定产品及其可承担的 coverage_dimensions。选择后，必须在"
             " coverage_allocations 中为同一 insured_member_id 建立每个维度的匹配项；"
-            "如果没有匹配 allocation，应先补充 allocation 或改选其他 option。"
+            "同一成员和同一维度只能有一条 allocation，多个产品需要该维度时必须共同"
+            "引用它；如果没有匹配 allocation，才补充 allocation 或改选其他 option。"
         ),
     )
     insured_member_id: str = Field(min_length=1)
@@ -851,7 +885,11 @@ class ObjectivePlanDraft(ClosedPlanModel):
 
     ``coverage_allocations`` 与 ``product_selections`` 是一组相互约束的 Draft：每条产品
     选择的 ``insured_member_id`` 和产品 option 的每个 ``coverage_dimensions``，都必须在
-    同一 Draft 的保额分配中找到完全匹配的成员和维度。
+    同一 Draft 的保额分配中找到完全匹配的成员和维度。反方向不要求每条 allocation 都有
+    产品；没有产品承接的 allocation 可以作为未覆盖需求保留，并由 Handler 写入
+    ``validation_warnings``。同一成员和同一维度只保留一条 allocation，多个产品可以共享
+    该条引用。这样既能阻止产品跨成员或跨维度引用，又不会把业务上的“暂时没有合适产品”
+    误判成输入结构错误。
     """
 
     coverage_allocations: tuple[CoverageAllocationDraft, ...] = Field(min_length=1)
@@ -877,6 +915,15 @@ class CoverageAllocation(ClosedPlanModel):
 
 
 class PlanProductLine(ClosedPlanModel):
+    """服务端生成的一条正式产品行。
+
+    `PlanProductLine` 把冻结产品快照、被保险人、产品金额和 allocation 引用组合成最终方案
+    中可展示的一行。模型不直接填写这个类；`assemble_plan` 根据已经校验的
+    `PlanProductSelectionDraft` 生成它，并把 `allocation_ids` 作为产品到保额分配的唯一
+    关系来源。如果没有这个正式产品行，后续保费计算、方案 Review 和理赔证据就无法知道
+    某个产品对应哪个成员和保障维度。
+    """
+
     plan_line_id: str = Field(min_length=1)
     offer_id: str = Field(min_length=1)
     insurer: str = Field(min_length=1)
@@ -901,7 +948,14 @@ class PlanProductLine(ClosedPlanModel):
 
 
 class InsurancePlanSnapshot(ClosedPlanModel):
-    """客观或主观 Workflow 的一版完整、不可原地修改的临时保险方案。"""
+    """客观或主观 Workflow 的一版完整、不可原地修改的临时保险方案。
+
+    `InsurancePlanSnapshot` 是 Handler 生成并保存到 `TaskRepository` 的方案事实快照，供
+    Review、保费计算、主观调整和最终交付重复使用。`coverage_allocations` 可以包含尚未被
+    产品承接的需求；这类业务不完整性通过 `validation_warnings` 表达，而不是在快照层自动
+    删除。产品引用本身仍由 `assemble_plan` 在创建快照前闭合校验，S1 的
+    `build_claim_scenario_evidence_bundle` 再根据当前产品成员范围投影模型证据。
+    """
 
     plan_id: str = Field(min_length=1)
     revision: int = Field(ge=1)

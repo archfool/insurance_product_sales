@@ -1455,7 +1455,13 @@ def _resolve_objective_product_selections(
     members: Mapping[str, FamilyMember],
     allocations_by_key: Mapping[str, CoverageAllocation],
 ) -> tuple[PlanProductSelectionDraft, ...]:
-    """把 O4 选项 ID 确定性解析为内部产品和保额分配引用。"""
+    """把 O4 选项 ID 确定性解析为内部产品和保额分配引用。
+
+    这里按 `insured_member_id + coverage_dimension` 查找 allocation，而不是按产品拆分查找。
+    因此多个 `product_selection` 共同承担同一保障维度时，可以得到同一个 allocation 引用。
+    同一成员和维度如果出现多个候选，说明 Draft 已经违反唯一关系；本函数必须失败关闭，
+    不能擅自挑选或合并，因为 Handler 无法可靠判断金额、责任和来源应当怎样处理。
+    """
 
     options_by_id: dict[str, ProductAllocationOptionModelContext] = {
         item.option_id: item for item in build_product_allocation_options(product_snapshot)
@@ -1534,6 +1540,82 @@ def _resolve_objective_product_selections(
     return tuple(resolved)
 
 
+def _validate_plan_product_allocation_links(
+    *,
+    plan_lines: tuple[PlanProductLine, ...],
+    allocations_by_id: Mapping[str, CoverageAllocation],
+) -> frozenset[str]:
+    """校验正式产品行到保额分配的结构关系，并返回已关联的 allocation ID。
+
+    `assemble_plan` 会同时装配 `coverage_allocations` 和 `PlanProductLine`。这里的
+    `PlanProductLine.allocation_ids` 是正式方案中唯一的产品到 allocation 关系来源，
+    因此必须在快照生成前确认每个 ID、被保险人和保障维度都能闭合。这个函数只负责
+    “产品引用了什么”这一侧的安全校验；allocation 没有产品承接仍然是允许继续的业务
+    告警，由调用方写入 `validation_warnings`。如果没有这个边界，错误的成员或维度会
+    先进入 `InsurancePlanSnapshot`，随后可能在 S1 的模型上下文投影阶段才暴露，导致
+    错误位置远离真正产生问题的 O4/S3 装配节点。
+    """
+
+    linked_allocation_ids: set[str] = set()
+    for line_index, line in enumerate(plan_lines):
+        if len(line.allocation_ids) != len(set(line.allocation_ids)):
+            domain_failure(
+                reason_code="DUPLICATE_PLAN_ALLOCATION_REFERENCE",
+                path=f"/products/{line_index}/allocation_ids",
+                message="同一产品行重复引用了同一条保额分配。",
+                actual_values=line.allocation_ids,
+                suggestion="每条产品行对同一 allocation 只能引用一次。",
+            )
+        if len(line.coverage_dimensions) != len(set(line.coverage_dimensions)):
+            domain_failure(
+                reason_code="DUPLICATE_PLAN_COVERAGE_DIMENSION",
+                path=f"/products/{line_index}/coverage_dimensions",
+                message="同一产品行重复声明了保障维度。",
+                actual_values=tuple(item.value for item in line.coverage_dimensions),
+                suggestion="每条产品行只保留一次实际承担的 coverage dimension。",
+            )
+
+        referenced_allocations: list[CoverageAllocation] = []
+        for allocation_id in line.allocation_ids:
+            allocation = allocations_by_id.get(allocation_id)
+            if allocation is None:
+                domain_failure(
+                    reason_code="UNKNOWN_ALLOCATION_REFERENCE",
+                    path=f"/products/{line_index}/allocation_ids",
+                    message="正式产品行引用了不存在的保额分配。",
+                    actual_values=(allocation_id,),
+                    allowed_values=tuple(sorted(allocations_by_id)),
+                    suggestion="只能引用当前方案 coverage_allocations 已生成的 allocation ID。",
+                )
+            if allocation.member_id != line.insured_member_id:
+                domain_failure(
+                    reason_code="PLAN_PRODUCT_ALLOCATION_MEMBER_MISMATCH",
+                    path=f"/products/{line_index}/allocation_ids",
+                    message="产品行和保额分配属于不同的被保险人，不能建立关联。",
+                    actual_values=(line.insured_member_id, allocation.member_id),
+                    suggestion="产品行只能关联同一 insured_member_id 的 coverage allocation。",
+                )
+            referenced_allocations.append(allocation)
+
+        referenced_dimensions = tuple(
+            dict.fromkeys(
+                item.coverage_dimension for item in referenced_allocations
+            )
+        )
+        if set(referenced_dimensions) != set(line.coverage_dimensions):
+            domain_failure(
+                reason_code="PLAN_PRODUCT_ALLOCATION_DIMENSION_MISMATCH",
+                path=f"/products/{line_index}/coverage_dimensions",
+                message="产品行声明的保障维度与其引用的保额分配不一致。",
+                actual_values=tuple(item.value for item in line.coverage_dimensions),
+                allowed_values=tuple(item.value for item in referenced_dimensions),
+                suggestion="产品行的 coverage_dimensions 必须与 allocation_ids 对应的维度集合完全一致。",
+            )
+        linked_allocation_ids.update(line.allocation_ids)
+
+    return frozenset(linked_allocation_ids)
+
+
 def assemble_plan(
     *,
     draft: object,
@@ -1545,7 +1627,13 @@ def assemble_plan(
     previous_plan: InsurancePlanSnapshot | None,
     source_step_id: str,
 ) -> InsurancePlanSnapshot:
-    """把 objective/subjective Draft 装配成包含产品、成员、金额和引用的完整方案。"""
+    """把 objective/subjective Draft 装配成包含产品、成员、金额和引用的完整方案。
+
+    `assemble_plan` 是模型 Draft 进入正式 `InsurancePlanSnapshot` 前的确定性装配边界：
+    它负责把 allocation、产品、成员和金额重新绑定，并在任何后续保费计算或保存前拒绝
+    重复 `allocation_key`。这里不能自动丢弃重复项，因为重复项可能携带不同的金额、责任
+    或 `rationale`；如果静默选择其中一条，后续模块就无法知道采用了哪一条业务事实。
+    """
 
     if not isinstance(draft, (ObjectivePlanDraft, AdjustedPlanDraft)):
         raise TypeError("assemble_plan requires an objective or adjusted plan draft")
@@ -1555,13 +1643,18 @@ def assemble_plan(
     allocations_by_key: dict[str, CoverageAllocation] = {}
     existing = existing_coverage_by_member_dimension(policies)
     warnings: list[str] = []
-    for item in draft.coverage_allocations:
+    for allocation_index, item in enumerate(draft.coverage_allocations):
         if item.allocation_key in allocations_by_key:
             domain_failure(
                 reason_code="DUPLICATE_COVERAGE_ALLOCATION_KEY",
-                path="/coverage_allocations/allocation_key",
+                path=f"/coverage_allocations/{allocation_index}/allocation_key",
                 message="方案包含重复的保额分配键。",
                 actual_values=(item.allocation_key,),
+                suggestion=(
+                    "同一份 Draft 中 allocation_key 只能出现一次。请删除当前重复的"
+                    " coverage_allocations 项；如果要修正已有记录，请替换原记录，不要"
+                    "追加第二条。"
+                ),
             )
         member = members.get(item.member_id)
         if member is None:
@@ -1809,9 +1902,16 @@ def assemble_plan(
                 rationale=selection.rationale,
             )
         )
-    linked_allocation_ids = {
-        allocation_id for item in plan_lines for allocation_id in item.allocation_ids
+    allocations_by_id = {
+        item.allocation_id: item for item in allocations_by_key.values()
     }
+    # 先确认产品到 allocation 的引用安全，再检查反方向的覆盖情况。反方向没有产品
+    # 不代表数据不能继续：它可能是当前没有产品承接的需求，必须保留并展示 warning，
+    # 不能为了让两个数组长度相等而自动删除 coverage allocation。
+    linked_allocation_ids = _validate_plan_product_allocation_links(
+        plan_lines=tuple(plan_lines),
+        allocations_by_id=allocations_by_id,
+    )
     for allocation in allocations_by_key.values():
         if allocation.allocation_id not in linked_allocation_ids:
             warnings.append(

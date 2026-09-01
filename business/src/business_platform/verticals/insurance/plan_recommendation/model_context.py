@@ -319,7 +319,14 @@ class ProductOfferModelContext(ClosedPlanModel):
 
 
 class ProductAllocationOptionModelContext(ClosedPlanModel):
-    """O4 可选的产品-保障维度闭合组合，由冻结产品快照确定性生成。"""
+    """O4 可选的产品-保障维度闭合组合，由冻结产品快照确定性生成。
+
+    一个 option 只描述产品能够承担哪些保障维度，不为每个产品单独创建一套同维度的
+    `coverage_allocation`。同一份 Draft 中，同一 `insured_member_id` 和
+    `coverage_dimension` 只有一条统一 allocation，多个 `product_selection` 可以共同引用
+    它。如果没有这个边界，定寿和意外产品都需要 `death` 时，模型可能生成两条看起来都
+    合法的分配项，`_resolve_objective_product_selections` 就无法确定产品应该绑定哪一条。
+    """
 
     option_id: str = Field(min_length=1)
     offer_id: str = Field(min_length=1)
@@ -329,14 +336,19 @@ class ProductAllocationOptionModelContext(ClosedPlanModel):
         min_length=1,
         description=(
             "选择该 option 时必须完整承担的 coverage 保障维度集合；这些维度必须在"
-            "同一被保险人的 coverage_allocations 中逐项存在。"
+            "同一被保险人的 coverage_allocations 中逐项存在；同一 insured_member_id 的"
+            "同一 coverage_dimension 在一份 Draft 中只能有一条 allocation，多个产品可以"
+            "共同引用这条 allocation。"
         ),
     )
     selection_rule: str = Field(
         min_length=1,
         max_length=500,
         description=(
-            "该选项只能把列出的保障维度分配给同一被保险人的这个产品。"
+            "该选项只能把列出的保障维度分配给同一被保险人的这个产品；同一成员和同一"
+            "保障维度只保留一条 coverage_allocation，多个产品需要共同承担时复用它。"
+            "提交前还必须检查所有 allocation_key 唯一；修正已有 allocation 时替换原记录，"
+            "不要追加重复项。"
         ),
     )
 
@@ -379,10 +391,13 @@ def build_product_allocation_options(
                         selection_rule=(
                             "该 option 的 coverage_dimensions="
                             f"[{', '.join(item.value for item in normalized_dimensions)}]；"
-                            "选择后，必须在同一份 Draft 的 coverage_allocations 中为同一"
-                            " insured_member_id 逐项建立完全相同的 coverage_dimension。"
-                            "不能用其他被保险人或其他维度的 allocation 替代；若没有匹配"
-                            " allocation，应先补充它或改选其他 option。"
+                            "在同一份 Draft 中，对同一 insured_member_id 的每个列出维度只"
+                            "保留一条 coverage_allocation。多个 product_selection 共同承担"
+                            "同一维度时，必须复用已经存在的 allocation，不能按产品重复创建"
+                            "同一成员和维度的 allocation。不能用其他被保险人或其他维度的"
+                            "allocation 替代；若没有匹配 allocation，才补充一条或改选其他"
+                            "option。提交前逐项检查：每个 allocation_key 只出现一次；如果"
+                            "修正已有 allocation，替换原记录，不要追加第二条。"
                         ),
                     )
                 )
@@ -742,7 +757,10 @@ class ClaimScenarioModelContext(ClosedPlanModel):
     本 Model 不包含完整 ``objective_result``、完整 ``confirmed_customer_context`` 或原始
     ``existing_policy_snapshot``。当前固定情景只有 `death` 和 `renewal_failure`，由
     `fixed_scenarios` 和 Tool Schema 同时表达；证据目录则保持一层数组，模型只需从目录
-    选择短 ID，不再复制深层业务对象。
+    选择短 ID，不再复制深层业务对象。`scenario_subjects` 由当前拟投产品的
+    `insured_member_id` 确定，`coverage_positions` 只能包含这些成员；这样模型看到的
+    保障位置和产品证据属于同一个范围。如果不定义这条边界，方案中尚未配置产品的其它
+    成员仍会被送进 S1，`validate_evidence_catalog` 就会在模型调用前拒绝上下文。
 
     这个 Model 的作用是把“模型可以看到什么”固定下来，避免 Prompt 中写了证据但实际
     没有提供，或者模型提交了代码没有规则支持的情景。如果没有它，模型可能直接根据完整
@@ -1270,7 +1288,7 @@ def _adjusted_editable_plan(
         adopted_structure_option_ids=adopted_option_ids,
         unadopted_option_reasons=unadopted_option_reasons,
         adjustment_summary=plan.design_summary,
-        assumptions=objective.assumptions,
+        assumptions=_plan_assumption_drafts(plan.assumptions),
     )
 
 
@@ -1830,6 +1848,13 @@ def build_claim_scenario_evidence_bundle(
         subject_member_ids=subject_ids,
     )
     plan_evidence, plan_references = _build_plan_evidence(plan)
+    # `scenario_subjects` 表示当前拟投产品真正涉及的成员。`coverage_allocations` 还可以
+    # 保留没有产品承接的需求，但这些需求不属于本轮 S1 的拟投产品证据范围。这里仅收窄
+    # 发给模型的 projection，不删除 `InsurancePlanSnapshot` 中的原始 allocation；原始
+    # 需求仍会通过 `validation_warnings` 展示给销售人员。这样 `ClaimScenarioModelContext`
+    # 的成员范围校验与它自己的 `scenario_subjects` 保持一致，也不会把业务告警错误升级为
+    # 模型上下文投影异常。
+    subject_member_ids = frozenset(subject_ids)
     coverage_positions = tuple(
         ClaimCoveragePositionEvidence(
             coverage_evidence_id=_short_evidence_id(
@@ -1854,6 +1879,7 @@ def build_claim_scenario_evidence_bundle(
                 item.allocation_key,
             ),
         )
+        if allocation.member_id in subject_member_ids
     )
     renewal_evidence_ids = tuple(
         [item.policy_evidence_id for item in policies]

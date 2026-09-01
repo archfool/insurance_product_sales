@@ -294,12 +294,18 @@ class RespondConfirmationModelOperation(_StrictPlanCapabilityModel):
         return self
 
 
-class RespondReviewModelOperation(ReviewResponse):
-    """回答当前唯一 Review 的浅层模型操作。"""
+class RespondReviewModelOperation(_StrictPlanCapabilityModel):
+    """回答当前唯一 Review 的浅层模型操作。
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    模型只提交用户的 ``decision`` 和 ``instructions``。``candidate_revision`` 是防止旧
+    Candidate 被重复提交的运行时控制字段，必须由 Runtime 从当前真实 Workflow Interaction
+    注入，不能让模型从历史消息中猜测；否则跨阶段切换 Review 时可能复用旧 revision，形成
+    ``target_resolution`` 的 ``action_conflict`` 和无意义的修正循环。
+    """
 
     action: Literal["respond_review"]
+    decision: ReviewDecision
+    instructions: str = ""
 
 
 class RespondSelectionModelOperation(_StrictPlanCapabilityModel):
@@ -348,12 +354,14 @@ class _ControlledPlanInteraction:
 
     Schema 投影器和输入转换器必须使用同一套定位逻辑。若两边各自搜索 Run 或解释
     Interaction，模型可能看到“回答 A”的 Schema，转换器却把参数送给 B。该摘要只保留
-    转换需要的真实 ID、类型和 Input path；完整 Run 输出仍保存在 Repository 和日志中。
+    转换需要的真实 ID、类型、Input path 和 Review candidate revision；完整 Run 输出仍保留
+    在 Repository 和日志中。
     """
 
     interaction_id: str
     kind: str
     input_path: str | None = None
+    review_candidate_revision: int | None = None
 
 
 class _PlanInteractionViewBase(_StrictPlanCapabilityModel):
@@ -846,6 +854,14 @@ def _controlled_plan_interaction(
     if interaction_kind not in {"confirmation", "input", "review", "selection"}:
         fail(f"unsupported interaction kind {interaction_kind!r}")
 
+    review_candidate_revision: int | None = None
+    if interaction_kind == "review":
+        review_request = interaction.get("review_request")
+        if not isinstance(review_request, dict):
+            fail("the pending REVIEW item has no typed review_request")
+        review_candidate_revision = ReviewRequest.model_validate(
+            review_request
+        ).candidate_revision
     input_path: str | None = None
     if interaction_kind == "input":
         input_request = interaction.get("input_request")
@@ -858,6 +874,7 @@ def _controlled_plan_interaction(
         interaction_id=interaction_id,
         kind=interaction_kind,
         input_path=input_path,
+        review_candidate_revision=review_candidate_revision,
     )
 
 
@@ -946,7 +963,8 @@ def _insurance_plan_model_input_schema(
 
     普通请求只看到标准 Lifecycle Action；四个 ``respond_*`` 快捷 Action 全部隐藏。可信
     Workflow Continuation 存在时，则只展示与当前唯一待答项相符的一个浅层回答 Action，
-    不再把 ``interaction_id``、``kind`` 和 ``answer.field`` 交给模型填写。
+    不再把 ``interaction_id``、``kind``、``answer.field`` 和 Review 的
+    ``candidate_revision`` 交给模型填写。
     """
 
     controlled = _controlled_plan_interaction(context)
@@ -973,8 +991,8 @@ def _insurance_plan_model_input_schema(
         allowed_actions = frozenset({action_by_kind[controlled.kind]})
         description = (
             f"当前轮只允许回答 interaction_id={controlled.interaction_id}、"
-            f"kind={controlled.kind} 的 Workflow Interaction；真实 ID 和固定回答外壳由"
-            " Runtime 注入。"
+            f"kind={controlled.kind} 的 Workflow Interaction；真实 ID、回答 kind 和 Review "
+            "candidate_revision 由 Runtime 从当前可信快照注入。"
         )
 
     projected = _project_plan_model_actions(
@@ -991,9 +1009,10 @@ def _insurance_plan_model_input_adapter(
     """把浅层保险方案模型操作转换成权威 Capability 输入。
 
     普通 Lifecycle Action 只从 ``operation`` 移到 ``command``。受控回答则根据 Runtime
-    重新加载的 Continuation 和 Run 快照注入真实 ``interaction_id``、回答 ``kind`` 和
-    Input ``field``。本函数不读取 Repository、不调用 Workflow，也不推断客户事实；完整
-    结果还会由公共 Runtime 使用 ``PlanRecommendationCapabilityInput`` 再校验。
+    重新加载的 Continuation 和 Run 快照注入真实 ``interaction_id``、回答 ``kind``、Review
+    ``candidate_revision`` 和 Input ``field``。本函数不读取 Repository、不调用 Workflow，也
+    不推断客户事实；完整结果还会由公共 Runtime 使用 ``PlanRecommendationCapabilityInput``
+    再校验。
     """
 
     if not isinstance(context.model_input, PlanRecommendationModelInput):
@@ -1073,10 +1092,12 @@ def _insurance_plan_model_input_adapter(
     elif isinstance(operation, RespondReviewModelOperation):
         if controlled.kind != "review":
             raise ValueError("review response does not match pending interaction")
+        # candidate_revision 是当前 Review 的并发控制字段，不能沿用模型从历史消息复制的值。
         response = PlanReviewInteractionAnswer.model_validate(
             {
                 "kind": "review",
                 **operation.model_dump(mode="python", exclude={"action"}),
+                "candidate_revision": controlled.review_candidate_revision,
             }
         )
         path_mappings = (
@@ -1089,6 +1110,7 @@ def _insurance_plan_model_input_adapter(
             ("command", "action"),
             ("command", "interaction_id"),
             ("command", "response", "kind"),
+            ("command", "response", "candidate_revision"),
         )
     elif isinstance(operation, RespondSelectionModelOperation):
         if controlled.kind != "selection":
